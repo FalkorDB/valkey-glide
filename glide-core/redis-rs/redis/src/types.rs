@@ -198,6 +198,9 @@ pub enum ErrorKind {
     ClientError,
     /// Client circuit breaker is open, rejecting requests.
     CircuitBreakerOpen,
+    /// The client was closed or taken away from its user (e.g. a pooled client
+    /// the pool reclaimed); it will not serve again.
+    ClientClosed,
     /// An extension error.  This is an error created by the server
     /// that is not directly understood by the library.
     ExtensionError,
@@ -419,11 +422,12 @@ const CLIENT_ERROR_CODE_PREFIX: &str = "Client ";
 
 /// The client-side errors whose kind a [`ServerError`] keeps: those that say
 /// the connection to the node failed.
-const KEPT_CLIENT_ERROR_KINDS: [ErrorKind; 5] = [
+const KEPT_CLIENT_ERROR_KINDS: [ErrorKind; 6] = [
     ErrorKind::IoError,
     ErrorKind::FatalSendError,
     ErrorKind::FatalReceiveError,
     ErrorKind::ProtocolDesync,
+    ErrorKind::ParseError,
     ErrorKind::ConnectionNotFoundForRoute,
 ];
 
@@ -1230,6 +1234,7 @@ impl RedisError {
             ErrorKind::ExtensionError => "extension error",
             ErrorKind::ClientError => "client error",
             ErrorKind::CircuitBreakerOpen => "circuit breaker open",
+            ErrorKind::ClientClosed => "client closed",
             ErrorKind::ReadOnly => "read-only",
             ErrorKind::MasterNameNotFoundBySentinel => "master name not found by sentinel",
             ErrorKind::NoValidReplicasFoundBySentinel => "no valid replicas found by sentinel",
@@ -1418,6 +1423,7 @@ impl RedisError {
             ErrorKind::CrossSlot => RetryMethod::NoRetry,
             ErrorKind::ClientError => RetryMethod::NoRetry,
             ErrorKind::CircuitBreakerOpen => RetryMethod::NoRetry,
+            ErrorKind::ClientClosed => RetryMethod::NoRetry,
             ErrorKind::EmptySentinelList => RetryMethod::NoRetry,
             ErrorKind::NotBusy => RetryMethod::NoRetry,
             ErrorKind::RESP3NotSupported => RetryMethod::NoRetry,

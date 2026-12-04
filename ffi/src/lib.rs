@@ -192,6 +192,11 @@ pub unsafe extern "C" fn free_drop_script_error(error: *mut c_char) {
 #[derive(Debug, Clone)]
 pub struct CommandResponse {
     pub response_type: ResponseType,
+    /// The integer of an `Int` response. For an `Error` response (an error
+    /// nested in a reply, such as a failed node in a partial-results map),
+    /// [`RequestErrorType::Timeout`] for a node that did not answer in time,
+    /// [`RequestErrorType::Disconnect`] for a node the client lost or could not
+    /// connect to, else 0.
     pub int_value: i64,
     pub float_value: c_double,
     pub bool_value: bool,
@@ -3502,6 +3507,7 @@ pub unsafe extern "C-unwind" fn create_client_with_credential_provider(
 ///   - `lib_name`: Library name identifier (string)
 ///   - `tcp_nodelay`: Enable TCP_NODELAY option (bool)
 ///   - `lazy_connect`: Delay connection until first command (bool)
+///   - `search_coordinator`: Route cluster `FT.SEARCH`, `FT.AGGREGATE` and `FT.PROFILE` to a random slot, with `read_from` still picking the node in that shard; queries with `WITHCURSOR` or `LOCALONLY` keep the index-slot route; requires the search module loaded with `--use-coordinator` on every shard, without which queries fail or return one shard's results (bool)
 ///   - `read_only`: Standalone read-only client mode (bool)
 ///   - `pubsub_reconciliation_interval_ms`: Interval for pub/sub reconnection checks in milliseconds (u32)
 ///   - `compression_config`: Compression settings with `enabled` (bool), `backend` ("ZSTD" or "LZ4"), optional `compression_level` (i32), and `min_compression_size` (u32) (object)
@@ -4088,6 +4094,27 @@ mod tests_create_client_from_uri_internal {
     }
 
     #[test]
+    fn search_coordinator_option_defaults_off_and_is_applied() {
+        let mut request = connection_request::ConnectionRequest::new();
+        assert!(!request.search_coordinator);
+        apply_json_options(&mut request, r#"{"search_coordinator": true}"#).unwrap();
+        assert!(request.search_coordinator);
+        apply_json_options(&mut request, r#"{"search_coordinator": false}"#).unwrap();
+        assert!(!request.search_coordinator);
+    }
+
+    #[test]
+    fn search_coordinator_option_rejects_non_boolean() {
+        let mut request = connection_request::ConnectionRequest::new();
+        let err = apply_json_options(&mut request, r#"{"search_coordinator": "yes"}"#)
+            .expect_err("expected type error");
+        assert!(
+            err.contains("search_coordinator must be a boolean"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn username_only_uri_keeps_username() {
         let req = parse_uri("redis://iam-user@127.0.0.1:6379");
         let auth = req.authentication_info.as_ref().expect("auth info missing");
@@ -4320,6 +4347,7 @@ fn is_known_connection_options_json_key(key: &str) -> bool {
             | "lib_name"
             | "tcp_nodelay"
             | "lazy_connect"
+            | "search_coordinator"
             | "read_only"
             | "node_discovery_mode"
             | "pubsub_reconciliation_interval_ms"
@@ -4578,6 +4606,14 @@ fn apply_json_options(
             .as_bool()
             .ok_or_else(|| "lazy_connect must be a boolean".to_string())?;
         request.lazy_connect = enabled;
+    }
+
+    // Handle search_coordinator
+    if let Some(coordinator) = obj.get("search_coordinator") {
+        let enabled = coordinator
+            .as_bool()
+            .ok_or_else(|| "search_coordinator must be a boolean".to_string())?;
+        request.search_coordinator = enabled;
     }
 
     // Handle read_only
@@ -5283,8 +5319,19 @@ impl ResponseArena {
                 self.nodes[idx].sets_value = child_start as *mut CommandResponse;
             }
             Value::ServerError(server_error) => {
-                let msg = error_message(&server_error.into()).into_bytes();
+                let error = server_error.into();
+                let msg = error_message(&error).into_bytes();
                 let (ptr, len) = self.store_string(msg);
+                // Only a node that did not answer in time or that the client has
+                // no connection to is marked, so a nested error without partial
+                // results keeps `int_value` 0.
+                let error_type = errors::error_type(&error);
+                if matches!(
+                    error_type,
+                    RequestErrorType::Timeout | RequestErrorType::Disconnect
+                ) {
+                    self.nodes[idx].int_value = error_type as i64;
+                }
                 self.nodes[idx].response_type = ResponseType::Error;
                 self.nodes[idx].string_value = ptr;
                 self.nodes[idx].string_value_len = len;
@@ -5395,6 +5442,50 @@ mod tests_response_arena {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn error_nodes_carry_their_request_error_type() {
+        let value = Value::Array(vec![
+            redis::parse_redis_value(b"-EXECABORT aborted\r\n").unwrap(),
+            redis::parse_redis_value(b"-ERR boom\r\n").unwrap(),
+            // A server reply coded `Timeout` is not a client timeout.
+            redis::parse_redis_value(b"-Timeout limit was reached\r\n").unwrap(),
+            // A node that did not answer in a partial-results reply.
+            Value::ServerError(redis::ServerError::ExtensionError {
+                code: redis::TIMEOUT_ERROR_CODE.into(),
+                detail: Some("timed out".into()),
+            }),
+            // A node the client has no connection to.
+            Value::ServerError(redis::ServerError::from_error_keeping_kind(
+                std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into(),
+            )),
+        ]);
+
+        let (root, arena_ptr) =
+            valkey_value_to_arena_response(value, &[]).expect("arena build failed");
+        unsafe {
+            let root = &*root;
+            // Only a client timeout or connection error is marked; other
+            // nested errors keep 0.
+            let expected = [
+                RequestErrorType::Unspecified,
+                RequestErrorType::Unspecified,
+                RequestErrorType::Unspecified,
+                RequestErrorType::Timeout,
+                RequestErrorType::Disconnect,
+            ];
+            for (i, error_type) in expected.into_iter().enumerate() {
+                let node = &*root.array_value.add(i);
+                assert!(matches!(node.response_type, ResponseType::Error));
+                // MIRI links a stub `glide_core::errors::error_type` that always
+                // returns `Unspecified`; the classification is only real here.
+                if !cfg!(miri) {
+                    assert_eq!(node.int_value, error_type as i64, "node {i}");
+                }
+            }
+            free_response_arena(arena_ptr);
+        }
+    }
 
     /// Owner for `Bytes::from_owner` that records when the allocation is
     /// released, so tests can observe whether a `Bytes` slice is still
@@ -5588,6 +5679,54 @@ pub unsafe extern "C-unwind" fn command(
     }
 }
 
+/// Same as [`command`], but a command sent to all nodes or all primaries whose
+/// reply is a map keyed by node address (such as `INFO`) returns an entry for
+/// every target node instead of failing on the first node error. A failed
+/// node's entry is an `Error` response whose `int_value` is `Timeout` if the
+/// node did not answer in time, `Disconnect` if the client lost its connection
+/// to the node or could not connect to it, and `Unspecified` otherwise. A node
+/// has not answered in time when it has not answered by the request timeout
+/// minus a margin of a tenth of it, kept between 2 ms and 100 ms (a quarter of
+/// it under 8 ms), and the call itself fails with a timeout if it has not
+/// finished by the request timeout plus the same margin. Node failures fail the
+/// call only when the client has no connection to any target node; otherwise
+/// every target node gets an entry, even when all of them fail. Other routes
+/// behave as with [`command`].
+///
+/// # Safety
+///
+/// Same contract as [`command`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn command_with_partial_results(
+    client_adapter_ptr: *const c_void,
+    request_id: usize,
+    command_type: RequestType,
+    arg_count: c_ulong,
+    args: *const usize,
+    args_len: *const c_ulong,
+    route_bytes: *const u8,
+    route_bytes_len: usize,
+    span_ptr: u64,
+) -> *mut CommandResult {
+    unsafe {
+        execute_command(
+            client_adapter_ptr,
+            request_id,
+            command_type,
+            arg_count,
+            args,
+            args_len,
+            RouteInput::ProtobufBytes {
+                route_bytes,
+                route_bytes_len,
+            },
+            None,
+            span_ptr,
+            true,
+        )
+    }
+}
+
 /// Where routing info came from across the FFI boundary: legacy protobuf
 /// bytes ([`command_with_buffer`]) or a [`RouteInfo`] C-struct
 /// ([`command_with_route_info`]).
@@ -5758,6 +5897,7 @@ unsafe fn execute_command(
     route_input: RouteInput,
     response_buffer: Option<ResponseBuffer>,
     span_ptr: u64,
+    allow_partial_results: bool,
 ) -> *mut CommandResult {
     let client_adapter = unsafe {
         // we increment the strong count to ensure that the client is not dropped just because we turned it into an Arc.
@@ -5837,6 +5977,7 @@ unsafe fn execute_command(
     if span_ptr != 0 {
         cmd.set_span(unsafe { get_unsafe_span_from_ptr(Some(span_ptr)) });
     }
+    cmd.set_allow_partial_results(allow_partial_results);
 
     if let Some(ref span) = cmd.span() {
         set_db_attributes(span, &cmd, &client_adapter.core.client);
@@ -5965,6 +6106,7 @@ unsafe fn execute_command_with_buffer(
             },
             response_buffer,
             span_ptr,
+            false,
         )
     }
 }
@@ -8166,18 +8308,19 @@ pub extern "C" fn get_statistics() -> Statistics {
     }
 }
 
-/// Returns the minimum size in bytes for compression.
+/// Returns the smallest value accepted for the compression `min_compression_size` setting.
 ///
-/// This constant represents the minimum size a value must be to be eligible for compression.
-/// It is calculated as `HEADER_SIZE + 1` to ensure that compressed data is always larger
-/// than just the compression header itself.
+/// This constant is the lower bound for the configurable minimum compression size; the default
+/// threshold is 64 bytes. It is calculated as `HEADER_SIZE + 1` to ensure that compressed data is
+/// always larger than just the compression header itself.
 ///
 /// This function allows language bindings to validate compression configuration without
 /// hardcoding the constant, ensuring consistency with the Rust core implementation.
 ///
 /// # Returns
 ///
-/// The minimum compression size in bytes (currently 6 bytes: 5-byte header + 1 byte data).
+/// The smallest accepted `min_compression_size` in bytes (currently 6 bytes: 5-byte header + 1 byte
+/// data).
 #[unsafe(no_mangle)]
 pub extern "C" fn get_min_compressed_size() -> c_ulong {
     glide_core::compression::MIN_COMPRESSED_SIZE as c_ulong
@@ -8560,6 +8703,7 @@ pub unsafe extern "C-unwind" fn command_with_route_info(
             RouteInput::RouteInfo(route_info),
             buf_option,
             span_ptr,
+            false,
         )
     }
 }

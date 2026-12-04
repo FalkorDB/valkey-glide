@@ -257,6 +257,7 @@ async fn write_result(
                     RequestErrorType::CircuitBreakerOpen => {
                         response::RequestErrorType::CircuitBreakerOpen
                     }
+                    RequestErrorType::Closing => response::RequestErrorType::Closing,
                 }
                 .into(),
                 message: error_message.into(),
@@ -321,13 +322,6 @@ fn get_redis_command(command: &Command) -> Result<Cmd, ClientUsageError> {
             ));
         }
     };
-
-    // TODO #7666: Remove this check once `Client::send_command` rejects empty commands.
-    if cmd.args_iter().next().is_none() {
-        return Err(ClientUsageError::User(
-            "Received command without a command name or arguments".into(),
-        ));
-    }
 
     Ok(cmd)
 }

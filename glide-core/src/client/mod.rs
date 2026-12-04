@@ -546,6 +546,10 @@ pub struct ClientShared {
     // connection can hold a token that rotated in the gap; a direct client stays
     // hot and keeps the existing reconnect-deferred `token_changed` refresh.
     is_pool_managed: Arc<AtomicBool>,
+    // Set when the pool discards this client (abandon reclaim, failed reset,
+    // destroy). A discarded connection is never lent again, so every clone,
+    // including a borrower's stale handle, fails instead of sending on it.
+    pool_discarded: Arc<AtomicBool>,
     // Serializes the borrow-time IAM reconcile so concurrent commands on the same
     // client don't each re-AUTH; see `prepare_for_borrow` for the full protocol.
     iam_reconcile_lock: Arc<tokio::sync::Mutex<()>>,
@@ -705,6 +709,23 @@ impl std::ops::Deref for Client {
     }
 }
 
+/// Counts a request timeout in `glide.timeout_errors`, if telemetry is initialized.
+fn record_timeout_error() {
+    if let Err(e) = GlideOpenTelemetry::record_timeout_error() {
+        log_error(
+            "OpenTelemetry:timeout_error",
+            format!("Failed to record timeout error: {e}"),
+        );
+    }
+}
+
+/// Counts `result` in `glide.timeout_errors` if it failed by timing out.
+fn record_if_timed_out<T>(result: &RedisResult<T>) {
+    if matches!(result, Err(e) if e.is_timeout()) {
+        record_timeout_error();
+    }
+}
+
 async fn run_with_timeout<T>(
     timeout: Option<Duration>,
     future: impl futures::Future<Output = RedisResult<T>> + Send,
@@ -713,13 +734,7 @@ async fn run_with_timeout<T>(
         Some(duration) => match tokio::time::timeout(duration, future).await {
             Ok(result) => result,
             Err(_) => {
-                // Record timeout error metric if telemetry is initialized
-                if let Err(e) = GlideOpenTelemetry::record_timeout_error() {
-                    log_error(
-                        "OpenTelemetry:timeout_error",
-                        format!("Failed to record timeout error: {e}"),
-                    );
-                }
+                record_timeout_error();
                 Err(io::Error::from(io::ErrorKind::TimedOut).into())
             }
         },
@@ -809,9 +824,13 @@ fn get_timeout_from_cmd_arg(
     }
 }
 
-/// Returns true for commands with user-specified blocking timeouts that
-/// should be excluded from latency tracking (they distort p99).
-/// Also used by the pool abandon monitor to skip clients executing blocking commands.
+/// Returns true for commands that can legitimately run long on the server: commands
+/// with a blocking timeout, such as `BLPOP` or `XREAD BLOCK`, the FalkorDB graph
+/// commands the server flags `blocking`, and RDMA transfers (which must not be cut
+/// short). They are excluded from latency tracking (they distort p99), and the pool
+/// abandon monitor skips clients executing them. If one fails with an I/O error,
+/// timeout or dropped connection, its pooled client is discarded rather than
+/// reused, and its scoped connection is treated as poisoned.
 pub fn is_blocking_command(cmd: &Cmd) -> bool {
     let command = cmd.command().unwrap_or_default();
     is_blocking_cmd_named(cmd, &command)
@@ -858,6 +877,14 @@ fn is_blocking_upper_name(upper_name: &[u8]) -> bool {
         // A transfer cut short ends without the server's reply, which revokes its
         // region and loses the caller's buffer.
         b"BLOB.RDMA_GET" | b"BLOB.RDMA_SET" => true,
+        // FalkorDB flags these `blocking`: it runs them on its own worker threads,
+        // and a query, or a `GRAPH.MEMORY USAGE` walk of a large graph, can
+        // legitimately run far longer than an ordinary command.
+        // Being here keeps them out of latency tracking and stops the pool
+        // abandon monitor and the scope watchdog from cutting them short. The
+        // request timeout from `get_request_timeout` still applies.
+        b"GRAPH.QUERY" | b"GRAPH.RO_QUERY" | b"GRAPH.EXPLAIN" | b"GRAPH.PROFILE"
+        | b"GRAPH.MEMORY" | b"GRAPH.RECORD" => true,
         _ => false,
     }
 }
@@ -1059,9 +1086,7 @@ impl Client {
                 client.update_connection_database(database_id).await?;
                 Ok(())
             }
-            ClientWrapper::Lazy(_) => {
-                unreachable!("Lazy client should have been initialized")
-            }
+            ClientWrapper::Lazy(_) => self.lazy_after_discard(),
         }
     }
 
@@ -1112,9 +1137,7 @@ impl Client {
                 client.update_connection_client_name(client_name).await?;
                 Ok(())
             }
-            ClientWrapper::Lazy(_) => {
-                unreachable!("Lazy client should have been initialized")
-            }
+            ClientWrapper::Lazy(_) => self.lazy_after_discard(),
         }
     }
 
@@ -1176,9 +1199,7 @@ impl Client {
             ClientWrapper::Cluster { client, .. } => {
                 client.update_connection_username(username).await?;
             }
-            ClientWrapper::Lazy(_) => {
-                unreachable!("Lazy client should have been initialized")
-            }
+            ClientWrapper::Lazy(_) => self.lazy_after_discard()?,
         }
         Ok(())
     }
@@ -1193,9 +1214,7 @@ impl Client {
             ClientWrapper::Cluster { client, .. } => {
                 client.update_connection_password(password).await?;
             }
-            ClientWrapper::Lazy(_) => {
-                unreachable!("Lazy client should have been initialized")
-            }
+            ClientWrapper::Lazy(_) => self.lazy_after_discard()?,
         }
         Ok(())
     }
@@ -1336,9 +1355,7 @@ impl Client {
                 client.update_connection_protocol(protocol).await?;
                 Ok(())
             }
-            ClientWrapper::Lazy(_) => {
-                unreachable!("Lazy client should have been initialized")
-            }
+            ClientWrapper::Lazy(_) => self.lazy_after_discard(),
         }
     }
 
@@ -1399,6 +1416,10 @@ impl Client {
     }
 
     async fn get_or_initialize_client(&self) -> RedisResult<ClientWrapper> {
+        // Checked here as well as in the send paths, so a discarded client's
+        // non-send calls (scripts, scans, AUTH) fail too. Scopes use their own
+        // connection and check the parent in `scope.rs`.
+        self.reject_if_pool_discarded()?;
         {
             let guard = self.internal_client.read().await;
             if !matches!(&*guard, ClientWrapper::Lazy(_)) {
@@ -1424,6 +1445,8 @@ impl Client {
         config.lazy_connect = false;
 
         let mut guard = self.internal_client.write().await;
+        // A discard while the config was copied leaves the placeholder here.
+        self.reject_if_pool_discarded()?;
         let iam_manager_ref = self.iam_token_manager.as_ref();
         if let ClientWrapper::Lazy(_) = &*guard {
             // Create the appropriate client based on configuration
@@ -1484,6 +1507,7 @@ impl Client {
 
         // Re-acquire for the return
         let guard = self.internal_client.read().await;
+        self.reject_if_pool_discarded()?;
         Ok(guard.clone()) // ✅ Return clone of the now-initialized wrapper
     }
 
@@ -1623,8 +1647,9 @@ impl Client {
         routing: Option<RoutingInfo>,
     ) -> impl Future<Output = RedisResult<Value>> + Send + 'a {
         async move {
-            // TODO #7666: Reject empty commands here, replacing the check in `get_redis_command`
-            // (`socket_listener.rs`).
+            // Checked first so a discarded pooled client keeps returning `ClientClosed`.
+            self.reject_if_pool_discarded()?;
+            reject_empty_command(cmd)?;
             // `BLOB.*` transfers lend a buffer, so only the rdma methods send them.
             crate::rdma::refuse_direct_command(cmd)?;
             // Refresh IAM auth before the command (see `reconcile_iam_before_dispatch`).
@@ -1872,7 +1897,9 @@ impl Client {
                 );
 
                 tokio::pin!(execute);
-                tokio::select! {
+                // The connection's response timeout runs alongside the watchdog with the same duration,
+                // and can fire first: count the timeout whichever timer noticed it.
+                let result = tokio::select! {
                     result = &mut execute => {
                         // Record latency into per-client tracker
                         if !is_blocking_cmd {
@@ -1953,17 +1980,13 @@ impl Client {
                                     2,
                                     event.to_string()
                                 );
-                                if let Err(e) = GlideOpenTelemetry::record_timeout_error() {
-                                    log_error(
-                                        "OpenTelemetry:timeout_error",
-                                        format!("Failed to record timeout error: {e}"),
-                                    );
-                                }
                                 Err(io::Error::from(io::ErrorKind::TimedOut).into())
                             }
                         }
                     }
-                }
+                };
+                record_if_timed_out(&result);
+                result
             }
             None => {
                 let execute = Self::execute_command_owned(
@@ -1996,11 +2019,8 @@ impl Client {
             {
                 self.unresettable.store(true, Ordering::Release);
             }
-            if timed_out && let Err(e) = GlideOpenTelemetry::record_timeout_error() {
-                log_error(
-                    "OpenTelemetry:timeout_error",
-                    format!("Failed to record timeout error: {e}"),
-                );
+            if timed_out {
+                record_timeout_error();
             }
             failure
         } else {
@@ -2140,14 +2160,13 @@ impl Client {
         // Send with timeout
         let raw_value = match request_timeout {
             Some(duration) => {
-                match tokio::time::timeout(duration, connection.send_packed_command(&cmd_to_send))
-                    .await
-                {
-                    Ok(result) => result?,
-                    Err(_) => {
-                        return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
-                    }
-                }
+                // The command's own response timeout can fail it before this timer does.
+                let result =
+                    tokio::time::timeout(duration, connection.send_packed_command(&cmd_to_send))
+                        .await
+                        .unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::TimedOut).into()));
+                record_if_timed_out(&result);
+                result?
             }
             None => connection.send_packed_command(&cmd_to_send).await?,
         };
@@ -2503,9 +2522,11 @@ impl Client {
         raise_on_error: bool,
     ) -> redis::RedisFuture<'a, Value> {
         Box::pin(async move {
+            self.reject_if_pool_discarded()?;
             crate::rdma::refuse_direct_in_batch(pipeline)?;
             // Before the tracking below, so a rejected batch leaves no state.
             for cmd in pipeline.cmd_iter() {
+                reject_empty_command(cmd)?;
                 self.reject_write_in_read_only(cmd)?;
             }
             self.reconcile_iam_before_dispatch().await?;
@@ -2607,9 +2628,11 @@ impl Client {
         pipeline_retry_strategy: PipelineRetryStrategy,
     ) -> redis::RedisFuture<'a, Value> {
         Box::pin(async move {
+            self.reject_if_pool_discarded()?;
             crate::rdma::refuse_direct_in_batch(pipeline)?;
             // Before the tracking below, so a rejected batch leaves no state.
             for cmd in pipeline.cmd_iter() {
+                reject_empty_command(cmd)?;
                 self.reject_write_in_read_only(cmd)?;
             }
             self.reconcile_iam_before_dispatch().await?;
@@ -3648,6 +3671,18 @@ fn sanitized_request_string(request: &ConnectionRequest) -> String {
     )
 }
 
+/// Rejects a command with no arguments. The server sends no reply to it, which would
+/// shift every later reply on the connection to the wrong request.
+pub(crate) fn reject_empty_command(cmd: &Cmd) -> RedisResult<()> {
+    if cmd.args_iter().next().is_none() {
+        return Err(RedisError::from((
+            ErrorKind::ClientError,
+            "Received command without a command name or arguments",
+        )));
+    }
+    Ok(())
+}
+
 /// The error for a command refused because the client circuit breaker is open.
 fn circuit_breaker_open() -> RedisError {
     RedisError::from((
@@ -3859,6 +3894,7 @@ impl Client {
                     watch_routes: Arc::new(std::sync::Mutex::new(Default::default())),
                     last_iam_generation: Arc::new(AtomicU64::new(0)),
                     is_pool_managed: Arc::new(AtomicBool::new(false)),
+                    pool_discarded: Arc::new(AtomicBool::new(false)),
                     iam_reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
                     multi_active: Arc::new(AtomicBool::new(false)),
                     is_cluster: request.cluster_mode_enabled,
@@ -4263,6 +4299,58 @@ impl Client {
     /// `send_command`; direct clients leave it unset.
     pub fn mark_pool_managed(&self) {
         self.is_pool_managed.store(true, Ordering::Release);
+    }
+
+    /// Mark this client discarded by its pool: every clone's later sends fail
+    /// with [`ErrorKind::ClientClosed`]. Sends already in flight complete.
+    ///
+    /// Also drops the connection for every clone, so a borrower's handle that
+    /// still holds a clone does not keep the socket open. A send in flight keeps
+    /// its own clone of the connection until it returns.
+    pub fn mark_pool_discarded(&self) {
+        self.pool_discarded.store(true, Ordering::Release);
+        let closed = || {
+            ClientWrapper::Lazy(Box::new(LazyClient {
+                config: ConnectionRequest::default(),
+                push_sender: None,
+            }))
+        };
+        let internal_client = self.internal_client.clone();
+        if let Ok(mut wrapper) = internal_client.try_write() {
+            *wrapper = closed();
+        } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                *internal_client.write().await = closed();
+            });
+        } else {
+            // Outside a runtime (e.g. a binding thread destroying the pool while
+            // holding its lock): wait for the wrapper lock on another thread so
+            // disposal never blocks the caller.
+            std::thread::spawn(move || {
+                futures::executor::block_on(async {
+                    *internal_client.write().await = closed();
+                });
+            });
+        }
+    }
+
+    /// A `Lazy` wrapper seen after a command ran: the pool discarded the client
+    /// mid-command, and its connection is never reused, so skip the bookkeeping.
+    fn lazy_after_discard(&self) -> RedisResult<()> {
+        if self.pool_discarded.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        unreachable!("Lazy client should have been initialized")
+    }
+
+    pub(crate) fn reject_if_pool_discarded(&self) -> RedisResult<()> {
+        if self.pool_discarded.load(Ordering::Acquire) {
+            return Err(RedisError::from((
+                ErrorKind::ClientClosed,
+                "Pooled client was reclaimed by the pool",
+            )));
+        }
+        Ok(())
     }
 
     /// Whether this client has been marked pool-managed (test/introspection helper).
@@ -4685,6 +4773,7 @@ impl Client {
                 watch_routes: Arc::new(std::sync::Mutex::new(Default::default())),
                 last_iam_generation: Arc::new(AtomicU64::new(0)),
                 is_pool_managed: Arc::new(AtomicBool::new(false)),
+                pool_discarded: Arc::new(AtomicBool::new(false)),
                 iam_reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
                 multi_active: Arc::new(AtomicBool::new(false)),
                 is_cluster: false,
@@ -4772,6 +4861,7 @@ pub fn create_test_glide_client() -> Client {
             watch_routes: Arc::new(std::sync::Mutex::new(Default::default())),
             last_iam_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             is_pool_managed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pool_discarded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             iam_reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
             multi_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             is_cluster: false,
@@ -4803,6 +4893,22 @@ mod tests {
 
     use redis::Cmd;
 
+    /// A command's reply can land after the pool discarded its client and
+    /// swapped in the placeholder; its bookkeeping must not panic.
+    #[test]
+    fn bookkeeping_after_discard_does_not_panic() {
+        let client = super::create_test_glide_client();
+        client.mark_pool_discarded();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            client.update_stored_database_id(3).await.unwrap();
+            client
+                .update_stored_client_name(Some("n".into()))
+                .await
+                .unwrap();
+        });
+    }
+
     use crate::client::types::{
         ConnectionRequest, ConnectionRetryStrategy, NodeAddress, OTelMetadata, ReadFrom, TlsMode,
     };
@@ -4817,6 +4923,7 @@ mod tests {
         get_connection_info, get_timeout_from_cmd_arg, sanitized_request_string,
         validate_effective_lib_name, validate_effective_lib_ver, validate_unix_socket_addresses,
     };
+    use crate::errors::{RequestErrorType, error_type};
     use std::sync::{Arc, Weak};
 
     #[test]
@@ -5688,6 +5795,24 @@ mod tests {
     }
 
     #[test]
+    fn test_partial_results_node_lost_mid_reply_is_a_disconnect_like_the_plain_call() {
+        // What a node's connection raises when it closes partway through a reply.
+        let cut_short = || {
+            redis::RedisError::from((
+                redis::ErrorKind::ParseError,
+                "parse error",
+                "unexpected end of input".to_string(),
+            ))
+        };
+        let (_, redis::Value::ServerError(entry)) = failed_entry(cut_short()) else {
+            unreachable!("failed_entry holds a ServerError");
+        };
+        let plain = error_type(&cut_short());
+        assert_eq!(plain, RequestErrorType::Disconnect);
+        assert_eq!(error_type(&entry.into()), plain);
+    }
+
+    #[test]
     fn test_get_request_timeout_with_blocking_command_returns_cmd_arg_timeout() {
         let mut cmd = Cmd::new();
         cmd.arg("BLPOP").arg("key1").arg("key2").arg("500");
@@ -5930,6 +6055,7 @@ mod tests {
                 watch_routes: Arc::new(std::sync::Mutex::new(Default::default())),
                 last_iam_generation: Arc::new(AtomicU64::new(0)),
                 is_pool_managed: Arc::new(AtomicBool::new(false)),
+                pool_discarded: Arc::new(AtomicBool::new(false)),
                 iam_reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
                 multi_active: Arc::new(AtomicBool::new(false)),
                 is_cluster: false,
@@ -6697,10 +6823,9 @@ mod tests {
         tokio::runtime::Runtime,
         Client,
     ) {
-        use crate::pool::scope_pool_tests::{TestServer, wait_for_server_ready};
-        let server = TestServer::start();
+        use crate::pool::scope_pool_tests::TestServer;
         let rt = borrow_test_runtime();
-        rt.block_on(wait_for_server_ready(server.port));
+        let server = rt.block_on(TestServer::start());
         let request = ConnectionRequest {
             read_only: true,
             addresses: vec![NodeAddress {
@@ -7205,6 +7330,75 @@ mod tests {
             cmd.arg(name);
             assert!(!is_blocking_command(&cmd), "{name}");
             assert!(!is_blocking_command_name(name.as_bytes(), &[]), "{name}");
+        }
+    }
+
+    #[test]
+    fn test_server_flagged_graph_commands_count_as_blocking() {
+        // FalkorDB 6.2 flags exactly these six graph commands `blocking`
+        // (checked with COMMAND INFO on 6.2.0 and 6.2.1;
+        // `test_graph_blocking_list_matches_server_flags` checks it on a server).
+        for name in [
+            "GRAPH.QUERY",
+            "GRAPH.RO_QUERY",
+            "GRAPH.EXPLAIN",
+            "GRAPH.PROFILE",
+            "GRAPH.MEMORY",
+            "GRAPH.RECORD",
+        ] {
+            let mut cmd = Cmd::new();
+            cmd.arg(name).arg("g").arg("RETURN 1");
+            assert!(is_blocking_command(&cmd), "{name}");
+            assert!(
+                is_blocking_command_name(name.as_bytes(), &[]),
+                "{name} by name"
+            );
+            assert!(
+                is_blocking_command_name(name.to_ascii_lowercase().as_bytes(), &[]),
+                "{name} lowercased"
+            );
+        }
+
+        // The other graph commands aren't flagged `blocking` by the server.
+        for name in [
+            "GRAPH.COPY",
+            "GRAPH.DELETE",
+            "GRAPH.CONSTRAINT",
+            "GRAPH.LIST",
+            "GRAPH.CONFIG",
+            "GRAPH.UDF",
+            "GRAPH.INFO",
+        ] {
+            let mut cmd = Cmd::new();
+            cmd.arg(name).arg("g");
+            assert!(!is_blocking_command(&cmd), "{name}");
+            assert!(!is_blocking_command_name(name.as_bytes(), &[]), "{name}");
+        }
+    }
+
+    #[test]
+    fn test_graph_query_timeout_is_unchanged_by_blocking() {
+        // Being on the blocking list must not drop the request timeout: every
+        // blocking graph command still gets the client's configured timeout.
+        let default_timeout = Duration::from_millis(250);
+        for args in [
+            &["GRAPH.QUERY", "g", "RETURN 1"][..],
+            &["GRAPH.RO_QUERY", "g", "RETURN 1"],
+            &["GRAPH.EXPLAIN", "g", "RETURN 1"],
+            &["GRAPH.PROFILE", "g", "RETURN 1"],
+            &["GRAPH.MEMORY", "USAGE", "g"],
+            &["GRAPH.RECORD", "g", "RETURN 1"],
+        ] {
+            let mut cmd = Cmd::new();
+            for arg in args {
+                cmd.arg(*arg);
+            }
+            assert_eq!(
+                get_request_timeout(&cmd, default_timeout).unwrap(),
+                Some(default_timeout),
+                "{}",
+                args[0]
+            );
         }
     }
 
