@@ -42,9 +42,13 @@ const MAX_DEPTH: usize = 100;
 const INITIAL_CAPACITY: usize = 64;
 
 /// One query parameter value.
+///
+/// `S` is the string type: `String` for callers. Core parses a binding's
+/// tokens into `GraphParam<&str>`, borrowing the command's arguments, so a
+/// large string parameter isn't copied before the prefix is written.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
-pub enum GraphParam {
+pub enum GraphParam<S = String> {
     /// Cypher `null`.
     Null,
     /// A boolean.
@@ -55,11 +59,11 @@ pub enum GraphParam {
     /// them.
     Double(f64),
     /// A string.
-    String(String),
+    String(S),
     /// A list; each item keeps its own type.
-    List(Vec<GraphParam>),
+    List(Vec<GraphParam<S>>),
     /// A map, written in this order; its keys must be distinct.
-    Map(Vec<(String, GraphParam)>),
+    Map(Vec<(S, GraphParam<S>)>),
 }
 
 /// A query's parameters, checked when built: distinct, valid names and values
@@ -69,10 +73,10 @@ pub enum GraphParam {
 /// let p = glide_core::graph::GraphParams(Vec::new());
 /// ```
 #[derive(Clone, Default, PartialEq)]
-pub struct GraphParams(Vec<(String, GraphParam)>);
+pub struct GraphParams<S = String>(Vec<(S, GraphParam<S>)>);
 
 /// Names only: values are hidden, as in error messages.
-impl std::fmt::Debug for GraphParams {
+impl<S: std::fmt::Debug> std::fmt::Debug for GraphParams<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_map()
             .entries(self.0.iter().map(|(name, _)| (name, format_args!("?"))))
@@ -93,7 +97,9 @@ impl GraphParams {
         check(&params)?;
         Ok(GraphParams(params))
     }
+}
 
+impl<S: AsRef<str>> GraphParams<S> {
     /// Whether there are none.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
@@ -107,7 +113,7 @@ impl GraphParams {
         // Each entry is `` `name`=value `` and a space.
         self.0
             .iter()
-            .map(|(name, value)| name.len() + 4 + value_len_hint(value))
+            .map(|(name, value)| name.as_ref().len() + 4 + value_len_hint(value))
             .sum::<usize>()
             + "CYPHER ".len()
     }
@@ -120,7 +126,7 @@ impl GraphParams {
         }
         out.extend_from_slice(b"CYPHER ");
         for (name, value) in &self.0 {
-            write_name(name, out);
+            write_name(name.as_ref(), out);
             out.push(b'=');
             write_value(value, out);
             out.push(b' ');
@@ -133,10 +139,10 @@ fn invalid(detail: String) -> GraphError {
 }
 
 /// The checks every parameter list passes, however it was built.
-fn check(params: &[(String, GraphParam)]) -> GraphResult<()> {
+fn check<S: AsRef<str>>(params: &[(S, GraphParam<S>)]) -> GraphResult<()> {
     for (i, (name, value)) in params.iter().enumerate() {
         let at = |m: &str| invalid(format!("parameter {}: {m}", i + 1));
-        check_name(name).map_err(&at)?;
+        check_name(name.as_ref()).map_err(&at)?;
         check_value(value, 0).map_err(&at)?;
     }
     if has_duplicate(params) {
@@ -157,7 +163,7 @@ fn check_name(name: &str) -> Result<(), &'static str> {
     }
 }
 
-fn check_value(value: &GraphParam, depth: usize) -> Result<(), &'static str> {
+fn check_value<S: AsRef<str>>(value: &GraphParam<S>, depth: usize) -> Result<(), &'static str> {
     match value {
         GraphParam::Double(d) if !d.is_finite() => {
             Err("a double must be finite: Cypher has no literal for NaN or infinity")
@@ -176,7 +182,7 @@ fn check_value(value: &GraphParam, depth: usize) -> Result<(), &'static str> {
         GraphParam::Map(entries) => {
             check_depth(depth)?;
             for (key, item) in entries {
-                check_name(key).map_err(|_| "a map key must be a valid name")?;
+                check_name(key.as_ref()).map_err(|_| "a map key must be a valid name")?;
                 check_value(item, depth + 1)?;
             }
             if has_duplicate(entries) {
@@ -197,16 +203,17 @@ fn check_depth(depth: usize) -> Result<(), &'static str> {
 
 /// Whether two entries share a name. Small lists are compared pairwise, with
 /// no allocation, as the decoder checks map keys; larger ones through a set.
-fn has_duplicate(entries: &[(String, GraphParam)]) -> bool {
+fn has_duplicate<S: AsRef<str>>(entries: &[(S, GraphParam<S>)]) -> bool {
     const PAIRWISE_UP_TO: usize = 16;
     if entries.len() <= PAIRWISE_UP_TO {
-        return entries
-            .iter()
-            .enumerate()
-            .any(|(i, (name, _))| entries[i + 1..].iter().any(|(other, _)| other == name));
+        return entries.iter().enumerate().any(|(i, (name, _))| {
+            entries[i + 1..]
+                .iter()
+                .any(|(other, _)| other.as_ref() == name.as_ref())
+        });
     }
     let mut seen = HashSet::with_capacity(entries.len());
-    !entries.iter().all(|(name, _)| seen.insert(name.as_str()))
+    !entries.iter().all(|(name, _)| seen.insert(name.as_ref()))
 }
 
 /// Hides the parameter values a FalkorDB server error quotes.
@@ -274,10 +281,10 @@ fn window(text: &str, pos: usize) -> String {
 /// Parses the arguments after a binding's graph name and query: an optional
 /// `TIMEOUT <ms>`, then `PARAM` groups. `first` is the first token's index in
 /// the command, for error messages.
-pub(crate) fn parse_options(
-    tokens: &[&[u8]],
+pub(crate) fn parse_options<'a>(
+    tokens: &[&'a [u8]],
     first: usize,
-) -> GraphResult<(Option<NonZeroU64>, GraphParams)> {
+) -> GraphResult<(Option<NonZeroU64>, GraphParams<&'a str>)> {
     let mut t = Tokens { tokens, pos: 0 };
     let mut server_timeout = None;
     if t.peek() == Some(b"TIMEOUT") {
@@ -318,12 +325,12 @@ fn parse_timeout(ms: &[u8]) -> GraphResult<NonZeroU64> {
         .ok_or_else(|| invalid("a server timeout must be a positive number of milliseconds".into()))
 }
 
-struct Tokens<'a> {
-    tokens: &'a [&'a [u8]],
+struct Tokens<'t, 'a> {
+    tokens: &'t [&'a [u8]],
     pos: usize,
 }
 
-impl<'a> Tokens<'a> {
+impl<'a> Tokens<'_, 'a> {
     fn peek(&self) -> Option<&'a [u8]> {
         self.tokens.get(self.pos).copied()
     }
@@ -353,15 +360,20 @@ impl<'a> Tokens<'a> {
     }
 }
 
-fn text(bytes: &[u8]) -> Result<String, &'static str> {
-    String::from_utf8(bytes.to_vec()).map_err(|_| "a string or name is not valid UTF-8")
+/// The token as text, borrowed: it is checked as UTF-8 and copied only once,
+/// into the prefix.
+fn text(bytes: &[u8]) -> Result<&str, &'static str> {
+    std::str::from_utf8(bytes).map_err(|_| "a string or name is not valid UTF-8")
 }
 
 fn number(token: Option<&[u8]>) -> Option<&str> {
     token.and_then(|n| std::str::from_utf8(n).ok())
 }
 
-fn parse_value(t: &mut Tokens<'_>, depth: usize) -> Result<GraphParam, &'static str> {
+fn parse_value<'a>(
+    t: &mut Tokens<'_, 'a>,
+    depth: usize,
+) -> Result<GraphParam<&'a str>, &'static str> {
     Ok(match t.next().ok_or("a value is missing")? {
         b"N" => GraphParam::Null,
         b"B" => match t.next() {
@@ -403,24 +415,35 @@ fn parse_value(t: &mut Tokens<'_>, depth: usize) -> Result<GraphParam, &'static 
     })
 }
 
-fn value_len_hint(value: &GraphParam) -> usize {
+fn value_len_hint<S: AsRef<str>>(value: &GraphParam<S>) -> usize {
     match value {
         // Quotes; escapes add more, which grows the buffer.
-        GraphParam::String(s) => s.len() + 2,
+        GraphParam::String(s) => s.as_ref().len() + 2,
         GraphParam::List(items) => {
             items.iter().map(value_len_hint).sum::<usize>() + 2 * items.len() + 2
         }
         GraphParam::Map(entries) => {
             entries
                 .iter()
-                .map(|(k, v)| k.len() + 6 + value_len_hint(v))
+                .map(|(k, v)| k.as_ref().len() + 6 + value_len_hint(v))
                 .sum::<usize>()
                 + 2
         }
-        // An i64 has up to 20 characters, a double in `{:?}` form up to 24.
-        GraphParam::Integer(_) | GraphParam::Double(_) => 24,
+        // Exact for an integer, so a long list of small ones doesn't reserve
+        // (and keep, once the buffer becomes the argument) three times what
+        // it writes. A double in `{:?}` form has up to 24 characters.
+        GraphParam::Integer(i) => integer_len(*i),
+        GraphParam::Double(_) => 24,
         _ => 5,
     }
+}
+
+/// The characters `{i}` writes.
+fn integer_len(i: i64) -> usize {
+    usize::from(i < 0)
+        + i.unsigned_abs()
+            .checked_ilog10()
+            .map_or(1, |d| d as usize + 1)
 }
 
 fn write_name(name: &str, out: &mut Vec<u8>) {
@@ -431,7 +454,7 @@ fn write_name(name: &str, out: &mut Vec<u8>) {
 
 /// Writes `value` as a Cypher literal. Values are checked when built, so the
 /// recursion is at most [`MAX_DEPTH`] deep.
-fn write_value(value: &GraphParam, out: &mut Vec<u8>) {
+fn write_value<S: AsRef<str>>(value: &GraphParam<S>, out: &mut Vec<u8>) {
     match value {
         GraphParam::Null => out.extend_from_slice(b"null"),
         GraphParam::Boolean(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
@@ -447,7 +470,7 @@ fn write_value(value: &GraphParam, out: &mut Vec<u8>) {
         }
         GraphParam::String(s) => {
             out.push(b'"');
-            for &b in s.as_bytes() {
+            for &b in s.as_ref().as_bytes() {
                 match b {
                     b'\\' => out.extend_from_slice(b"\\\\"),
                     b'"' => out.extend_from_slice(b"\\\""),
@@ -474,7 +497,7 @@ fn write_value(value: &GraphParam, out: &mut Vec<u8>) {
                 if i > 0 {
                     out.extend_from_slice(b", ");
                 }
-                write_name(key, out);
+                write_name(key.as_ref(), out);
                 out.extend_from_slice(b": ");
                 write_value(item, out);
             }
@@ -647,9 +670,63 @@ mod tests {
         assert!(prefix(vec![("p", nested(100))]).starts_with("CYPHER `p`={`k`: ["));
     }
 
+    fn owned(value: GraphParam<&str>) -> GraphParam {
+        match value {
+            GraphParam::Null => GraphParam::Null,
+            GraphParam::Boolean(b) => GraphParam::Boolean(b),
+            GraphParam::Integer(i) => GraphParam::Integer(i),
+            GraphParam::Double(d) => GraphParam::Double(d),
+            GraphParam::String(s) => GraphParam::String(s.to_string()),
+            GraphParam::List(items) => GraphParam::List(items.into_iter().map(owned).collect()),
+            GraphParam::Map(entries) => GraphParam::Map(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), owned(v)))
+                    .collect(),
+            ),
+        }
+    }
+
     fn parse(tokens: &[&str]) -> GraphResult<(Option<NonZeroU64>, GraphParams)> {
         let tokens: Vec<&[u8]> = tokens.iter().map(|t| t.as_bytes()).collect();
-        parse_options(&tokens, 3)
+        let (timeout, params) = parse_options(&tokens, 3)?;
+        let params = params.0.into_iter().map(|(n, v)| (n.to_string(), owned(v)));
+        Ok((timeout, GraphParams(params.collect())))
+    }
+
+    #[test]
+    fn parsed_strings_borrow_the_tokens() {
+        let tokens: [&[u8]; 6] = [b"PARAM", b"name", b"L", b"1", b"S", b"a long value"];
+        let (_, params) = parse_options(&tokens, 3).unwrap();
+        let (name, value) = &params.0[0];
+        assert_eq!(name.as_ptr(), tokens[1].as_ptr());
+        let GraphParam::List(items) = value else {
+            panic!("{value:?}")
+        };
+        let GraphParam::String(s) = &items[0] else {
+            panic!("{items:?}")
+        };
+        assert_eq!(s.as_ptr(), tokens[5].as_ptr());
+    }
+
+    #[test]
+    fn integers_are_sized_exactly_in_the_prefix_hint() {
+        for i in [0, 7, -7, 10, 99, -100, i64::MAX, i64::MIN] {
+            assert_eq!(integer_len(i), i.to_string().len(), "{i}");
+        }
+        let params = GraphParams::new(vec![(
+            "l".into(),
+            GraphParam::List((0..1000).map(GraphParam::Integer).collect()),
+        )])
+        .unwrap();
+        let mut out = Vec::new();
+        params.write_prefix(&mut out);
+        let hint = params.prefix_len_hint();
+        assert!(
+            hint >= out.len() && hint - out.len() <= 8,
+            "{hint} vs {}",
+            out.len()
+        );
     }
 
     fn parse_err(tokens: &[&str]) -> String {
@@ -786,7 +863,7 @@ mod tests {
         let shown = format!("{params:?}");
         assert_eq!(shown, r#"{"user": ?, "n": ?}"#);
         assert!(!params.is_empty());
-        assert!(GraphParams::default().is_empty());
+        assert!(GraphParams::<String>::default().is_empty());
     }
 
     fn server_error(detail: &str) -> RedisError {

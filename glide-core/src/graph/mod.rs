@@ -206,7 +206,7 @@ fn server_command(
     kind: GraphQueryKind,
     graph: &[u8],
     query: &[u8],
-    params: &GraphParams,
+    params: &GraphParams<impl AsRef<str>>,
     server_timeout: Option<NonZeroU64>,
 ) -> Cmd {
     const COMPACT: &str = "--compact";
