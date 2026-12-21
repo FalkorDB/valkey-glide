@@ -23,9 +23,17 @@ by position, counting from 1. The query still runs on the server, so a write is 
 when its result can't be decoded: return properties (`n.name`) rather than the
 node itself.
 
-Every call waits for the client's request timeout. A longer query fails with a
-`TimeoutError` while it keeps running on the server, so a write's outcome is
-then unknown; use a client with a larger request timeout for long queries.
+Parameters are passed as `params=`, a mapping referred to as `$name` in the
+query. A FalkorDB syntax error shows the query with `CYPHER … ` in place of
+the parameters, so their values never reach errors or logs.
+
+Without `server_timeout=` a call waits for the client's request timeout. With
+it, FalkorDB stops a read that runs longer, and the client waits for that
+timeout plus 0.5 s instead. A query that outlasts the client's wait fails with
+a `TimeoutError` while it keeps running on the server, so a write's outcome is
+then unknown. FalkorDB enforces a write's timeout only when the server sets
+`TIMEOUT_DEFAULT` or `TIMEOUT_MAX`, so a write can still commit after the
+client gave up.
 
 A graph name or a query that holds a NUL byte is refused before anything is
 sent, since FalkorDB would cut it there. While a raw `MULTI` is open on the
@@ -35,6 +43,8 @@ the `MULTI` and the server queued the query, the call fails all the same, and
 
 Graph queries can't be added to a batch yet; use raw `GRAPH.*` commands there.
 """
+
+from typing import Any, Mapping, Optional
 
 from glide_shared.commands.server_modules.graph import (
     GraphResult,
@@ -46,7 +56,14 @@ from glide_shared.constants import TEncodable
 from ..glide_client import TGlideClient
 
 
-async def query(client: TGlideClient, graph: TEncodable, query: str) -> GraphResult:
+async def query(
+    client: TGlideClient,
+    graph: TEncodable,
+    query: str,
+    *,
+    params: Optional[Mapping[str, Any]] = None,
+    server_timeout: Optional[int] = None,
+) -> GraphResult:
     """
     Runs a Cypher query on `graph` (`GRAPH.QUERY`), on the primary that owns the
     graph's key.
@@ -57,7 +74,20 @@ async def query(client: TGlideClient, graph: TEncodable, query: str) -> GraphRes
     Args:
         client (TGlideClient): The client to execute the command.
         graph (TEncodable): The graph name, a key.
-        query (str): The Cypher query.
+        query (str): The Cypher query. It refers to parameters as `$name`.
+        params (Optional[Mapping[str, Any]]): The query's parameters, by name.
+            Values may be None, bool, int, float, str, a list or tuple of
+            values, or a mapping with str keys; any other type raises
+            `TypeError`. glide-core checks names and values: an empty name,
+            a backtick or NUL byte in a name or map key, a repeated name or
+            map key, NaN, infinity, an int outside 64 bits or nesting past
+            100 levels raises `RequestError`, giving the parameter's
+            position, never its value.
+        server_timeout (Optional[int]): FalkorDB's `TIMEOUT` for the query,
+            in milliseconds, at least 1. The client then waits for it plus
+            0.5 s instead of its request timeout. FalkorDB enforces a
+            write's timeout only when the server sets `TIMEOUT_DEFAULT` or
+            `TIMEOUT_MAX`.
 
     Returns:
         GraphResult: The columns, rows and statistics.
@@ -67,11 +97,20 @@ async def query(client: TGlideClient, graph: TEncodable, query: str) -> GraphRes
         >>> result.statistics.nodes_created
             1
     """
-    reply = await client._graph_command(_GraphRequest.query(graph, query))
+    reply = await client._graph_command(
+        _GraphRequest.query(graph, query, params, server_timeout)
+    )
     return _decode_query_reply(reply)
 
 
-async def ro_query(client: TGlideClient, graph: TEncodable, query: str) -> GraphResult:
+async def ro_query(
+    client: TGlideClient,
+    graph: TEncodable,
+    query: str,
+    *,
+    params: Optional[Mapping[str, Any]] = None,
+    server_timeout: Optional[int] = None,
+) -> GraphResult:
     """
     Runs a read-only Cypher query on `graph` (`GRAPH.RO_QUERY`). It follows the
     client's read-from setting, so it may run on a replica. The server rejects a
@@ -80,7 +119,20 @@ async def ro_query(client: TGlideClient, graph: TEncodable, query: str) -> Graph
     Args:
         client (TGlideClient): The client to execute the command.
         graph (TEncodable): The graph name, a key.
-        query (str): The Cypher query.
+        query (str): The Cypher query. It refers to parameters as `$name`.
+        params (Optional[Mapping[str, Any]]): The query's parameters, by name.
+            Values may be None, bool, int, float, str, a list or tuple of
+            values, or a mapping with str keys; any other type raises
+            `TypeError`. glide-core checks names and values: an empty name,
+            a backtick or NUL byte in a name or map key, a repeated name or
+            map key, NaN, infinity, an int outside 64 bits or nesting past
+            100 levels raises `RequestError`, giving the parameter's
+            position, never its value.
+        server_timeout (Optional[int]): FalkorDB's `TIMEOUT` for the query,
+            in milliseconds, at least 1. The client then waits for it plus
+            0.5 s instead of its request timeout. FalkorDB enforces a
+            write's timeout only when the server sets `TIMEOUT_DEFAULT` or
+            `TIMEOUT_MAX`.
 
     Returns:
         GraphResult: The columns, rows and statistics.
@@ -90,5 +142,7 @@ async def ro_query(client: TGlideClient, graph: TEncodable, query: str) -> Graph
         >>> result.as_dicts()
             [{'name': 'Alice'}]
     """
-    reply = await client._graph_command(_GraphRequest.ro_query(graph, query))
+    reply = await client._graph_command(
+        _GraphRequest.ro_query(graph, query, params, server_timeout)
+    )
     return _decode_query_reply(reply)

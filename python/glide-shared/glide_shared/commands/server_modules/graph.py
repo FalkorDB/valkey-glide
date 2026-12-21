@@ -7,7 +7,7 @@ reply into a versioned tagged form, `[1, columns, rows, statistics]`, with each
 cell a `[tag, payload]` pair. This module turns that into Python values.
 """
 
-from typing import Any, Dict, Iterator, List, Union
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Union
 
 from glide_shared.constants import TEncodable
 from glide_shared.exceptions import RequestError
@@ -27,6 +27,11 @@ _MAP = 10
 # The exact Python type of each scalar tag's payload. Exact, so that `True`
 # isn't taken for an integer.
 _SCALAR_TYPES = {_INTEGER: int, _DOUBLE: float, _BOOLEAN: bool}
+
+# Parameters nest at most this deep; glide-core refuses deeper values. The
+# encoder stops one level past it, so a list that holds itself can't recurse
+# forever.
+_MAX_PARAM_DEPTH = 100
 
 _COUNTERS = (
     "labels_added",
@@ -56,21 +61,108 @@ class _GraphRequest:
         raise TypeError("use _GraphRequest.query() or _GraphRequest.ro_query()")
 
     @classmethod
-    def _new(cls, request_type: int, graph: TEncodable, query: str) -> "_GraphRequest":
+    def _new(
+        cls,
+        request_type: int,
+        graph: TEncodable,
+        query: str,
+        params: Optional[Mapping[str, Any]],
+        server_timeout: Optional[int],
+    ) -> "_GraphRequest":
+        args: List[TEncodable] = [graph, query]
+        if server_timeout is not None:
+            # bool is an int; refuse it rather than send TIMEOUT 1.
+            if type(server_timeout) is bool or not isinstance(server_timeout, int):
+                raise TypeError(
+                    "server_timeout must be an int (milliseconds), got "
+                    f"{type(server_timeout).__name__}"
+                )
+            args += ["TIMEOUT", str(server_timeout)]
+        if params is not None:
+            _encode_params(params, args)
         request = object.__new__(cls)
         request.request_type = request_type
-        request.args = [graph, query]
+        request.args = args
         return request
 
     @classmethod
-    def query(cls, graph: TEncodable, query: str) -> "_GraphRequest":
-        """`GRAPH.QUERY graph query`."""
-        return cls._new(RequestType.GraphQuery, graph, query)
+    def query(
+        cls,
+        graph: TEncodable,
+        query: str,
+        params: Optional[Mapping[str, Any]] = None,
+        server_timeout: Optional[int] = None,
+    ) -> "_GraphRequest":
+        """`GRAPH.QUERY graph query`, with glide-core's tokens for the options."""
+        return cls._new(RequestType.GraphQuery, graph, query, params, server_timeout)
 
     @classmethod
-    def ro_query(cls, graph: TEncodable, query: str) -> "_GraphRequest":
-        """`GRAPH.RO_QUERY graph query`."""
-        return cls._new(RequestType.GraphRoQuery, graph, query)
+    def ro_query(
+        cls,
+        graph: TEncodable,
+        query: str,
+        params: Optional[Mapping[str, Any]] = None,
+        server_timeout: Optional[int] = None,
+    ) -> "_GraphRequest":
+        """`GRAPH.RO_QUERY graph query`, with glide-core's tokens for the options."""
+        return cls._new(RequestType.GraphRoQuery, graph, query, params, server_timeout)
+
+
+def _encode_params(params: Mapping[str, Any], out: List[TEncodable]) -> None:
+    """Appends one `PARAM name <value>` group per parameter, in glide-core's
+    internal token form. Only types are checked here; glide-core checks names
+    and values (NaN, integer range, duplicates, nesting) and refuses by
+    position. Errors never hold a value."""
+    if not isinstance(params, Mapping):
+        raise TypeError(
+            f"params must be a mapping of names to values, got {type(params).__name__}"
+        )
+    for position, (name, value) in enumerate(params.items(), 1):
+        if not isinstance(name, str):
+            raise TypeError(
+                f"graph parameter {position}: the name must be a str, "
+                f"got {type(name).__name__}"
+            )
+        out += ["PARAM", name]
+        _encode_param(value, out, position, 0)
+
+
+def _encode_param(value: Any, out: List[TEncodable], position: int, depth: int) -> None:
+    if value is None:
+        out.append("N")
+    elif isinstance(value, bool):  # before int: every bool is an int
+        out += ["B", "1" if value else "0"]
+    elif isinstance(value, int):
+        out += ["I", str(int(value))]
+    elif isinstance(value, float):
+        out += ["D", repr(float(value))]
+    elif isinstance(value, str):
+        out += ["S", value]
+    elif isinstance(value, (list, tuple, Mapping)):
+        if depth > _MAX_PARAM_DEPTH:
+            raise RequestError(
+                f"graph parameter {position}: a list or map is nested more than "
+                f"{_MAX_PARAM_DEPTH} levels"
+            )
+        if isinstance(value, Mapping):
+            out += ["M", str(len(value))]
+            for key, item in value.items():
+                if not isinstance(key, str):
+                    raise TypeError(
+                        f"graph parameter {position}: a map key must be a str, "
+                        f"got {type(key).__name__}"
+                    )
+                out.append(key)
+                _encode_param(item, out, position, depth + 1)
+        else:
+            out += ["L", str(len(value))]
+            for item in value:
+                _encode_param(item, out, position, depth + 1)
+    else:
+        raise TypeError(
+            f"graph parameter {position}: {type(value).__name__} can't be sent; "
+            "use None, bool, int, float, str, list, tuple or a mapping with str keys"
+        )
 
 
 class GraphStatistics:

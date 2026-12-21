@@ -318,3 +318,81 @@ def test_graph_row_fast_path_matches_the_cell_decoder():
         fast = outcome(lambda: result.rows[0][0])
         slow = outcome(lambda: _value(cell, 1, 1))
         assert fast == slow, cell
+
+
+def test_graph_request_writes_options_as_core_tokens():
+    request = _GraphRequest.query(
+        "g",
+        "RETURN $a",
+        params={
+            "n": None,
+            "t": True,
+            "f": False,
+            "i": -42,
+            "d": 1.0,
+            "s": "x",
+            "l": [1, ("a", None)],
+            "m": {"k": {"z": 0.5}},
+        },
+        server_timeout=1500,
+    )
+    assert request.request_type == RequestType.GraphQuery
+    assert request.args == [
+        "g",
+        "RETURN $a",
+        "TIMEOUT", "1500",
+        "PARAM", "n", "N",
+        "PARAM", "t", "B", "1",
+        "PARAM", "f", "B", "0",
+        "PARAM", "i", "I", "-42",
+        "PARAM", "d", "D", "1.0",
+        "PARAM", "s", "S", "x",
+        "PARAM", "l", "L", "2", "I", "1", "L", "2", "S", "a", "N",
+        "PARAM", "m", "M", "1", "k", "M", "1", "z", "D", "0.5",
+    ]  # fmt: skip
+    ro = _GraphRequest.ro_query("g", "RETURN 1", params={})
+    assert (ro.request_type, ro.args) == (RequestType.GraphRoQuery, ["g", "RETURN 1"])
+
+
+def test_graph_request_writes_doubles_in_their_round_trip_form():
+    for value in (0.1, 1e300, -0.0, 5e-324, math.inf, math.nan):
+        args = _GraphRequest.query("g", "RETURN $d", params={"d": value}).args
+        assert args[-1] == repr(value)
+
+
+def test_graph_request_refuses_types_it_cannot_encode_without_the_value():
+    secret = "secret-value-7f3a"
+    for params, expected in [
+        ({"p": b"secret-value-7f3a"}, "graph parameter 1: bytes can't be sent"),
+        ({"a": 1, "p": {secret}}, "graph parameter 2: set can't be sent"),
+        ({"p": [object()]}, "graph parameter 1: object can't be sent"),
+        ({1: secret}, "graph parameter 1: the name must be a str, got int"),
+        ({"p": {2: secret}}, "graph parameter 1: a map key must be a str, got int"),
+        ([("p", secret)], "params must be a mapping"),
+    ]:
+        with pytest.raises(TypeError) as info:
+            _GraphRequest.query("g", "RETURN 1", params=params)  # type: ignore[arg-type]
+        assert expected in str(info.value)
+        assert secret not in str(info.value)
+
+
+def test_graph_request_checks_the_server_timeout_type_only():
+    for bad in (True, 1.5, "100"):
+        with pytest.raises(TypeError, match="server_timeout must be an int"):
+            _GraphRequest.query("g", "RETURN 1", server_timeout=bad)  # type: ignore[arg-type]
+    # Range checks are glide-core's: these are sent, and core refuses them.
+    for value in (0, -1, 2**70):
+        args = _GraphRequest.query("g", "RETURN 1", server_timeout=value).args
+        assert args[2:] == ["TIMEOUT", str(value)]
+
+
+def test_graph_request_leaves_nesting_to_core_and_stops_runaway_recursion():
+    value: Any = None
+    for _ in range(101):  # one level past core's limit: core refuses it
+        value = [value]
+    args = _GraphRequest.query("g", "RETURN $p", params={"p": value}).args
+    assert args.count("L") == 101
+    looped: list = []
+    looped.append(looped)
+    with pytest.raises(RequestError, match="graph parameter 1: .*nested more than 100"):
+        _GraphRequest.query("g", "RETURN $p", params={"p": looped})

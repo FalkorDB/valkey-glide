@@ -13,10 +13,11 @@ import os
 
 import pytest
 from glide_shared.config import ProtocolVersion
-from glide_shared.exceptions import RequestError
+from glide_shared.exceptions import RequestError, TimeoutError
 from glide_sync import glide_graph
 from glide_sync.glide_client import TGlideClient
 
+from tests.sync_tests.conftest import create_sync_client
 from tests.utils.utils import get_random_string
 
 
@@ -119,3 +120,60 @@ class TestSyncGraph:
         )
         assert result.rows == [["h\u00e9llo \u2713"]]
         glide_sync_client.custom_command(["GRAPH.DELETE", graph])
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    def test_sync_graph_parameters_round_trip(self, glide_sync_client: TGlideClient):
+        require_graph_module(glide_sync_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        params = {
+            "n": None,
+            "b": False,
+            "i": 2**63 - 1,
+            "d": 1.0,
+            "s": 'quote " backslash \\ nul \0',
+            "l": (1, "a"),
+            "m": {"z": {"y": [None]}},
+        }
+        result = glide_graph.query(
+            glide_sync_client,
+            graph,
+            "RETURN $n, $b, $i, $d, $s, $l, $m",
+            params=params,
+        )
+        assert result.rows == [
+            [None, False, 2**63 - 1, 1.0, params["s"], [1, "a"], {"z": {"y": [None]}}]
+        ]
+        secret = "secret-value-7f3a"
+        with pytest.raises(RequestError) as info:
+            glide_graph.query(
+                glide_sync_client, graph, "RETURN $p +", params={"p": secret}
+            )
+        assert secret not in str(info.value)
+        assert "CYPHER … " in str(info.value)
+        with pytest.raises(TypeError, match="graph parameter 1: bytes"):
+            glide_graph.query(glide_sync_client, graph, "RETURN $p", params={"p": b"x"})
+        glide_sync_client.custom_command(["GRAPH.DELETE", graph])
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    def test_sync_graph_server_timeout_extends_the_clients_wait(
+        self, request, cluster_mode: bool, glide_sync_client: TGlideClient
+    ):
+        require_graph_module(glide_sync_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        # About 1.2 s on FalkorDB 6.4: longer than the 200 ms request timeout.
+        slow = "UNWIND range(1, 60000000) AS x RETURN count(x)"
+        client = create_sync_client(
+            request, cluster_mode=cluster_mode, request_timeout=200
+        )
+        try:
+            with pytest.raises(TimeoutError):
+                glide_graph.query(client, graph, slow)
+            result = glide_graph.query(client, graph, slow, server_timeout=10000)
+            assert result.rows == [[60000000]]
+            result = glide_graph.ro_query(client, graph, slow, server_timeout=10000)
+            assert result.rows == [[60000000]]
+        finally:
+            glide_sync_client.custom_command(["GRAPH.DELETE", graph])
+            client.close()

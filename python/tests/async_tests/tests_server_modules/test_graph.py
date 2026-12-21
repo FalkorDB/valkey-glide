@@ -15,8 +15,9 @@ import pytest
 from glide import glide_graph
 from glide.glide_client import TGlideClient
 from glide_shared.config import ProtocolVersion
-from glide_shared.exceptions import RequestError
+from glide_shared.exceptions import RequestError, TimeoutError
 
+from tests.async_tests.conftest import create_client
 from tests.utils.utils import get_random_string
 
 
@@ -120,3 +121,74 @@ class TestGraph:
         )
         assert result.rows == [["h\u00e9llo \u2713"]]
         await glide_client.custom_command(["GRAPH.DELETE", graph])
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_graph_parameters_round_trip(self, glide_client: TGlideClient):
+        await require_graph_module(glide_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        text = 'quote " backslash \\ nul \0 " RETURN 1 //'
+        params = {
+            "n": None,
+            "b": True,
+            "min": -(2**63),
+            "max": 2**63 - 1,
+            "d": 1.0,
+            "s": text,
+            "l": [1, "a", None],
+            "m": {"z": 1, "a b": [2.5]},
+        }
+        result = await glide_graph.query(
+            glide_client,
+            graph,
+            "RETURN $n, $b, $min, $max, $d, $s, $l, $m",
+            params=params,
+        )
+        assert result.rows == [list(params.values())]
+        assert type(result.rows[0][4]) is float
+        assert list(result.rows[0][7]) == ["z", "a b"]
+
+        secret = "secret-value-7f3a"
+        with pytest.raises(RequestError) as info:
+            await glide_graph.query(
+                glide_client, graph, "RETURN $p +", params={"p": secret}
+            )
+        assert secret not in str(info.value)
+        assert "CYPHER … " in str(info.value)
+        # Value checks are core's: refused before sending, by position.
+        with pytest.raises(RequestError, match="parameter 1: a double must be finite"):
+            await glide_graph.query(
+                glide_client, graph, "RETURN $x", params={"x": float("nan")}
+            )
+        with pytest.raises(RequestError):
+            await glide_graph.query(
+                glide_client, graph, "RETURN $x", params={"x": 2**63}
+            )
+        await glide_client.custom_command(["GRAPH.DELETE", graph])
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    async def test_graph_server_timeout_extends_the_clients_wait(
+        self, request, cluster_mode: bool, glide_client: TGlideClient
+    ):
+        await require_graph_module(glide_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        # About 1.2 s on FalkorDB 6.4: longer than the 200 ms request timeout.
+        slow = "UNWIND range(1, 60000000) AS x RETURN count(x)"
+        client = await create_client(
+            request, cluster_mode=cluster_mode, request_timeout=200
+        )
+        try:
+            with pytest.raises(TimeoutError):
+                await glide_graph.query(client, graph, slow)
+            result = await glide_graph.query(client, graph, slow, server_timeout=10000)
+            assert result.rows == [[60000000]]
+            result = await glide_graph.ro_query(
+                client, graph, slow, server_timeout=10000
+            )
+            assert result.rows == [[60000000]]
+            with pytest.raises(RequestError):
+                await glide_graph.query(client, graph, "RETURN 1", server_timeout=0)
+        finally:
+            await glide_client.custom_command(["GRAPH.DELETE", graph])
+            await client.close()
