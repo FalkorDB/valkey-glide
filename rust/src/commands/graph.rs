@@ -180,11 +180,8 @@ impl GraphValue {
         use glide_core::graph::GraphValue as Core;
         Ok(match value {
             Core::Null => GraphValue::Null,
-            // Core checked the UTF-8; this is the one copy into a `String`.
-            Core::String(s) => GraphValue::String(
-                String::from_utf8(Vec::from(s))
-                    .map_err(|_| GlideError::Request("a graph string is not valid UTF-8".into()))?,
-            ),
+            // The one copy into a `String`.
+            Core::String(s) => GraphValue::String(s.as_str().to_owned()),
             Core::Integer(i) => GraphValue::Integer(i),
             Core::Boolean(b) => GraphValue::Boolean(b),
             Core::Double(d) => GraphValue::Double(d),
@@ -194,8 +191,8 @@ impl GraphValue {
                     .map(GraphValue::from_core)
                     .collect::<ValkeyResult<_>>()?,
             ),
-            Core::Map(entries) => GraphValue::Map(
-                entries
+            Core::Map(map) => GraphValue::Map(
+                map.into_entries()
                     .into_iter()
                     .map(|(k, v)| Ok((k, GraphValue::from_core(v)?)))
                     .collect::<ValkeyResult<_>>()?,
@@ -889,7 +886,8 @@ mod tests {
             use glide_core::graph::GraphValue as Core;
             match got {
                 Core::List(items) => items.iter().for_each(|v| core_map_keys(v, out)),
-                Core::Map(entries) => {
+                Core::Map(map) => {
+                    let entries = map.entries();
                     out.push(entries.iter().map(|(k, _)| k.clone()).collect());
                     entries.iter().for_each(|(_, v)| core_map_keys(v, out));
                 }
