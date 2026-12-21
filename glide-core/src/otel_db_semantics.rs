@@ -123,6 +123,9 @@ fn masking_pattern(cmd_name: &str) -> MaskingPattern {
 /// Serialize command arguments for `db.query.text`, hiding sensitive values
 /// according to the command's `MaskingPattern`.
 pub fn serialize_query_text(cmd: &Cmd) -> Option<String> {
+    if cmd.is_typed_graph_call() {
+        return serialize_typed_graph_call(cmd);
+    }
     let mut args = cmd.args_iter().filter_map(|arg| match arg {
         Arg::Simple(b) => Some(String::from_utf8_lossy(b).into_owned()),
         _ => None,
@@ -171,6 +174,20 @@ pub fn serialize_query_text(cmd: &Cmd) -> Option<String> {
     }
 
     Some(parts.join(" "))
+}
+
+/// `db.query.text` for a typed graph call: the command and the graph name,
+/// as `SET` shows its key, then one `?` for the query. The query can hold
+/// values written inline, and the binding's arguments after it (the server
+/// timeout and the parameters, in an internal token form) are left out. Raw
+/// `GRAPH.*` commands stay fully masked, the default, since their query can
+/// carry a `CYPHER` prefix with parameter values.
+fn serialize_typed_graph_call(cmd: &Cmd) -> Option<String> {
+    let name = String::from_utf8_lossy(cmd.arg_idx(0)?);
+    Some(match cmd.arg_idx(1) {
+        Some(graph) => format!("{name} {} ?", String::from_utf8_lossy(graph)),
+        None => name.into_owned(),
+    })
 }
 
 // OTel semantic conventions require `db.system.name` = "redis" for Redis-compatible clients.
@@ -329,6 +346,39 @@ mod tests {
             "BITCOUNT flags:user:42 0 -1",
         ),
     ];
+
+    #[test]
+    fn test_a_typed_graph_call_shows_only_its_graph_and_a_raw_one_nothing() {
+        let tokens = [
+            "social",
+            "MATCH (u {pw: 'inline-secret'}) RETURN u",
+            "TIMEOUT",
+            "1000",
+            "PARAM",
+            "name",
+            "S",
+            "param-secret",
+        ];
+        for kind in [
+            crate::graph::GraphQueryKind::Query,
+            crate::graph::GraphQueryKind::RoQuery,
+        ] {
+            let mut typed = crate::graph::typed_command(kind);
+            for arg in tokens {
+                typed.arg(arg);
+            }
+            let name = String::from_utf8_lossy(typed.arg_idx(0).unwrap()).into_owned();
+            assert_eq!(
+                serialize_query_text(&typed).unwrap(),
+                format!("{name} social ?")
+            );
+        }
+        let raw = make_cmd("GRAPH.QUERY", &tokens);
+        let text = serialize_query_text(&raw).unwrap();
+        assert_eq!(text, "GRAPH.QUERY ? ? ? ? ? ? ? ?");
+        let bare = crate::graph::typed_command(crate::graph::GraphQueryKind::Query);
+        assert_eq!(serialize_query_text(&bare).unwrap(), "GRAPH.QUERY");
+    }
 
     #[test]
     fn test_serialize_query_text() {
