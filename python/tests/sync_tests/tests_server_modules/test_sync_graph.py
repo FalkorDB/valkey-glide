@@ -153,6 +153,22 @@ class TestSyncGraph:
         assert "CYPHER … " in str(info.value)
         with pytest.raises(TypeError, match="graph parameter 1: bytes"):
             glide_graph.query(glide_sync_client, graph, "RETURN $p", params={"p": b"x"})
+        # glide-core's refusals reach sync callers through the FFI.
+        with pytest.raises(RequestError, match="parameter 1: a double must be finite"):
+            glide_graph.query(
+                glide_sync_client, graph, "RETURN $x", params={"x": float("nan")}
+            )
+        with pytest.raises(RequestError) as info:
+            glide_graph.query(
+                glide_sync_client, graph, "RETURN $x", params={"x": 2**63}
+            )
+        assert str(2**63) not in str(info.value)
+        with pytest.raises(RequestError):
+            glide_graph.query(glide_sync_client, graph, "RETURN 1", server_timeout=0)
+        result = glide_graph.ro_query(
+            glide_sync_client, graph, "RETURN $x", params={"x": 7}
+        )
+        assert result.rows == [[7]]
         glide_sync_client.custom_command(["GRAPH.DELETE", graph])
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
@@ -174,6 +190,9 @@ class TestSyncGraph:
             assert result.rows == [[60000000]]
             result = glide_graph.ro_query(client, graph, slow, server_timeout=10000)
             assert result.rows == [[60000000]]
+            with pytest.raises(RequestError, match="timed out") as info:
+                glide_graph.ro_query(client, graph, slow, server_timeout=20)
+            assert not isinstance(info.value, TimeoutError)
         finally:
             glide_sync_client.custom_command(["GRAPH.DELETE", graph])
             client.close()

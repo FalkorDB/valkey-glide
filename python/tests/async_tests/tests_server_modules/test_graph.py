@@ -160,10 +160,15 @@ class TestGraph:
             await glide_graph.query(
                 glide_client, graph, "RETURN $x", params={"x": float("nan")}
             )
-        with pytest.raises(RequestError):
+        with pytest.raises(RequestError) as info:
             await glide_graph.query(
                 glide_client, graph, "RETURN $x", params={"x": 2**63}
             )
+        assert str(2**63) not in str(info.value)
+        result = await glide_graph.ro_query(
+            glide_client, graph, "RETURN $x", params={"x": 7}
+        )
+        assert result.rows == [[7]]
         await glide_client.custom_command(["GRAPH.DELETE", graph])
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
@@ -187,6 +192,10 @@ class TestGraph:
                 client, graph, slow, server_timeout=10000
             )
             assert result.rows == [[60000000]]
+            # FalkorDB stops the read itself: its error, not the client's timeout.
+            with pytest.raises(RequestError, match="timed out") as info:
+                await glide_graph.ro_query(client, graph, slow, server_timeout=20)
+            assert not isinstance(info.value, TimeoutError)
             with pytest.raises(RequestError):
                 await glide_graph.query(client, graph, "RETURN 1", server_timeout=0)
         finally:

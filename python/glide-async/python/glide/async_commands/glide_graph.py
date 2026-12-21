@@ -25,11 +25,16 @@ node itself.
 
 Parameters are passed as `params=`, a mapping referred to as `$name` in the
 query. A FalkorDB syntax error shows the query with `CYPHER … ` in place of
-the parameters, so their values never reach errors or logs.
+the parameters, so it doesn't quote their values:
+
+    >>> result = await glide_graph.ro_query(
+    ...     client, "social", "MATCH (p:Person {name: $name}) RETURN p.age",
+    ...     params={"name": "Alice"})
 
 Without `server_timeout=` a call waits for the client's request timeout. With
-it, FalkorDB stops a read that runs longer, and the client waits for that
-timeout plus 0.5 s instead. A query that outlasts the client's wait fails with
+it, FalkorDB stops a read that runs longer, and the call fails with
+FalkorDB's error, a `RequestError`; the client waits for that timeout plus
+0.5 s instead of its request timeout. A query that outlasts the client's wait fails with
 a `TimeoutError` while it keeps running on the server, so a write's outcome is
 then unknown. FalkorDB enforces a write's timeout only when the server sets
 `TIMEOUT_DEFAULT` or `TIMEOUT_MAX`, so a write can still commit after the
@@ -80,11 +85,12 @@ async def query(
             values, or a mapping with str keys; any other type raises
             `TypeError`. glide-core checks names and values: an empty name,
             a backtick or NUL byte in a name or map key, a repeated name or
-            map key, NaN, infinity, an int outside 64 bits or nesting past
-            100 levels raises `RequestError`, giving the parameter's
-            position, never its value.
+            map key, a NaN, infinite or subnormal float, an int outside 64
+            bits or nesting past 100 levels raises `RequestError`, which
+            never holds the value.
         server_timeout (Optional[int]): FalkorDB's `TIMEOUT` for the query,
-            in milliseconds, at least 1. The client then waits for it plus
+            in milliseconds. A bool or non-int raises `TypeError`; 0 or
+            less raises `RequestError`. The client then waits for it plus
             0.5 s instead of its request timeout. FalkorDB enforces a
             write's timeout only when the server sets `TIMEOUT_DEFAULT` or
             `TIMEOUT_MAX`.
@@ -125,11 +131,12 @@ async def ro_query(
             values, or a mapping with str keys; any other type raises
             `TypeError`. glide-core checks names and values: an empty name,
             a backtick or NUL byte in a name or map key, a repeated name or
-            map key, NaN, infinity, an int outside 64 bits or nesting past
-            100 levels raises `RequestError`, giving the parameter's
-            position, never its value.
+            map key, a NaN, infinite or subnormal float, an int outside 64
+            bits or nesting past 100 levels raises `RequestError`, which
+            never holds the value.
         server_timeout (Optional[int]): FalkorDB's `TIMEOUT` for the query,
-            in milliseconds, at least 1. The client then waits for it plus
+            in milliseconds. A bool or non-int raises `TypeError`; 0 or
+            less raises `RequestError`. The client then waits for it plus
             0.5 s instead of its request timeout. FalkorDB enforces a
             write's timeout only when the server sets `TIMEOUT_DEFAULT` or
             `TIMEOUT_MAX`.

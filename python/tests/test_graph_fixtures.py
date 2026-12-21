@@ -5,6 +5,7 @@ so it can't drift from core's tagged form or from the other bindings."""
 import gc
 import json
 import math
+from enum import IntEnum
 from pathlib import Path
 from typing import Any
 
@@ -341,23 +342,86 @@ def test_graph_request_writes_options_as_core_tokens():
         "g",
         "RETURN $a",
         "TIMEOUT", "1500",
-        "PARAM", "n", "N",
-        "PARAM", "t", "B", "1",
-        "PARAM", "f", "B", "0",
-        "PARAM", "i", "I", "-42",
-        "PARAM", "d", "D", "1.0",
-        "PARAM", "s", "S", "x",
-        "PARAM", "l", "L", "2", "I", "1", "L", "2", "S", "a", "N",
-        "PARAM", "m", "M", "1", "k", "M", "1", "z", "D", "0.5",
+        "PARAM", b"n", "N",
+        "PARAM", b"t", "B", "1",
+        "PARAM", b"f", "B", "0",
+        "PARAM", b"i", "I", "-42",
+        "PARAM", b"d", "D", "1.0",
+        "PARAM", b"s", "S", b"x",
+        "PARAM", b"l", "L", "2", "I", "1", "L", "2", "S", b"a", "N",
+        "PARAM", b"m", "M", "1", b"k", "M", "1", b"z", "D", "0.5",
     ]  # fmt: skip
     ro = _GraphRequest.ro_query("g", "RETURN 1", params={})
     assert (ro.request_type, ro.args) == (RequestType.GraphRoQuery, ["g", "RETURN 1"])
+    ro = _GraphRequest.ro_query("g", "RETURN $a", params={"a": 1}, server_timeout=5)
+    assert ro.args == ["g", "RETURN $a", "TIMEOUT", "5", "PARAM", b"a", "I", "1"]
 
 
 def test_graph_request_writes_doubles_in_their_round_trip_form():
     for value in (0.1, 1e300, -0.0, 5e-324, math.inf, math.nan):
         args = _GraphRequest.query("g", "RETURN $d", params={"d": value}).args
         assert args[-1] == repr(value)
+
+
+def test_graph_request_encodes_subclasses_by_value():
+    class Level(IntEnum):
+        HIGH = 3
+
+    class Shown(float):
+        def __repr__(self) -> str:
+            return "bad"
+
+    class Ms(int):
+        def __str__(self) -> str:
+            return "bad"
+
+    class Text(str):
+        pass
+
+    args = _GraphRequest.query(
+        "g",
+        "RETURN 1",
+        params={"e": Level.HIGH, "m": Ms(9), "f": Shown(1.5), "t": Text("x")},
+        server_timeout=Ms(7),
+    ).args
+    assert args == ["g", "RETURN 1", "TIMEOUT", "7", "PARAM", b"e", "I", "3", "PARAM", b"m", "I", "9",
+                    "PARAM", b"f", "D", "1.5", "PARAM", b"t", "S", b"x"]  # fmt: skip
+
+
+def test_graph_request_counts_what_it_writes():
+    class WrongLen(dict):
+        def __len__(self) -> int:
+            return 2
+
+    args = _GraphRequest.query(
+        "g", "RETURN 1", params={"a": WrongLen(x=1), "b": "s"}
+    ).args
+    assert args[2:] == [
+        "PARAM",
+        b"a",
+        "M",
+        "1",
+        b"x",
+        "I",
+        "1",
+        "PARAM",
+        b"b",
+        "S",
+        b"s",
+    ]
+
+
+def test_graph_request_refuses_invalid_utf8_without_the_text():
+    secret = "secret-value-7f3a\ud800"
+    for params, what in [
+        ({"p": secret}, "a str"),
+        ({"p": {secret: 1}}, "a map key"),
+        ({secret: 1}, "the name"),
+    ]:
+        with pytest.raises(TypeError) as info:
+            _GraphRequest.query("g", "RETURN 1", params=params)
+        assert str(info.value) == f"graph parameter 1: {what} must be valid UTF-8"
+        assert info.value.__cause__ is None and info.value.__suppress_context__
 
 
 def test_graph_request_refuses_types_it_cannot_encode_without_the_value():
@@ -392,7 +456,9 @@ def test_graph_request_leaves_nesting_to_core_and_stops_runaway_recursion():
         value = [value]
     args = _GraphRequest.query("g", "RETURN $p", params={"p": value}).args
     assert args.count("L") == 101
+    with pytest.raises(RequestError, match="parameter 1: .*nested more than 100"):
+        _GraphRequest.query("g", "RETURN $p", params={"p": [value]})
     looped: list = []
     looped.append(looped)
-    with pytest.raises(RequestError, match="graph parameter 1: .*nested more than 100"):
+    with pytest.raises(RequestError, match="^parameter 1: .*nested more than 100"):
         _GraphRequest.query("g", "RETURN $p", params={"p": looped})

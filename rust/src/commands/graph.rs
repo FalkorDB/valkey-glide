@@ -37,14 +37,31 @@
 //!
 //! Parameters go in [`GraphQueryOptions::params`], built with
 //! [`params!`](crate::params) or [`GraphParams`], and are referred to as
-//! `$name` in the query. They are checked when the call is made: a name or
-//! value FalkorDB can't take fails with a [`GlideError::Request`] that gives
-//! the parameter's position, never its value. A FalkorDB syntax error shows
-//! the query with `CYPHER … ` in place of the parameters.
+//! `$name` in the query. They are checked when the call is made, before
+//! anything is sent: a name or value FalkorDB can't take fails with a
+//! [`GlideError::Request`] that never holds the value. A FalkorDB syntax
+//! error shows the query with `CYPHER … ` in place of the parameters, so it
+//! doesn't quote their values.
+//!
+//! ```rust,no_run
+//! use glide::commands::graph::{GraphCommands, GraphQueryOptions};
+//! use glide::params;
+//! # async fn demo(client: glide::GlideClient) -> glide::ValkeyResult<()> {
+//! let res = client
+//!     .graph_ro_query(
+//!         "social",
+//!         "MATCH (p:Person {name: $name}) RETURN p.age",
+//!         GraphQueryOptions::default().params(params! { "name" => "Alice" }),
+//!     )
+//!     .await?;
+//! # Ok(()) }
+//! ```
 //!
 //! Without [`GraphQueryOptions::server_timeout`] a call waits for the
 //! client's request timeout. With it, FalkorDB stops a read that runs
-//! longer, and the client waits for that timeout plus 0.5 s instead. A query
+//! longer, and the call fails with FalkorDB's error, a
+//! [`GlideError::Request`]; the client waits for that timeout plus 0.5 s
+//! instead of its request timeout. A query
 //! that outlasts the client's wait fails with a [`GlideError::Timeout`] while
 //! it keeps running on the server, so a write's outcome is then unknown.
 //! FalkorDB enforces a write's server timeout only when the server sets
@@ -167,7 +184,8 @@ impl GraphQueryOptions {
 
     /// FalkorDB's `TIMEOUT` for the query, in whole milliseconds rounded up.
     /// The client then waits for it plus 0.5 s instead of its request
-    /// timeout. A zero timeout fails the call. FalkorDB enforces a write's
+    /// timeout. A zero timeout, or one over `u64::MAX` milliseconds, fails
+    /// the call with a [`GlideError::Request`]. FalkorDB enforces a write's
     /// timeout only when the server sets `TIMEOUT_DEFAULT` or `TIMEOUT_MAX`.
     pub fn server_timeout(mut self, timeout: Duration) -> Self {
         self.server_timeout = Some(timeout);
@@ -708,6 +726,64 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    /// The options reach core's query: parameters, and the server timeout
+    /// rounded up to whole milliseconds.
+    #[test]
+    fn options_are_carried_into_the_core_query() {
+        let options = GraphQueryOptions::default()
+            .params(crate::params! { "a" => 1 })
+            .params(crate::params! { "b" => 2 })
+            .server_timeout(Duration::from_micros(1500));
+        let query = GraphRequest::new(GraphQueryKind::RoQuery, "g", "RETURN $b", options)
+            .unwrap()
+            .into_query();
+        assert_eq!(format!("{:?}", query.params()), r#"{"b": ?}"#);
+        assert_eq!(query.server_timeout(), Some(Duration::from_millis(2)));
+
+        let plain = GraphRequest::new(
+            GraphQueryKind::Query,
+            "g",
+            "RETURN 1",
+            GraphQueryOptions::default(),
+        )
+        .unwrap()
+        .into_query();
+        assert!(plain.params().is_empty());
+        assert_eq!(plain.server_timeout(), None);
+    }
+
+    /// Core's refusals of an option are request errors that hold no value.
+    #[test]
+    fn refused_options_are_request_errors_without_values() {
+        for (options, expected) in [
+            (
+                GraphQueryOptions::default().server_timeout(Duration::ZERO),
+                "server timeout",
+            ),
+            (
+                GraphQueryOptions::default().params(GraphParams::new().param(
+                    "m",
+                    GraphParam::Map(vec![
+                        ("k".into(), "secret-value".into()),
+                        ("k".into(), "secret-value".into()),
+                    ]),
+                )),
+                "parameter 1",
+            ),
+        ] {
+            match GraphRequest::new(GraphQueryKind::Query, "g", "RETURN 1", options) {
+                Err(GlideError::Request(m)) => {
+                    assert!(m.contains(expected), "{m}");
+                    assert!(!m.contains("secret-value"), "{m}");
+                }
+                Err(other) => panic!("expected a request error, got {other:?}"),
+                Ok(_) => panic!("a refused option was accepted"),
+            }
+        }
+        let options = GraphQueryOptions::default().params(crate::params! { "p" => "secret-value" });
+        assert!(!format!("{options:?}").contains("secret-value"));
     }
 
     /// A broken `ToSingleValkeyArg` (zero or two arguments) is refused, not

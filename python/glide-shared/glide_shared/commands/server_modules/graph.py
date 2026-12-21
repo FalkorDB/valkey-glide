@@ -28,9 +28,9 @@ _MAP = 10
 # isn't taken for an integer.
 _SCALAR_TYPES = {_INTEGER: int, _DOUBLE: float, _BOOLEAN: bool}
 
-# Parameters nest at most this deep; glide-core refuses deeper values. The
-# encoder stops one level past it, so a list that holds itself can't recurse
-# forever.
+# Parameters nest at most this deep. glide-core refuses the level past it with
+# this same message; the encoder stops one level later still, so that a list
+# holding itself can't recurse forever.
 _MAX_PARAM_DEPTH = 100
 
 _COUNTERS = (
@@ -77,7 +77,7 @@ class _GraphRequest:
                     "server_timeout must be an int (milliseconds), got "
                     f"{type(server_timeout).__name__}"
                 )
-            args += ["TIMEOUT", str(server_timeout)]
+            args += ["TIMEOUT", str(int(server_timeout))]
         if params is not None:
             _encode_params(params, args)
         request = object.__new__(cls)
@@ -110,9 +110,10 @@ class _GraphRequest:
 
 def _encode_params(params: Mapping[str, Any], out: List[TEncodable]) -> None:
     """Appends one `PARAM name <value>` group per parameter, in glide-core's
-    internal token form. Only types are checked here; glide-core checks names
-    and values (NaN, integer range, duplicates, nesting) and refuses by
-    position. Errors never hold a value."""
+    internal token form. Types are checked here, and nesting so that a list
+    holding itself can't recurse forever; glide-core checks names and values
+    (NaN, integer range, duplicates, nesting) and refuses by position. Errors
+    never hold a value."""
     if not isinstance(params, Mapping):
         raise TypeError(
             f"params must be a mapping of names to values, got {type(params).__name__}"
@@ -123,46 +124,76 @@ def _encode_params(params: Mapping[str, Any], out: List[TEncodable]) -> None:
                 f"graph parameter {position}: the name must be a str, "
                 f"got {type(name).__name__}"
             )
-        out += ["PARAM", name]
+        out += ["PARAM", _utf8(name, position, "the name")]
         _encode_param(value, out, position, 0)
 
 
+def _utf8(text: str, position: int, what: str) -> bytes:
+    # Encoded here so a lone surrogate fails with the parameter's position and
+    # without the text: a UnicodeEncodeError raised later keeps the whole
+    # string in its `object` attribute.
+    try:
+        return text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise TypeError(
+            f"graph parameter {position}: {what} must be valid UTF-8"
+        ) from None
+
+
 def _encode_param(value: Any, out: List[TEncodable], position: int, depth: int) -> None:
-    if value is None:
+    kind = type(value)
+    # Exact types first: the common case, without the isinstance chain.
+    if kind is str:
+        out += ["S", _utf8(value, position, "a str")]
+    elif kind is int:
+        out += ["I", str(value)]
+    elif kind is float:
+        out += ["D", repr(value)]
+    elif value is None:
         out.append("N")
     elif isinstance(value, bool):  # before int: every bool is an int
         out += ["B", "1" if value else "0"]
-    elif isinstance(value, int):
+    elif isinstance(value, int):  # subclasses, e.g. IntEnum: by value, not str()
         out += ["I", str(int(value))]
     elif isinstance(value, float):
         out += ["D", repr(float(value))]
     elif isinstance(value, str):
-        out += ["S", value]
+        out += ["S", _utf8(str(value), position, "a str")]
     elif isinstance(value, (list, tuple, Mapping)):
-        if depth > _MAX_PARAM_DEPTH:
-            raise RequestError(
-                f"graph parameter {position}: a list or map is nested more than "
-                f"{_MAX_PARAM_DEPTH} levels"
-            )
-        if isinstance(value, Mapping):
-            out += ["M", str(len(value))]
-            for key, item in value.items():
-                if not isinstance(key, str):
-                    raise TypeError(
-                        f"graph parameter {position}: a map key must be a str, "
-                        f"got {type(key).__name__}"
-                    )
-                out.append(key)
-                _encode_param(item, out, position, depth + 1)
-        else:
-            out += ["L", str(len(value))]
-            for item in value:
-                _encode_param(item, out, position, depth + 1)
+        _encode_container(value, out, position, depth)
     else:
         raise TypeError(
             f"graph parameter {position}: {type(value).__name__} can't be sent; "
             "use None, bool, int, float, str, list, tuple or a mapping with str keys"
         )
+
+
+def _encode_container(
+    value: Any, out: List[TEncodable], position: int, depth: int
+) -> None:
+    if depth > _MAX_PARAM_DEPTH:
+        raise RequestError(
+            f"parameter {position}: a list or map is nested more than "
+            f"{_MAX_PARAM_DEPTH} levels"
+        )
+    # Snapshot first, so the count written always matches the items that
+    # follow, even if the container changes or its len() is wrong.
+    if isinstance(value, Mapping):
+        entries = list(value.items())
+        out += ["M", str(len(entries))]
+        for key, item in entries:
+            if not isinstance(key, str):
+                raise TypeError(
+                    f"graph parameter {position}: a map key must be a str, "
+                    f"got {type(key).__name__}"
+                )
+            out.append(_utf8(key, position, "a map key"))
+            _encode_param(item, out, position, depth + 1)
+    else:
+        items = list(value)
+        out += ["L", str(len(items))]
+        for item in items:
+            _encode_param(item, out, position, depth + 1)
 
 
 class GraphStatistics:

@@ -8,6 +8,9 @@ use glide_core::graph as core_graph;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasher;
 
+/// glide-core's nesting limit for a parameter value.
+const MAX_DEPTH: usize = 100;
+
 /// One query parameter value.
 ///
 /// The variants are the values FalkorDB takes as parameters, so anything
@@ -15,7 +18,8 @@ use std::hash::BuildHasher;
 /// [`From`]: `bool`; `i8` to `i64` and `u8` to `u32`; `f32` (widened
 /// exactly) and `f64`; `&str`, `String` and `&String`; `Option<T>`, where
 /// `None` is null; `Vec<T>`, `&[T]` and `[T; N]`; and `HashMap` or
-/// `BTreeMap` with string keys. There is no conversion from `u64`, `usize`
+/// `BTreeMap` with string keys (a `HashMap` in its iteration order, which
+/// varies; use a `BTreeMap` or [`GraphParam::Map`] for a fixed order). There is no conversion from `u64`, `usize`
 /// or `i128`, which can exceed FalkorDB's 64-bit integers: convert with
 /// `i64::try_from(n)` first.
 ///
@@ -32,13 +36,13 @@ pub enum GraphParam {
     /// A 64-bit integer.
     Integer(i64),
     /// A double. NaN, infinity and subnormal values are refused when the
-    /// query is sent.
+    /// call is made.
     Double(f64),
     /// A string.
     String(String),
     /// A list.
     List(Vec<GraphParam>),
-    /// A map, in this order. Keys must be distinct.
+    /// A map, written in this order. Keys must be distinct.
     Map(Vec<(String, GraphParam)>),
 }
 
@@ -48,18 +52,21 @@ pub enum GraphParam {
 /// collected from `(name, value)` pairs:
 ///
 /// ```
-/// use glide::{GraphParams, params};
+/// use glide::{GraphParam, GraphParams, params};
 /// let a = params! { "name" => "Alice", "age" => 30 };
 /// let b = GraphParams::new().param("name", "Alice").param("age", 30);
-/// let c: GraphParams = [("name", "Alice")].into_iter().collect();
+/// let c: GraphParams = [("name", GraphParam::from("Alice")), ("age", 30.into())]
+///     .into_iter()
+///     .collect();
 /// assert_eq!(a, b);
+/// assert_eq!(a, c);
 /// ```
 ///
-/// Names are checked when the query is sent: an empty name, a backtick or
-/// NUL byte in a name or map key, a repeated name or map key, a double that
-/// is NaN, infinite or subnormal, or nesting deeper than 100 levels fails
-/// the call with a [`GlideError::Request`] that gives the parameter's
-/// position, never its value. `Debug` shows names only.
+/// Parameters are checked when the call is made, before anything is sent:
+/// an empty name, a backtick or NUL byte in a name or map key, a repeated
+/// name or map key, a double that is NaN, infinite or subnormal, or nesting
+/// deeper than 100 levels fails the call with a [`GlideError::Request`] that
+/// never holds the value. `Debug` shows names only.
 #[derive(Clone, Default, PartialEq)]
 pub struct GraphParams(Vec<(String, GraphParam)>);
 
@@ -93,8 +100,17 @@ impl GraphParams {
         let params = self
             .0
             .into_iter()
-            .map(|(name, value)| (name, value.into_core()))
-            .collect();
+            .enumerate()
+            .map(|(i, (name, value))| {
+                let value = value.into_core(0).ok_or_else(|| {
+                    GlideError::Request(format!(
+                        "parameter {}: a list or map is nested more than {MAX_DEPTH} levels",
+                        i + 1
+                    ))
+                })?;
+                Ok((name, value))
+            })
+            .collect::<ValkeyResult<_>>()?;
         core_graph::GraphParams::new(params).map_err(GlideError::from_redis_error)
     }
 }
@@ -110,23 +126,31 @@ impl<N: Into<String>, V: Into<GraphParam>> FromIterator<(N, V)> for GraphParams 
 }
 
 impl GraphParam {
-    fn into_core(self) -> core_graph::GraphParam {
-        match self {
+    /// Core's value, or `None` for a list or map nested deeper than core's
+    /// limit allows by more than one level. Core refuses the level just past
+    /// its limit with its own message; this bound only keeps the recursion
+    /// here from overflowing the stack on a value nested thousands deep.
+    fn into_core(self, depth: usize) -> Option<core_graph::GraphParam> {
+        Some(match self {
             Self::Null => core_graph::GraphParam::Null,
             Self::Boolean(b) => core_graph::GraphParam::Boolean(b),
             Self::Integer(i) => core_graph::GraphParam::Integer(i),
             Self::Double(d) => core_graph::GraphParam::Double(d),
             Self::String(s) => core_graph::GraphParam::String(s),
-            Self::List(items) => {
-                core_graph::GraphParam::List(items.into_iter().map(Self::into_core).collect())
-            }
+            Self::List(_) | Self::Map(_) if depth > MAX_DEPTH => return None,
+            Self::List(items) => core_graph::GraphParam::List(
+                items
+                    .into_iter()
+                    .map(|item| item.into_core(depth + 1))
+                    .collect::<Option<_>>()?,
+            ),
             Self::Map(entries) => core_graph::GraphParam::Map(
                 entries
                     .into_iter()
-                    .map(|(key, value)| (key, value.into_core()))
-                    .collect(),
+                    .map(|(key, value)| Some((key, value.into_core(depth + 1)?)))
+                    .collect::<Option<_>>()?,
             ),
-        }
+        })
     }
 }
 
@@ -245,6 +269,14 @@ pub const fn check_param_name(name: &str) {
 /// ```compile_fail
 /// let p = glide::params! { "a`b" => 1 };
 /// ```
+///
+/// ```compile_fail
+/// let p = glide::params! { "" => 1 };
+/// ```
+///
+/// ```compile_fail
+/// let p = glide::params! { "a\0b" => 1 };
+/// ```
 #[macro_export]
 macro_rules! params {
     () => { $crate::GraphParams::new() };
@@ -264,7 +296,7 @@ mod tests {
     use super::*;
 
     fn core_of(value: impl Into<GraphParam>) -> core_graph::GraphParam {
-        value.into().into_core()
+        value.into().into_core(0).unwrap()
     }
 
     #[test]
@@ -379,14 +411,33 @@ mod tests {
     }
 
     #[test]
-    fn a_deep_list_is_refused_by_core() {
-        let mut value = GraphParam::Null;
-        for _ in 0..101 {
-            value = GraphParam::List(vec![value]);
+    fn deep_values_are_refused_without_overflowing_the_stack() {
+        fn nested(depth: usize) -> GraphParam {
+            let mut value = GraphParam::Null;
+            for _ in 0..depth {
+                value = GraphParam::List(vec![value]);
+            }
+            value
         }
-        assert!(matches!(
-            GraphParams::new().param("deep", value).into_core(),
-            Err(GlideError::Request(_))
-        ));
+        // 100 levels pass; 101 are refused by core, deeper ones here, and a
+        // value nested thousands deep is refused rather than overflowing the
+        // stack while it is converted.
+        assert!(
+            GraphParams::new()
+                .param("ok", nested(100))
+                .into_core()
+                .is_ok()
+        );
+        for depth in [101, 102, 5000] {
+            match GraphParams::new().param("deep", nested(depth)).into_core() {
+                Err(GlideError::Request(msg)) => {
+                    assert!(
+                        msg.contains("parameter 1: a list or map is nested more than 100 levels"),
+                        "{depth}: {msg}"
+                    )
+                }
+                other => panic!("{depth}: expected a request error, got {other:?}"),
+            }
+        }
     }
 }

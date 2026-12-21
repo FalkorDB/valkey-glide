@@ -248,18 +248,39 @@ async fn check_params<C: GraphCommands + CustomCommand>(client: &C) {
         other => panic!("expected a syntax error, got {other:?}"),
     }
 
-    // A parameter core refuses fails before sending, with its position only.
+    // A parameter core refuses fails before sending, without its value.
+    let refused = GraphParams::new().param(
+        "m",
+        GraphParam::Map(vec![
+            ("k".into(), secret.into()),
+            ("k".into(), secret.into()),
+        ]),
+    );
     match client
         .graph_query(
             &graph,
-            "RETURN $x",
-            GraphQueryOptions::default().params(GraphParams::new().param("x", f64::NAN)),
+            "RETURN $m",
+            GraphQueryOptions::default().params(refused),
         )
         .await
     {
-        Err(GlideError::Request(msg)) => assert!(msg.contains("parameter 1"), "{msg}"),
+        Err(GlideError::Request(msg)) => {
+            assert!(msg.contains("parameter 1"), "{msg}");
+            assert!(!msg.contains(secret), "{msg}");
+        }
         other => panic!("expected a refusal, got {other:?}"),
     }
+
+    // The read-only path carries parameters too.
+    let res = client
+        .graph_ro_query(
+            &graph,
+            "RETURN $x",
+            GraphQueryOptions::default().params(params! { "x" => 7 }),
+        )
+        .await
+        .expect("read-only query with parameters");
+    assert_eq!(res.rows().next().unwrap().get::<i64>(0).unwrap(), 7);
     client
         .custom_command(&["GRAPH.DELETE", graph.as_str()])
         .await
@@ -289,17 +310,28 @@ async fn check_server_timeout<C: GraphCommands + CustomCommand>(client: &C) {
         res.rows().next().unwrap().get::<i64>(0).unwrap(),
         60_000_000
     );
+    // A short server timeout: FalkorDB stops the read itself, and its error
+    // comes back as a request error, not the client's timeout.
+    let stopped = client
+        .graph_ro_query(
+            &graph,
+            SLOW,
+            GraphQueryOptions::default().server_timeout(Duration::from_millis(20)),
+        )
+        .await;
+    match stopped {
+        Err(GlideError::Request(msg)) => assert!(msg.contains("timed out"), "{msg}"),
+        other => panic!("expected FalkorDB's timeout, got {other:?}"),
+    }
     // A zero server timeout is refused before sending.
-    assert!(matches!(
-        client
-            .graph_query(
-                &graph,
-                "RETURN 1",
-                GraphQueryOptions::default().server_timeout(Duration::ZERO)
-            )
-            .await,
-        Err(GlideError::Request(_))
-    ));
+    let zero = client
+        .graph_query(
+            &graph,
+            "RETURN 1",
+            GraphQueryOptions::default().server_timeout(Duration::ZERO),
+        )
+        .await;
+    assert!(matches!(zero, Err(GlideError::Request(_))), "{zero:?}");
     client
         .custom_command(&["GRAPH.DELETE", graph.as_str()])
         .await
@@ -351,6 +383,13 @@ fn check_sync<C: GraphCommandsSync>(client: &C) -> String {
         )
         .expect("blocking read-only query");
     assert_eq!(res.rows().next().unwrap().get::<i64>(0).unwrap(), 1);
+    // Refusals reach blocking callers the same way.
+    let zero = client.graph_query(
+        &graph,
+        "RETURN 1",
+        GraphQueryOptions::default().server_timeout(Duration::ZERO),
+    );
+    assert!(matches!(zero, Err(GlideError::Request(_))), "{zero:?}");
     graph
 }
 
