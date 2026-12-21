@@ -917,6 +917,37 @@ fn get_timeout_from_cmd_arg(
     }
 }
 
+/// The wait for a graph query that sends FalkorDB's `TIMEOUT <ms>`: that, plus
+/// the margin blocking commands get. Typed and raw queries alike.
+///
+/// The keyword is looked for, in any case, only after the graph name and the
+/// query (from argument 3 on), so a graph named `timeout`, or the word inside
+/// a query, is never read as it. A missing value, `0` (FalkorDB's "use
+/// `TIMEOUT_DEFAULT`", which the client can't know) or one that isn't a
+/// string of ASCII digits keeps the client's request timeout; the server
+/// reports a bad value itself.
+fn graph_query_timeout(cmd: &Cmd) -> RequestTimeoutOption {
+    const FIRST_OPTION: usize = 3;
+    let ms = (FIRST_OPTION..cmd.args_iter().len())
+        .find(|&i| {
+            cmd.arg_idx(i)
+                .is_some_and(|arg| arg.eq_ignore_ascii_case(b"TIMEOUT"))
+        })
+        .and_then(|i| cmd.arg_idx(i + 1))
+        .filter(|value| !value.is_empty() && value.iter().all(u8::is_ascii_digit))
+        .and_then(|value| std::str::from_utf8(value).ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&ms| ms > 0);
+    match ms {
+        Some(ms) => RequestTimeoutOption::BlockingCommand(
+            Duration::from_millis(ms)
+                .saturating_add(Duration::from_secs_f64(BLOCKING_CMD_TIMEOUT_EXTENSION))
+                .min(Duration::from_secs(u32::MAX.into())),
+        ),
+        None => RequestTimeoutOption::ClientConfig,
+    }
+}
+
 /// Returns true for commands that can legitimately run long on the server: commands
 /// with a blocking timeout, such as `BLPOP` or `XREAD BLOCK`, the FalkorDB graph
 /// commands the server flags `blocking`, and RDMA transfers (which must not be cut
@@ -1083,6 +1114,7 @@ fn get_request_timeout_named(
         //
         // To abort a transfer, revoke its region or call `Client::close_rdma`.
         b"BLOB.RDMA_GET" | b"BLOB.RDMA_SET" => Ok(RequestTimeoutOption::NoTimeout),
+        b"GRAPH.QUERY" | b"GRAPH.RO_QUERY" | b"GRAPH.PROFILE" => Ok(graph_query_timeout(cmd)),
         _ => Ok(RequestTimeoutOption::ClientConfig),
     }?;
 
@@ -1879,9 +1911,12 @@ impl Client {
         routing: Option<SingleNodeRoutingInfo>,
     ) -> RedisResult<crate::graph::GraphReply> {
         let mut cmd = query.to_cmd();
+        let prefix_len = cmd
+            .arg_idx(2)
+            .map_or(0, |text| text.len() - query.query().len());
         self.admit(&cmd).await?;
         self.refuse_graph_query_in_multi()?;
-        self.send_graph_query(&mut cmd, routing.map(RoutingInfo::SingleNode))
+        self.send_graph_query(&mut cmd, routing.map(RoutingInfo::SingleNode), prefix_len)
             .await
     }
 
@@ -1894,8 +1929,8 @@ impl Client {
     ) -> RedisResult<crate::graph::GraphReply> {
         // First, so a refused command is left as it was given.
         self.refuse_graph_query_in_multi()?;
-        crate::graph::prepare(cmd, routing.as_ref())?;
-        self.send_graph_query(cmd, routing).await
+        let prefix_len = crate::graph::prepare(cmd, routing.as_ref())?;
+        self.send_graph_query(cmd, routing, prefix_len).await
     }
 
     /// Refuses a typed graph call while a raw `MULTI` is open: the server
@@ -1913,18 +1948,28 @@ impl Client {
 
     /// Sends a complete, admitted graph query through the normal path (routing
     /// table, request timeout) and decodes the reply. An error reply returns
-    /// before decoding.
+    /// before decoding. The query argument starts with a `prefix_len`-byte
+    /// parameter prefix; a server error quoting it has the values hidden.
     async fn send_graph_query(
         &mut self,
         cmd: &mut Cmd,
         routing: Option<RoutingInfo>,
+        prefix_len: usize,
     ) -> RedisResult<crate::graph::GraphReply> {
         let cmd_name = CmdName::of(cmd);
-        let reply = self.send_command_ungated(cmd, cmd_name, routing).await?;
+        let hide = |cmd: &Cmd, err: RedisError| {
+            let query = cmd.arg_idx(2).and_then(|text| text.get(prefix_len..));
+            let query = query.unwrap_or_default();
+            crate::graph::hide_parameter_values(err, prefix_len, query)
+        };
+        let reply = match self.send_command_ungated(cmd, cmd_name, routing).await {
+            Ok(reply) => reply,
+            Err(err) => return Err(hide(cmd, err)),
+        };
         // The callers' open-MULTI refusal reads client-side tracking, which can
         // miss an open transaction; the server's `QUEUED` is the proof.
         crate::graph::refuse_queued(&reply)?;
-        Ok(crate::graph::decode_reply(reply)?)
+        crate::graph::decode_reply(reply).map_err(|err| hide(cmd, err.into()))
     }
 
     /// Record what an admitted command may change on the connection, for the
@@ -6203,6 +6248,77 @@ mod tests {
         let plain = error_type(&cut_short());
         assert_eq!(plain, RequestErrorType::Disconnect);
         assert_eq!(error_type(&entry.into()), plain);
+    }
+
+    #[test]
+    fn test_get_request_timeout_waits_for_a_graph_querys_server_timeout() {
+        let default = Duration::from_millis(250);
+        let wait = |args: &[&str]| {
+            let mut cmd = Cmd::new();
+            for arg in args {
+                cmd.arg(*arg);
+            }
+            get_request_timeout(&cmd, default).unwrap()
+        };
+        let extended = |ms: u64| {
+            Some(
+                Duration::from_millis(ms) + Duration::from_secs_f64(BLOCKING_CMD_TIMEOUT_EXTENSION),
+            )
+        };
+        // The typed form core sends, and raw forms in any case.
+        let q = "CYPHER `a`=1 RETURN $a";
+        assert_eq!(
+            wait(&["GRAPH.QUERY", "g", q, "--compact", "TIMEOUT", "1000"]),
+            extended(1000)
+        );
+        assert_eq!(
+            wait(&["GRAPH.RO_QUERY", "g", "RETURN 1", "TIMEOUT", "20"]),
+            extended(20)
+        );
+        assert_eq!(
+            wait(&["graph.profile", "g", "RETURN 1", "timeout", "7"]),
+            extended(7)
+        );
+        // Only from argument 3 on: a graph named `timeout`, or the word as the
+        // query, is not the keyword.
+        assert_eq!(wait(&["GRAPH.QUERY", "TIMEOUT", "5000"]), Some(default));
+        assert_eq!(
+            wait(&["GRAPH.QUERY", "timeout", "TIMEOUT", "--compact"]),
+            Some(default)
+        );
+        assert_eq!(
+            wait(&["GRAPH.QUERY", "timeout", "TIMEOUT", "TIMEOUT", "9"]),
+            extended(9)
+        );
+        // None, 0 (the server's default) or an unreadable value: the client's
+        // own timeout; the server reports a bad value.
+        for args in [
+            &["GRAPH.QUERY", "g", "RETURN 1"][..],
+            &["GRAPH.QUERY", "g", "RETURN 1", "TIMEOUT", "0"],
+            &["GRAPH.QUERY", "g", "RETURN 1", "TIMEOUT", "-5"],
+            &["GRAPH.QUERY", "g", "RETURN 1", "TIMEOUT", "1.5"],
+            &["GRAPH.QUERY", "g", "RETURN 1", "TIMEOUT", "+5"],
+            &["GRAPH.QUERY", "g", "RETURN 1", "TIMEOUT", ""],
+            &["GRAPH.QUERY", "g", "RETURN 1", "TIMEOUT"],
+        ] {
+            assert_eq!(wait(args), Some(default), "{args:?}");
+        }
+        // Other graph commands keep the client's timeout.
+        assert_eq!(
+            wait(&["GRAPH.EXPLAIN", "g", "RETURN 1", "TIMEOUT", "1000"]),
+            Some(default)
+        );
+        // Capped like the other blocking commands.
+        assert_eq!(
+            wait(&[
+                "GRAPH.QUERY",
+                "g",
+                "RETURN 1",
+                "TIMEOUT",
+                &u64::MAX.to_string()
+            ]),
+            Some(Duration::from_secs(u32::MAX.into()))
+        );
     }
 
     #[test]

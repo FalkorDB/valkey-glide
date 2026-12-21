@@ -13,9 +13,12 @@
 //! - Rust callers build a [`GraphQuery`], checked when built, and pass it to
 //!   `Client::send_graph_command`, which returns the [`GraphReply`] itself.
 //!
-//! Both paths check the graph name and the query in one function. Raw
-//! `GRAPH.*` custom commands are never marked, so they go out unchanged and
-//! keep their raw replies.
+//! Both paths check the graph name and the query in one function, and send
+//! the same server command, built in one place: a query's parameters go in
+//! FalkorDB's `CYPHER name=value …` prefix, written by the `params` module,
+//! and its server timeout in `TIMEOUT <ms>`, which the client also waits for
+//! (plus 0.5 s) instead of its request timeout. Raw `GRAPH.*` custom commands
+//! are never marked, so they go out unchanged and keep their raw replies.
 //!
 //! # Limits
 //!
@@ -24,24 +27,35 @@
 //!   refused: close the transaction with `EXEC` or `DISCARD` first.
 //! - The reply parser caps a reply at 100 nested RESP levels. A compact list
 //!   or map takes two, so a value nested about 49 levels deep exceeds it.
+//!   A parameter may be nested up to 100 levels, an input bound only: one
+//!   nested past about 49 can be sent but not returned.
+//! - FalkorDB enforces a write's `TIMEOUT` only when the server sets
+//!   `TIMEOUT_DEFAULT` or `TIMEOUT_MAX`, so the client can give up on a write
+//!   that later finishes.
 //! - The bindings path decodes the reply into [`GraphValue`]s and then builds
 //!   the tagged form from them: one extra allocation per cell. An in-place
 //!   conversion could replace it later without changing the tagged form.
 
 mod decode;
 mod error;
+mod params;
 mod value;
+
+use std::num::NonZeroU64;
+use std::time::Duration;
 
 use redis::cluster_routing::RoutingInfo;
 use redis::{Cmd, RedisResult, Value, cmd};
 
 pub(crate) use decode::decode_reply;
 pub(crate) use error::{GraphError, GraphResult, UnsupportedPlace};
+pub(crate) use params::hide_parameter_values;
 
 /// Decodes a compact `GRAPH.QUERY` or `GRAPH.RO_QUERY` reply, as the graph
 /// hook does. Public only for the shared fixture tests; not a stable API.
 #[doc(hidden)]
 pub use decode::decode_query_reply;
+pub use params::{GraphParam, GraphParams};
 pub use value::{GRAPH_REPLY_FORMAT_VERSION, GraphReply, GraphStatistics, GraphValue};
 
 /// Which typed graph query a [`GraphQuery`] runs.
@@ -79,13 +93,16 @@ impl GraphQueryKind {
 }
 
 /// A typed graph query for `Client::send_graph_command`: the command, the
-/// graph name and the query text. The name and the query are checked when it
-/// is built, so a `GraphQuery` is always one core can send.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// graph name, the query text, its parameters and its server timeout. Each
+/// part is checked when it is set, so a `GraphQuery` is always one core can
+/// send.
+#[derive(Clone, Debug, PartialEq)]
 pub struct GraphQuery {
     kind: GraphQueryKind,
     graph: Vec<u8>,
     query: Vec<u8>,
+    params: GraphParams,
+    server_timeout: Option<NonZeroU64>,
 }
 
 impl GraphQuery {
@@ -102,7 +119,40 @@ impl GraphQuery {
     ) -> RedisResult<Self> {
         let (graph, query) = (graph.into(), query.into());
         check_text(&graph, &query)?;
-        Ok(GraphQuery { kind, graph, query })
+        Ok(GraphQuery {
+            kind,
+            graph,
+            query,
+            params: GraphParams::default(),
+            server_timeout: None,
+        })
+    }
+
+    /// The query with `params`, sent in FalkorDB's `CYPHER` prefix.
+    pub fn with_params(mut self, params: GraphParams) -> Self {
+        self.params = params;
+        self
+    }
+
+    /// The query with a server timeout: FalkorDB's `TIMEOUT`, in whole
+    /// milliseconds rounded up. The client then waits for the reply that long
+    /// plus 0.5 s, instead of its request timeout. On a write the server
+    /// enforces it only when its `TIMEOUT_DEFAULT` or `TIMEOUT_MAX` is set, so a
+    /// write can still finish after the client gave up.
+    ///
+    /// # Errors
+    ///
+    /// `ClientError` for a zero timeout (leave it unset for none) or one
+    /// longer than `u64::MAX` milliseconds.
+    pub fn with_server_timeout(mut self, timeout: Duration) -> RedisResult<Self> {
+        let ms = u64::try_from(timeout.as_nanos().div_ceil(1_000_000))
+            .ok()
+            .and_then(NonZeroU64::new)
+            .ok_or_else(|| {
+                argument_error("a server timeout must be at least 1 ms and fit in 64 bits")
+            })?;
+        self.server_timeout = Some(ms);
+        Ok(self)
     }
 
     /// Which command the query runs.
@@ -115,21 +165,79 @@ impl GraphQuery {
         &self.graph
     }
 
-    /// The query text.
+    /// The query text, without the parameter prefix.
     pub fn query(&self) -> &[u8] {
         &self.query
     }
 
-    /// The server command: the query's command, graph name and text, plus the
-    /// `--compact` reply form [`decode_query_reply`] decodes.
-    pub(crate) fn to_cmd(&self) -> Cmd {
-        const COMPACT: &str = "--compact";
-        let name = self.kind.command_name();
-        let size = name.len() + self.graph.len() + self.query.len() + COMPACT.len();
-        let mut cmd = Cmd::with_capacity(4, size);
-        cmd.arg(name).arg(&self.graph).arg(&self.query).arg(COMPACT);
-        cmd
+    /// The parameters.
+    pub fn params(&self) -> &GraphParams {
+        &self.params
     }
+
+    /// The server timeout, if set.
+    pub fn server_timeout(&self) -> Option<Duration> {
+        self.server_timeout
+            .map(|ms| Duration::from_millis(ms.get()))
+    }
+
+    /// The server command: `<command> <graph> [CYPHER …] <query> --compact
+    /// [TIMEOUT <ms>]`. `--compact` is the reply form [`decode_query_reply`]
+    /// decodes; the client's `get_request_timeout` reads `TIMEOUT`.
+    pub(crate) fn to_cmd(&self) -> Cmd {
+        server_command(
+            self.kind,
+            &self.graph,
+            &self.query,
+            &self.params,
+            self.server_timeout,
+        )
+    }
+}
+
+/// Builds `<command> <graph> [CYPHER …] <query> --compact [TIMEOUT <ms>]`, the
+/// one place the server command is written.
+///
+/// Without parameters the query is copied once, into the command. With them,
+/// the prefix and the query are written into one buffer, which the command
+/// takes over when it is past the inline limit and copies (once more, cheaply)
+/// when it is under.
+fn server_command(
+    kind: GraphQueryKind,
+    graph: &[u8],
+    query: &[u8],
+    params: &GraphParams,
+    server_timeout: Option<NonZeroU64>,
+) -> Cmd {
+    const COMPACT: &str = "--compact";
+    // `TIMEOUT` and a value of up to 20 digits.
+    const TIMEOUT_ROOM: usize = 32;
+    let name = kind.command_name();
+    let fixed = name.len() + graph.len() + COMPACT.len() + TIMEOUT_ROOM;
+    let mut cmd = if params.is_empty() {
+        let mut cmd = Cmd::with_capacity(6, fixed + query.len());
+        cmd.arg(name).arg(graph).arg(query);
+        cmd
+    } else {
+        let mut text = Vec::with_capacity(params.prefix_len_hint() + query.len());
+        params.write_prefix(&mut text);
+        text.extend_from_slice(query);
+        let inline = if text.len() <= redis::SHARED_ARG_INLINE_MAX {
+            text.len()
+        } else {
+            0
+        };
+        let mut cmd = Cmd::with_capacity(6, fixed + inline);
+        cmd.arg(name)
+            .arg(graph)
+            .arg_shared(bytes::Bytes::from(text));
+        cmd
+    };
+    cmd.arg(COMPACT);
+    if let Some(ms) = server_timeout {
+        cmd.arg("TIMEOUT").arg(ms.get());
+    }
+    cmd
 }
 
 /// The server command for `kind`, marked as a typed graph call, as
@@ -159,37 +267,51 @@ fn check_text(graph: &[u8], query: &[u8]) -> GraphResult<()> {
     Ok(())
 }
 
-/// Checks a marked command from the bindings and completes it in place, so
-/// that path builds no second command (appending `--compact` may grow its
-/// buffer once).
+/// Checks a marked command from the bindings and turns it into the server
+/// command.
 ///
-/// The command takes exactly the graph name and the query text, checked as
-/// [`GraphQuery::new`] checks them; core adds `--compact`, the reply form
-/// [`decode_query_reply`] decodes. It goes to one node: a multi-node route
-/// would merge the nodes' replies into a form that isn't a query reply.
-pub(crate) fn prepare(cmd: &mut Cmd, routing: Option<&RoutingInfo>) -> GraphResult<()> {
-    if !cmd.is_typed_graph_call()
-        || cmd
-            .arg_idx(0)
-            .and_then(GraphQueryKind::from_command_name)
-            .is_none()
-    {
-        return Err(argument_error("not a typed graph command"));
-    }
+/// The command takes the graph name and the query text, checked as
+/// [`GraphQuery::new`] checks them, then the options in the token form the
+/// `params` module specifies. Core adds `--compact`, the reply form
+/// [`decode_query_reply`] decodes. Without options it appends that in place,
+/// building no second command; with options it builds the command as
+/// [`GraphQuery::to_cmd`] does and swaps in its arguments, keeping the
+/// binding's span and flags. It goes to one node: a multi-node route would
+/// merge the nodes' replies into a form that isn't a query reply.
+///
+/// Returns the length of the parameter prefix it wrote before the query, 0
+/// for none, for [`hide_parameter_values`].
+pub(crate) fn prepare(cmd: &mut Cmd, routing: Option<&RoutingInfo>) -> GraphResult<usize> {
+    let kind = cmd
+        .arg_idx(0)
+        .filter(|_| cmd.is_typed_graph_call())
+        .and_then(GraphQueryKind::from_command_name)
+        .ok_or_else(|| argument_error("not a typed graph command"))?;
     if matches!(routing, Some(RoutingInfo::MultiNode(_))) {
         return Err(argument_error(
             "a graph query goes to one node; route it to a single node",
         ));
     }
     let args = cmd.args_iter().len() - 1;
-    let (Some(graph), Some(query), 2) = (cmd.arg_idx(1), cmd.arg_idx(2), args) else {
+    let (Some(graph), Some(query)) = (cmd.arg_idx(1), cmd.arg_idx(2)) else {
         return Err(argument_error(format!(
             "a graph query takes a graph name and a query, got {args} arguments"
         )));
     };
     check_text(graph, query)?;
-    cmd.arg("--compact");
-    Ok(())
+    if args == 2 {
+        cmd.arg("--compact");
+        return Ok(0);
+    }
+    const FIRST_OPTION: usize = 3;
+    let tokens: Vec<&[u8]> = (FIRST_OPTION..=args)
+        .filter_map(|i| cmd.arg_idx(i))
+        .collect();
+    let (server_timeout, params) = params::parse_options(&tokens, FIRST_OPTION)?;
+    let server = server_command(kind, graph, query, &params, server_timeout);
+    let prefix_len = server.arg_idx(2).map_or(0, |text| text.len() - query.len());
+    cmd.replace_args(server);
+    Ok(prefix_len)
 }
 
 /// Fails a typed graph call bound for `place`, before anything is sent:
@@ -340,14 +462,14 @@ mod tests {
     }
 
     #[test]
-    fn prepare_rejects_other_argument_counts() {
-        // A third argument is refused even when it is `--compact`: core adds
-        // that itself.
+    fn prepare_rejects_missing_or_unknown_arguments() {
+        // `--compact` after the query is refused: core adds it itself. The
+        // token parser's own cases are in the `params` module.
         for extra in [
             &[][..],
             &["g"],
             &["g", "RETURN 1", "--compact"],
-            &["g", "RETURN 1", "TIMEOUT", "5"],
+            &["g", "RETURN 1", "TIMEOUT", "0"],
         ] {
             let mut cmd = typed_command(GraphQueryKind::Query);
             for a in extra {
@@ -355,7 +477,101 @@ mod tests {
             }
             let err = RedisError::from(prepare(&mut cmd, None).unwrap_err());
             assert_eq!(err.kind(), ErrorKind::ClientError, "{extra:?}");
+            assert_eq!(args(&cmd).len(), extra.len() + 1, "left as given");
         }
+    }
+
+    #[test]
+    fn prepare_turns_options_into_the_server_command_and_keeps_the_marks() {
+        let mut cmd = typed_command(GraphQueryKind::RoQuery);
+        cmd.set_is_blocking(true);
+        for a in [
+            "social",
+            "RETURN $n",
+            "TIMEOUT",
+            "1500",
+            "PARAM",
+            "n",
+            "S",
+            "Al\"ice",
+        ] {
+            cmd.arg(a);
+        }
+        prepare(&mut cmd, None).unwrap();
+        assert_eq!(
+            args(&cmd),
+            [
+                b"GRAPH.RO_QUERY".as_slice(),
+                b"social",
+                b"CYPHER `n`=\"Al\\\"ice\" RETURN $n",
+                b"--compact",
+                b"TIMEOUT",
+                b"1500"
+            ]
+        );
+        assert!(cmd.is_typed_graph_call() && cmd.is_blocking(), "marks kept");
+        // A timeout alone adds no prefix; the Rust path builds the same command.
+        let mut cmd = typed_command(GraphQueryKind::Query);
+        cmd.arg("g").arg("RETURN 1").arg("TIMEOUT").arg("20");
+        prepare(&mut cmd, None).unwrap();
+        let built = GraphQuery::new(GraphQueryKind::Query, "g", "RETURN 1")
+            .unwrap()
+            .with_server_timeout(Duration::from_millis(20))
+            .unwrap()
+            .to_cmd();
+        assert_eq!(args(&cmd), args(&built));
+    }
+
+    #[test]
+    fn a_graph_query_carries_parameters_and_a_server_timeout() {
+        let params = GraphParams::new(vec![("x".into(), GraphParam::Double(1.0))]).unwrap();
+        let query = GraphQuery::new(GraphQueryKind::Query, "g", "RETURN $x")
+            .unwrap()
+            .with_params(params.clone())
+            .with_server_timeout(Duration::from_micros(1500))
+            .unwrap();
+        assert_eq!(query.params(), &params);
+        assert_eq!(query.query(), b"RETURN $x", "without the prefix");
+        // Rounded up to whole milliseconds.
+        assert_eq!(query.server_timeout(), Some(Duration::from_millis(2)));
+        assert_eq!(
+            args(&query.to_cmd()),
+            [
+                b"GRAPH.QUERY".as_slice(),
+                b"g",
+                b"CYPHER `x`=1.0 RETURN $x",
+                b"--compact",
+                b"TIMEOUT",
+                b"2"
+            ]
+        );
+        for bad in [Duration::ZERO, Duration::MAX] {
+            let err = GraphQuery::new(GraphQueryKind::Query, "g", "RETURN 1")
+                .unwrap()
+                .with_server_timeout(bad)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ClientError, "{bad:?}");
+        }
+        assert_eq!(
+            GraphQuery::new(GraphQueryKind::Query, "g", "RETURN 1")
+                .unwrap()
+                .with_server_timeout(Duration::from_nanos(1))
+                .unwrap()
+                .server_timeout(),
+            Some(Duration::from_millis(1))
+        );
+    }
+
+    #[test]
+    fn prepare_keeps_the_span_when_it_rebuilds_the_command() {
+        let span = glide_telemetry::GlideOpenTelemetry::new_span("graph");
+        let mut cmd = typed_command(GraphQueryKind::Query);
+        cmd.set_span(Some(span.clone()));
+        cmd.arg("g").arg("RETURN 1").arg("TIMEOUT").arg("5");
+        prepare(&mut cmd, None).unwrap();
+        assert_eq!(args(&cmd).len(), 6, "rebuilt");
+        let kept = cmd.span().expect("the span is kept");
+        assert_eq!(kept.id(), span.id());
     }
 
     #[test]

@@ -1186,6 +1186,21 @@ impl RedisError {
         }
     }
 
+    /// Rewrites the error's detail with `f`, keeping its kind, code and
+    /// whether it came from the server. `f` isn't called for an error without
+    /// a detail. For glide-core's graph hook, which hides the parameter values
+    /// a server error quotes.
+    pub fn map_detail(self, f: impl FnOnce(String) -> String) -> Self {
+        let repr = match self.repr {
+            ErrorRepr::WithDescriptionAndDetail(kind, desc, detail) => {
+                ErrorRepr::WithDescriptionAndDetail(kind, desc, f(detail))
+            }
+            ErrorRepr::ExtensionError(code, detail) => ErrorRepr::ExtensionError(code, f(detail)),
+            repr => repr,
+        };
+        RedisError { repr }
+    }
+
     /// Returns the raw error code if available.
     pub fn code(&self) -> Option<&str> {
         match self.kind() {
