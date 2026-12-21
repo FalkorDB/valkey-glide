@@ -375,8 +375,12 @@ def test_graph_request_encodes_subclasses_by_value():
         def __str__(self) -> str:
             return "bad"
 
+        def __int__(self) -> int:
+            return 99
+
     class Text(str):
-        pass
+        def __str__(self) -> str:
+            return "bad"
 
     args = _GraphRequest.query(
         "g",
@@ -386,6 +390,13 @@ def test_graph_request_encodes_subclasses_by_value():
     ).args
     assert args == ["g", "RETURN 1", "TIMEOUT", "7", "PARAM", b"e", "I", "3", "PARAM", b"m", "I", "9",
                     "PARAM", b"f", "D", "1.5", "PARAM", b"t", "S", b"x"]  # fmt: skip
+
+
+def test_graph_request_refuses_huge_ints_as_core_would():
+    for params, timeout in [({"x": 10**5000}, None), (None, 10**5000)]:
+        with pytest.raises(RequestError, match="outside the 64-bit range") as info:
+            _GraphRequest.query("g", "RETURN 1", params=params, server_timeout=timeout)
+        assert info.value.__cause__ is None and info.value.__suppress_context__
 
 
 def test_graph_request_counts_what_it_writes():

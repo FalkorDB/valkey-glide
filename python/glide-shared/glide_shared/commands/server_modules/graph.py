@@ -77,7 +77,7 @@ class _GraphRequest:
                     "server_timeout must be an int (milliseconds), got "
                     f"{type(server_timeout).__name__}"
                 )
-            args += ["TIMEOUT", str(int(server_timeout))]
+            args += ["TIMEOUT", _int_text(server_timeout, "the server timeout")]
         if params is not None:
             _encode_params(params, args)
         request = object.__new__(cls)
@@ -133,11 +133,18 @@ def _utf8(text: str, position: int, what: str) -> bytes:
     # without the text: a UnicodeEncodeError raised later keeps the whole
     # string in its `object` attribute.
     try:
-        return text.encode("utf-8")
+        return str.encode(text, "utf-8")  # the value, never a subclass's override
     except UnicodeEncodeError:
         raise TypeError(
             f"graph parameter {position}: {what} must be valid UTF-8"
         ) from None
+
+
+def _int_text(value: int, what: str) -> str:
+    try:
+        return int.__repr__(value)
+    except ValueError:  # Python's digit limit: far outside the 64-bit range
+        raise RequestError(f"{what} is malformed or outside the 64-bit range") from None
 
 
 def _encode_param(value: Any, out: List[TEncodable], position: int, depth: int) -> None:
@@ -146,19 +153,21 @@ def _encode_param(value: Any, out: List[TEncodable], position: int, depth: int) 
     if kind is str:
         out += ["S", _utf8(value, position, "a str")]
     elif kind is int:
-        out += ["I", str(value)]
+        out += ["I", _int_text(value, f"parameter {position}: an integer")]
     elif kind is float:
         out += ["D", repr(value)]
     elif value is None:
         out.append("N")
     elif isinstance(value, bool):  # before int: every bool is an int
         out += ["B", "1" if value else "0"]
-    elif isinstance(value, int):  # subclasses, e.g. IntEnum: by value, not str()
-        out += ["I", str(int(value))]
+    # Subclasses (IntEnum, numpy-like) by their value: the base type's own
+    # methods, never an override of __str__, __repr__, __int__ or __float__.
+    elif isinstance(value, int):
+        out += ["I", _int_text(value, f"parameter {position}: an integer")]
     elif isinstance(value, float):
-        out += ["D", repr(float(value))]
+        out += ["D", float.__repr__(value)]
     elif isinstance(value, str):
-        out += ["S", _utf8(str(value), position, "a str")]
+        out += ["S", _utf8(value, position, "a str")]
     elif isinstance(value, (list, tuple, Mapping)):
         _encode_container(value, out, position, depth)
     else:
