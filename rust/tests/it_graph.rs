@@ -254,8 +254,7 @@ graph_test!(binary_and_hash_tagged_graph_names_are_keys, client, {
         delete(&client, &name).await;
     }
 });
-/// Every parameter type comes back as sent; a syntax error hides the values.
-async fn check_params<C: GraphCommands + CustomCommand>(client: &C) {
+graph_test!(parameters_of_every_type_round_trip, client, {
     let graph = graph_name("params");
     let text = "quote \" backslash \\ nul \0 \" RETURN 1 //";
     let opts = GraphQueryOptions::default().params(params! {
@@ -297,139 +296,226 @@ async fn check_params<C: GraphCommands + CustomCommand>(client: &C) {
             ),
         ])
     );
+    delete(&client, &graph).await;
+});
 
-    let secret = "secret-value-7f3a";
+graph_test!(ro_query_carries_parameters, client, {
+    let graph = graph_name("ro-params");
+    two_nodes(&client, &graph).await;
+    let res = client
+        .graph_ro_query(
+            &graph,
+            "MATCH (p:P {v: $v}) RETURN p.v",
+            GraphQueryOptions::default().params(params! { "v" => 2 }),
+        )
+        .await
+        .expect("read-only query with parameters");
+    assert_eq!(res.rows().next().unwrap().get::<i64>(0).unwrap(), 2);
+    delete(&client, &graph).await;
+});
+
+/// A value FalkorDB's syntax error would quote.
+const SECRET: &str = "secret-value-7f3a";
+
+graph_test!(a_syntax_error_hides_parameter_values, client, {
+    let graph = graph_name("syntax");
+    two_nodes(&client, &graph).await;
     match client
         .graph_query(
             &graph,
             "RETURN $p +",
-            GraphQueryOptions::default().params(params! { "p" => secret }),
+            GraphQueryOptions::default().params(params! { "p" => SECRET }),
         )
         .await
     {
         Err(GlideError::Request(msg)) => {
-            assert!(!msg.contains(secret), "{msg}");
+            assert!(!msg.contains(SECRET), "{msg}");
             assert!(msg.contains("CYPHER … "), "{msg}");
         }
         other => panic!("expected a syntax error, got {other:?}"),
     }
+    delete(&client, &graph).await;
+});
 
-    // A parameter core refuses fails before sending, without its value.
-    let refused = GraphParams::new().param(
-        "m",
-        GraphParam::Map(vec![
-            ("k".into(), secret.into()),
-            ("k".into(), secret.into()),
-        ]),
-    );
-    match client
-        .graph_query(
-            &graph,
-            "RETURN $m",
-            GraphQueryOptions::default().params(refused),
-        )
-        .await
+graph_test!(
+    a_refused_parameter_fails_before_sending_without_its_value,
+    client,
     {
-        Err(GlideError::Request(msg)) => {
-            assert!(msg.contains("parameter 1"), "{msg}");
-            assert!(!msg.contains(secret), "{msg}");
+        // Refused before anything is sent, so no graph is created.
+        let refused = GraphParams::new().param(
+            "m",
+            GraphParam::Map(vec![
+                ("k".into(), SECRET.into()),
+                ("k".into(), SECRET.into()),
+            ]),
+        );
+        match client
+            .graph_query(
+                graph_name("refused"),
+                "RETURN $m",
+                GraphQueryOptions::default().params(refused),
+            )
+            .await
+        {
+            Err(GlideError::Request(msg)) => {
+                assert!(msg.contains("parameter 1"), "{msg}");
+                assert!(!msg.contains(SECRET), "{msg}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
         }
-        other => panic!("expected a refusal, got {other:?}"),
+        let zero = client
+            .graph_query(
+                graph_name("zero"),
+                "RETURN 1",
+                GraphQueryOptions::default().server_timeout(Duration::ZERO),
+            )
+            .await;
+        assert!(matches!(zero, Err(GlideError::Request(_))), "{zero:?}");
     }
+);
 
-    // The read-only path carries parameters too.
-    let res = client
-        .graph_ro_query(
-            &graph,
-            "RETURN $x",
-            GraphQueryOptions::default().params(params! { "x" => 7 }),
-        )
-        .await
-        .expect("read-only query with parameters");
-    assert_eq!(res.rows().next().unwrap().get::<i64>(0).unwrap(), 7);
-    client
-        .custom_command(&["GRAPH.DELETE", graph.as_str()])
-        .await
-        .unwrap();
-}
-
-/// About 1.2 s on FalkorDB 6.4: longer than the 200 ms request timeout below.
+/// About 1.2 s on FalkorDB 6.4: longer than the 200 ms request timeout of
+/// the clients `timeout_test!` builds.
 const SLOW: &str = "UNWIND range(1, 60000000) AS x RETURN count(x)";
 
-async fn check_server_timeout<C: GraphCommands + CustomCommand>(client: &C) {
-    let graph = graph_name("timeout");
-    assert!(matches!(
-        client
-            .graph_query(&graph, SLOW, GraphQueryOptions::default())
-            .await,
-        Err(GlideError::Timeout(_))
-    ));
-    let res = client
-        .graph_query(
-            &graph,
-            SLOW,
-            GraphQueryOptions::default().server_timeout(Duration::from_secs(10)),
-        )
-        .await
-        .expect("the client waits for the server timeout");
-    assert_eq!(
-        res.rows().next().unwrap().get::<i64>(0).unwrap(),
-        60_000_000
-    );
-    // A short server timeout: FalkorDB stops the read itself, and its error
-    // comes back as a request error, not the client's timeout.
-    let stopped = client
-        .graph_ro_query(
-            &graph,
-            SLOW,
-            GraphQueryOptions::default().server_timeout(Duration::from_millis(20)),
-        )
-        .await;
-    match stopped {
-        Err(GlideError::Request(msg)) => assert!(msg.contains("timed out"), "{msg}"),
-        other => panic!("expected FalkorDB's timeout, got {other:?}"),
-    }
-    // A zero server timeout is refused before sending.
-    let zero = client
-        .graph_query(
-            &graph,
-            "RETURN 1",
-            GraphQueryOptions::default().server_timeout(Duration::ZERO),
-        )
-        .await;
-    assert!(matches!(zero, Err(GlideError::Request(_))), "{zero:?}");
-    client
-        .custom_command(&["GRAPH.DELETE", graph.as_str()])
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-#[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
-async fn graph_params_and_server_timeout_standalone() {
-    for protocol in [ProtocolVersion::RESP2, ProtocolVersion::RESP3] {
-        check_params(&standalone(protocol).await).await;
-    }
+/// A client whose request timeout (200 ms) is shorter than `SLOW`.
+async fn impatient_standalone() -> GlideClient {
     let (host, port) = endpoints("GRAPH_STANDALONE_ENDPOINTS").remove(0);
     let config = GlideClientConfiguration::with_address(&host, port)
         .request_timeout(Duration::from_millis(200));
-    check_server_timeout(&GlideClient::connect(config).await.unwrap()).await;
+    GlideClient::connect(config).await.expect("connect")
 }
 
-#[tokio::test]
-#[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
-async fn graph_params_and_server_timeout_cluster() {
-    for protocol in [ProtocolVersion::RESP2, ProtocolVersion::RESP3] {
-        check_params(&cluster(protocol).await).await;
-    }
+async fn impatient_cluster() -> GlideClusterClient {
     let (host, port) = endpoints("GRAPH_CLUSTER_ENDPOINTS").remove(0);
     let config = GlideClusterClientConfiguration::with_address(&host, port)
         .request_timeout(Duration::from_millis(200));
-    check_server_timeout(&GlideClusterClient::connect(config).await.unwrap()).await;
+    GlideClusterClient::connect(config).await.expect("connect")
+}
+
+/// One server-timeout test per behaviour, standalone and cluster, with a
+/// 200 ms request timeout. `$patient` has the usual 5 s timeout, for setup
+/// and cleanup, which can wait behind a slow query still running. The
+/// protocol doesn't change how a timeout is read, so these run on the
+/// default, RESP3.
+macro_rules! timeout_test {
+    ($name:ident, $client:ident, $patient:ident, $body:block) => {
+        mod $name {
+            use super::*;
+
+            #[tokio::test]
+            #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+            async fn standalone() {
+                let $client = impatient_standalone().await;
+                let $patient = super::standalone(ProtocolVersion::RESP3).await;
+                $body
+            }
+
+            #[tokio::test]
+            #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+            async fn cluster() {
+                let $client = impatient_cluster().await;
+                let $patient = super::cluster(ProtocolVersion::RESP3).await;
+                $body
+            }
+        }
+    };
+}
+
+timeout_test!(a_slow_read_fails_at_the_request_timeout, client, patient, {
+    let graph = graph_name("slow");
+    two_nodes(&patient, &graph).await;
+    let res = client
+        .graph_ro_query(&graph, SLOW, GraphQueryOptions::default())
+        .await;
+    assert!(matches!(res, Err(GlideError::Timeout(_))), "{res:?}");
+    delete(&patient, &graph).await;
+});
+
+timeout_test!(
+    a_server_timeout_extends_the_clients_wait,
+    client,
+    patient,
+    {
+        let graph = graph_name("waits");
+        two_nodes(&patient, &graph).await;
+        let res = client
+            .graph_ro_query(
+                &graph,
+                SLOW,
+                GraphQueryOptions::default().server_timeout(Duration::from_secs(10)),
+            )
+            .await
+            .expect("the client waits for the server timeout");
+        assert_eq!(
+            res.rows().next().unwrap().get::<i64>(0).unwrap(),
+            60_000_000
+        );
+        delete(&patient, &graph).await;
+    }
+);
+
+timeout_test!(
+    a_short_server_timeout_ends_in_falkordbs_error,
+    client,
+    patient,
+    {
+        // FalkorDB stops the read itself; its error is a request error, not the
+        // client's timeout.
+        let graph = graph_name("stopped");
+        two_nodes(&patient, &graph).await;
+        let res = client
+            .graph_ro_query(
+                &graph,
+                SLOW,
+                GraphQueryOptions::default().server_timeout(Duration::from_millis(20)),
+            )
+            .await;
+        match res {
+            Err(GlideError::Request(msg)) => assert!(msg.contains("timed out"), "{msg}"),
+            other => panic!("expected FalkorDB's timeout, got {other:?}"),
+        }
+        delete(&patient, &graph).await;
+    }
+);
+
+/// One blocking-method test per behaviour, on both blocking clients. Plain
+/// `#[test]`s: a blocking method panics inside a Tokio runtime.
+#[cfg(feature = "sync")]
+macro_rules! blocking_test {
+    ($name:ident, $client:ident, $body:block) => {
+        mod $name {
+            use super::*;
+
+            #[test]
+            #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+            fn standalone() {
+                let (host, port) = endpoints("GRAPH_STANDALONE_ENDPOINTS").remove(0);
+                let $client = SyncGlideClient::connect(
+                    GlideClientConfiguration::with_address(&host, port)
+                        .request_timeout(Duration::from_secs(5)),
+                )
+                .expect("connect");
+                $body
+            }
+
+            #[test]
+            #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+            fn cluster() {
+                let (host, port) = endpoints("GRAPH_CLUSTER_ENDPOINTS").remove(0);
+                let $client = SyncGlideClusterClient::connect(
+                    GlideClusterClientConfiguration::with_address(&host, port)
+                        .request_timeout(Duration::from_secs(5)),
+                )
+                .expect("connect");
+                $body
+            }
+        }
+    };
 }
 
 #[cfg(feature = "sync")]
-fn check_sync<C: GraphCommandsSync>(client: &C) -> String {
+blocking_test!(blocking_query_and_ro_query_take_options, client, {
     let graph = graph_name("sync");
     let res = client
         .graph_query(
@@ -450,37 +536,17 @@ fn check_sync<C: GraphCommandsSync>(client: &C) -> String {
         )
         .expect("blocking read-only query");
     assert_eq!(res.rows().next().unwrap().get::<i64>(0).unwrap(), 1);
-    // Refusals reach blocking callers the same way.
+    client
+        .custom_command(&["GRAPH.DELETE", graph.as_str()])
+        .unwrap();
+});
+
+#[cfg(feature = "sync")]
+blocking_test!(blocking_refusals_are_request_errors, client, {
     let zero = client.graph_query(
-        &graph,
+        graph_name("sync-zero"),
         "RETURN 1",
         GraphQueryOptions::default().server_timeout(Duration::ZERO),
     );
     assert!(matches!(zero, Err(GlideError::Request(_))), "{zero:?}");
-    graph
-}
-
-#[cfg(feature = "sync")]
-#[test]
-#[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
-fn graph_blocking_methods() {
-    let (host, port) = endpoints("GRAPH_STANDALONE_ENDPOINTS").remove(0);
-    let standalone = SyncGlideClient::connect(
-        GlideClientConfiguration::with_address(&host, port).request_timeout(Duration::from_secs(5)),
-    )
-    .unwrap();
-    let graph = check_sync(&standalone);
-    standalone
-        .custom_command(&["GRAPH.DELETE", graph.as_str()])
-        .unwrap();
-    let (host, port) = endpoints("GRAPH_CLUSTER_ENDPOINTS").remove(0);
-    let cluster = SyncGlideClusterClient::connect(
-        GlideClusterClientConfiguration::with_address(&host, port)
-            .request_timeout(Duration::from_secs(5)),
-    )
-    .unwrap();
-    let graph = check_sync(&cluster);
-    cluster
-        .custom_command(&["GRAPH.DELETE", graph.as_str()])
-        .unwrap();
-}
+});
