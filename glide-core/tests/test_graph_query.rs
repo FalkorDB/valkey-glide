@@ -22,8 +22,8 @@ mod constants;
 mod utilities;
 
 use glide_core::graph::{
-    GRAPH_REPLY_FORMAT_VERSION, GraphQuery, GraphQueryKind, GraphReply, GraphValue,
-    decode_query_reply,
+    GRAPH_REPLY_FORMAT_VERSION, GraphParam, GraphParams, GraphQuery, GraphQueryKind, GraphReply,
+    GraphValue, decode_query_reply,
 };
 use redis::Value;
 use serde_json::{Value as Json, json};
@@ -629,6 +629,289 @@ mod graph_query {
                 .await
                 .unwrap();
             assert_eq!(rows(reply), one_integer(1));
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// Every parameter type, sent by both paths, comes back as the value
+    /// written: core's quoting rule, read by the server. The two paths send
+    /// the same command, so their rows are equal.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_parameters_round_trip_on_both_paths(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        let big = "x".repeat(1 << 20);
+        let strings = [
+            "Alice",
+            r#"quote " and backslash \ "#,
+            "line\nnext\ttab ünïcödé 😀",
+            "\" RETURN 1 //",
+            "nul\0inside",
+            big.as_str(),
+        ];
+        let s = |v: &str| GraphParam::String(v.to_string());
+        let mut params = vec![
+            ("n".to_string(), GraphParam::Null),
+            ("t".to_string(), GraphParam::Boolean(true)),
+            ("f".to_string(), GraphParam::Boolean(false)),
+            ("min".to_string(), GraphParam::Integer(i64::MIN)),
+            ("max".to_string(), GraphParam::Integer(i64::MAX)),
+            ("one".to_string(), GraphParam::Double(1.0)),
+            ("tenth".to_string(), GraphParam::Double(0.1)),
+            ("big".to_string(), GraphParam::Double(1e300)),
+            (
+                "list".to_string(),
+                GraphParam::List(vec![
+                    GraphParam::Integer(1),
+                    s("x"),
+                    GraphParam::List(vec![]),
+                ]),
+            ),
+            (
+                "map".to_string(),
+                GraphParam::Map(vec![
+                    ("b key".into(), GraphParam::Null),
+                    (
+                        "a".into(),
+                        GraphParam::Map(vec![("c".into(), GraphParam::Integer(2))]),
+                    ),
+                ]),
+            ),
+            ("with space-@ü".to_string(), GraphParam::Integer(7)),
+        ];
+        for (i, text) in strings.iter().enumerate() {
+            params.push((format!("s{i}"), s(text)));
+        }
+        let names: Vec<String> = params
+            .iter()
+            .map(|(name, _)| format!("$`{name}`"))
+            .collect();
+        let query = format!("RETURN {}", names.join(", "));
+        let bytes = |v: &str| GraphValue::String(bytes::Bytes::copy_from_slice(v.as_bytes()));
+        let mut expected = vec![
+            GraphValue::Null,
+            GraphValue::Boolean(true),
+            GraphValue::Boolean(false),
+            GraphValue::Integer(i64::MIN),
+            GraphValue::Integer(i64::MAX),
+            GraphValue::Double(1.0),
+            GraphValue::Double(0.1),
+            GraphValue::Double(1e300),
+            GraphValue::List(vec![
+                GraphValue::Integer(1),
+                bytes("x"),
+                GraphValue::List(vec![]),
+            ]),
+            GraphValue::Map(vec![
+                ("b key".into(), GraphValue::Null),
+                (
+                    "a".into(),
+                    GraphValue::Map(vec![("c".into(), GraphValue::Integer(2))]),
+                ),
+            ]),
+            GraphValue::Integer(7),
+        ];
+        expected.extend(strings.iter().map(|text| bytes(text)));
+
+        // The bindings' tokens for the same parameters.
+        fn tokens(value: &GraphParam, out: &mut Vec<Vec<u8>>) {
+            let mut push = |t: &[u8]| out.push(t.to_vec());
+            match value {
+                GraphParam::Null => push(b"N"),
+                GraphParam::Boolean(b) => {
+                    push(b"B");
+                    push(if *b { b"1" } else { b"0" });
+                }
+                GraphParam::Integer(i) => {
+                    push(b"I");
+                    push(i.to_string().as_bytes());
+                }
+                GraphParam::Double(d) => {
+                    push(b"D");
+                    push(format!("{d:?}").as_bytes());
+                }
+                GraphParam::String(s) => {
+                    push(b"S");
+                    push(s.as_bytes());
+                }
+                GraphParam::List(items) => {
+                    push(b"L");
+                    push(items.len().to_string().as_bytes());
+                    for item in items {
+                        tokens(item, out);
+                    }
+                }
+                GraphParam::Map(entries) => {
+                    push(b"M");
+                    push(entries.len().to_string().as_bytes());
+                    for (key, item) in entries {
+                        out.push(key.as_bytes().to_vec());
+                        tokens(item, out);
+                    }
+                }
+                other => panic!("no tokens for {other:?}"),
+            }
+        }
+
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("params");
+            let checked = GraphParams::new(params.clone()).unwrap();
+            let rust = GraphQuery::new(GraphQueryKind::RoQuery, graph.as_str(), query.as_str())
+                .unwrap()
+                .with_params(checked);
+            // A read on a graph that doesn't exist yet fails, so create it.
+            run(&mut client, RequestType::GraphQuery, &graph, "RETURN 1")
+                .await
+                .unwrap();
+            let reply = client.send_graph_command(&rust, None).await.unwrap();
+            assert_eq!(reply.rows().len(), 1);
+            for (i, (got, want)) in reply.rows()[0].iter().zip(&expected).enumerate() {
+                assert_eq!(got, want, "parameter {}", params[i].0);
+            }
+            assert_eq!(reply.rows()[0].len(), expected.len());
+
+            let mut cmd = typed(RequestType::GraphRoQuery, &graph, &query);
+            for (name, value) in &params {
+                cmd.arg("PARAM").arg(name.as_str());
+                let mut out = Vec::new();
+                tokens(value, &mut out);
+                for token in out {
+                    cmd.arg(token);
+                }
+            }
+            let tagged = send(&mut client, cmd).await.unwrap();
+            let (_, rust_rows, _) = reply.into_parts();
+            let Value::Array(parts) = tagged else {
+                panic!("a tagged reply");
+            };
+            let decoded: Vec<Value> = rust_rows
+                .into_iter()
+                .map(|row| Value::Array(row.into_iter().map(GraphValue::into_value).collect()))
+                .collect();
+            assert_eq!(parts[2], Value::Array(decoded), "both paths, same rows");
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// A syntax error quotes the text sent, the parameter prefix included;
+    /// core hides the values and counts the position from the query, so the
+    /// error reads as it would without parameters.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_a_syntax_error_hides_parameter_values(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+    ) {
+        const BAD: &str = "RETURN $pw +++ )";
+        block_on_all(async {
+            let mut client = connect(servers, ProtocolVersion::RESP3).await;
+            let graph = graph_name("hidden");
+            run(&mut client, RequestType::GraphQuery, &graph, "RETURN 1")
+                .await
+                .unwrap();
+            let secret = GraphParams::new(vec![(
+                "pw".into(),
+                GraphParam::String("hunter2-secret".into()),
+            )])
+            .unwrap();
+            let rust = GraphQuery::new(GraphQueryKind::Query, graph.as_str(), BAD)
+                .unwrap()
+                .with_params(secret);
+            let from_rust = client.send_graph_command(&rust, None).await.unwrap_err();
+            let mut cmd = typed(RequestType::GraphQuery, &graph, BAD);
+            cmd.arg("PARAM").arg("pw").arg("S").arg("hunter2-secret");
+            let from_binding = send(&mut client, cmd).await.unwrap_err();
+            let plain = send(&mut client, raw(&["GRAPH.QUERY", &graph, BAD]))
+                .await
+                .unwrap_err()
+                .to_string();
+            let pos = |text: &str| text.rsplit(", pos ").next().unwrap().to_string();
+            for err in [from_rust, from_binding] {
+                assert!(err.is_server_reply(), "{err}");
+                let text = err.to_string();
+                assert!(!text.contains("hunter2"), "{text}");
+                assert!(
+                    text.contains(&format!("errCtx: CYPHER … {BAD}, pos ")),
+                    "{text}"
+                );
+                assert_eq!(pos(&text), pos(&plain), "{text} / {plain}");
+            }
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// `server_timeout` reaches the server as `TIMEOUT`, and the client waits
+    /// for it plus 0.5 s instead of its request timeout; raw `TIMEOUT` users
+    /// get the same wait.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_a_server_timeout_extends_the_clients_wait(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+    ) {
+        // About 1.2 s on a laptop: six times the request timeout below.
+        const SLOW: &str = "UNWIND range(1, 60000000) AS x RETURN count(x)";
+        block_on_all(async {
+            let configuration = TestConfiguration {
+                request_timeout: Some(200),
+                ..configuration(servers, ProtocolVersion::RESP3)
+            };
+            let request = create_connection_request(&addresses(servers), &configuration);
+            let mut client = Client::new(request.into(), None).await.unwrap();
+            let graph = graph_name("timeout");
+            run(&mut client, RequestType::GraphQuery, &graph, "RETURN 1")
+                .await
+                .unwrap();
+            let query = || GraphQuery::new(GraphQueryKind::RoQuery, graph.as_str(), SLOW).unwrap();
+
+            // Without one, the client's 200 ms applies.
+            let err = client.send_graph_command(&query(), None).await.unwrap_err();
+            assert!(err.is_timeout(), "{err}");
+
+            // With one, the client waits for it: both paths, and a raw query.
+            let long = query()
+                .with_server_timeout(Duration::from_secs(20))
+                .unwrap();
+            let reply = client.send_graph_command(&long, None).await.unwrap();
+            assert_eq!(reply.rows(), [vec![GraphValue::Integer(60_000_000)]]);
+            let mut cmd = typed(RequestType::GraphRoQuery, &graph, SLOW);
+            cmd.arg("TIMEOUT").arg("20000");
+            assert_eq!(
+                rows(send(&mut client, cmd).await.unwrap()),
+                one_integer(60_000_000)
+            );
+            let raw_reply = send(
+                &mut client,
+                raw(&[
+                    "GRAPH.RO_QUERY",
+                    &graph,
+                    SLOW,
+                    "--compact",
+                    "TIMEOUT",
+                    "20000",
+                ]),
+            )
+            .await;
+            assert!(raw_reply.is_ok(), "{raw_reply:?}");
+
+            // The server enforces it: a read stopped at 20 ms is the server's
+            // error, long before the client would give up.
+            let short = query()
+                .with_server_timeout(Duration::from_millis(20))
+                .unwrap();
+            let err = client.send_graph_command(&short, None).await.unwrap_err();
+            assert!(err.is_server_reply(), "{err}");
+            assert!(
+                err.to_string().to_lowercase().contains("timed out"),
+                "{err}"
+            );
             delete(&mut client, &graph).await;
         });
     }

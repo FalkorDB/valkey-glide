@@ -1039,6 +1039,15 @@ impl Cmd {
         self.is_typed_graph_call
     }
 
+    /// Replaces this command's arguments and cursor with `other`'s. Everything
+    /// else this command carries stays: its span, flags, timeouts and trackers. For glide-core's
+    /// graph hook, which rewrites a binding's command into the server command.
+    pub fn replace_args(&mut self, mut other: Cmd) {
+        self.data = std::mem::take(&mut other.data);
+        self.args = std::mem::take(&mut other.args);
+        self.cursor = other.cursor;
+    }
+
     /// Set a per-command response timeout that overrides the connection default.
     #[inline]
     pub fn set_response_timeout(&mut self, timeout: Option<std::time::Duration>) {
@@ -1173,6 +1182,26 @@ pub fn pipe() -> Pipeline {
 mod tests {
     use super::Cmd;
     use std::time::Duration;
+
+    #[test]
+    fn replace_args_keeps_everything_but_the_arguments() {
+        let mut c = Cmd::new();
+        c.arg("GRAPH.QUERY").arg("g").arg("q");
+        c.set_typed_graph_call(true)
+            .set_is_blocking(true)
+            .set_no_response(true)
+            .set_allow_partial_results(true);
+        c.set_response_timeout(Some(Duration::from_millis(7)));
+        let mut other = Cmd::new();
+        other.arg("A").arg(vec![b'x'; 5000]).arg("C");
+        c.replace_args(other);
+        assert_eq!(c.arg_idx(0), Some(&b"A"[..]));
+        assert_eq!(c.arg_idx(1).map(<[u8]>::len), Some(5000));
+        assert_eq!(c.arg_idx(3), None);
+        assert!(c.is_typed_graph_call() && c.is_blocking() && c.is_no_response());
+        assert!(c.allow_partial_results());
+        assert_eq!(c.response_timeout(), Some(Duration::from_millis(7)));
+    }
 
     #[test]
     fn test_cmd_arg_idx() {
