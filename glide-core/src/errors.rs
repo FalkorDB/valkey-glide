@@ -53,6 +53,18 @@ pub fn error_message(error: &RedisError) -> String {
     }
 }
 
+/// [`error_message`] for a log line: the same message, but built from
+/// [`RedisError::text_for_log`], so it never holds the text of a server's error
+/// reply, which can quote the command's arguments.
+pub fn error_log_message(error: &RedisError) -> String {
+    let text = error.text_for_log();
+    if matches!(error_type(error), RequestErrorType::Disconnect) {
+        format!("Received connection error `{text}`. Will attempt to reconnect")
+    } else {
+        text
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,6 +130,37 @@ mod tests {
         ] {
             assert_eq!(error_message(&error), error.to_string());
         }
+    }
+
+    #[test]
+    fn log_message_leaves_out_server_error_text() {
+        for (wire, expected) in [
+            (
+                &b"-Invalid input, errCtx: CYPHER pw=\"secret\" RETURN $pw\r\n"[..],
+                "Invalid (server error text omitted)",
+            ),
+            (
+                b"-NOSCRIPT secret\r\n",
+                "NOSCRIPT (server error text omitted)",
+            ),
+            (
+                b"-ERR user_script:1: secret\r\n",
+                "ERR (server error text omitted)",
+            ),
+        ] {
+            let error = server_reply(wire);
+            assert!(error_message(&error).contains("secret"));
+            assert_eq!(error_log_message(&error), expected);
+        }
+    }
+
+    #[test]
+    fn log_message_keeps_client_side_text() {
+        let error =
+            redis::RedisError::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        assert_eq!(error_log_message(&error), error_message(&error));
+        let error = redis::RedisError::from((ErrorKind::ClientError, "client", "detail".into()));
+        assert_eq!(error_log_message(&error), error_message(&error));
     }
 
     #[test]

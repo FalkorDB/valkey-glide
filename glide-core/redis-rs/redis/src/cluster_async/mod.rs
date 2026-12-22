@@ -2188,7 +2188,7 @@ where
                     OperationTarget::FanOut => {
                         log_trace_lazy!(
                             "cluster",
-                            format!("Request error `{}` multi-node request", err)
+                            format!("Request error `{}` multi-node request", err.text_for_log())
                         );
 
                         // Fanout operations are retried per internal request, and don't need additional retries.
@@ -2219,17 +2219,14 @@ where
                         .into();
                     }
                     OperationTarget::FatalError => {
-                        log_trace_lazy!("cluster", format!("Fatal error encountered: {:?}", err));
+                        log_trace_lazy!(
+                            "cluster",
+                            format!("Fatal error encountered: {}", err.text_for_log())
+                        );
                         self.respond(Err(err));
                         return Next::Done.into();
                     }
                 };
-
-                log_warn_rate_limited!(
-                    "cluster",
-                    5,
-                    format!("Received request error {} on node {:?}.", err, address)
-                );
 
                 let retry_method = match err.retry_method() {
                     // The error does not say whether the server got the command. If
@@ -2242,6 +2239,11 @@ where
                     }
                     retry_method => retry_method,
                 };
+                if logs_request_error_at_warn(&err, retry_method) {
+                    log_warn_rate_limited!("cluster", 5, request_error_log_line(&err, &address));
+                } else {
+                    log_debug_lazy!("cluster", request_error_log_line(&err, &address));
+                }
                 match retry_method {
                     RetryMethod::AskRedirect => {
                         let mut request = this.request.take().unwrap();
@@ -2347,6 +2349,27 @@ where
             }
         }
     }
+}
+
+/// The log line for a single-node request error from `address`.
+///
+/// It never holds the text of a server's error reply, which can quote the
+/// command's arguments; see [`RedisError::text_for_log`].
+fn request_error_log_line(err: &RedisError, address: &str) -> String {
+    format!(
+        "Received request error {} on node {address:?}.",
+        err.text_for_log()
+    )
+}
+
+/// Whether a single-node request error is logged at WARN rather than DEBUG.
+///
+/// An error reply that is not retried goes back to the caller unchanged, like
+/// any other reply, so it is not a client problem to warn about. Every error
+/// the client acts on (a redirect, a retry or a reconnect), and every
+/// client-side error, is still a warning.
+fn logs_request_error_at_warn(err: &RedisError, retry_method: RetryMethod) -> bool {
+    !(err.is_server_reply() && retry_method == RetryMethod::NoRetry)
 }
 
 impl<C> Request<C> {
@@ -10284,5 +10307,111 @@ pub(super) mod refresh_task_resolution_tests {
                 .is_none(),
             "a refresh task spawned before the kill installed its node"
         );
+    }
+}
+
+#[cfg(test)]
+mod request_error_log_tests {
+    use super::{logs_request_error_at_warn, request_error_log_line};
+    use crate::types::RetryMethod;
+    use crate::{parse_redis_value, ErrorKind, RedisError};
+    use std::io;
+
+    const NODE: &str = "10.0.0.1:6379";
+
+    /// An error reply exactly as the parser builds it from the wire.
+    fn server_reply(wire: &[u8]) -> RedisError {
+        parse_redis_value(wire)
+            .and_then(|reply| reply.extract_error())
+            .expect_err("an error reply is an error")
+    }
+
+    #[test]
+    fn server_error_text_is_not_logged() {
+        for (wire, code) in [
+            (
+                &b"-Invalid input RParen, errCtx: CYPHER pw=\"secret\" RETURN $pw +++ ), pos 43\r\n"[..],
+                "Invalid",
+            ),
+            (b"-ERR user_script:1: secret is not defined\r\n", "ERR"),
+            (b"-WRONGTYPE secret\r\n", "WRONGTYPE"),
+            (b"!10\r\nERR secret\r\n", "ERR"),
+        ] {
+            let err = server_reply(wire);
+            let line = request_error_log_line(&err, NODE);
+            assert!(!line.contains("secret"), "{line}");
+            assert_eq!(
+                line,
+                format!(
+                    "Received request error {code} (server error text omitted) on node \"{NODE}\"."
+                )
+            );
+            assert!(!logs_request_error_at_warn(&err, err.retry_method()));
+        }
+    }
+
+    #[test]
+    fn redirect_names_its_target() {
+        for (wire, text) in [
+            (
+                &b"-MOVED 1234 10.0.0.2:6380\r\n"[..],
+                "MOVED 1234 10.0.0.2:6380",
+            ),
+            (b"-ASK 1234 10.0.0.2:6380\r\n", "ASK 1234 10.0.0.2:6380"),
+        ] {
+            let err = server_reply(wire);
+            assert_eq!(
+                request_error_log_line(&err, NODE),
+                format!("Received request error {text} on node \"{NODE}\".")
+            );
+            assert!(logs_request_error_at_warn(&err, err.retry_method()));
+        }
+    }
+
+    #[test]
+    fn retried_server_error_is_a_warning_without_its_text() {
+        let err = server_reply(b"-TRYAGAIN secret\r\n");
+        let line = request_error_log_line(&err, NODE);
+        assert_eq!(
+            line,
+            format!(
+                "Received request error TRYAGAIN (server error text omitted) on node \"{NODE}\"."
+            )
+        );
+        assert!(logs_request_error_at_warn(&err, err.retry_method()));
+    }
+
+    #[test]
+    fn client_side_error_keeps_its_text() {
+        let err = RedisError::from(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "connection reset by peer",
+        ));
+        assert_eq!(
+            request_error_log_line(&err, NODE),
+            format!("Received request error connection reset by peer on node \"{NODE}\".")
+        );
+        assert!(logs_request_error_at_warn(&err, err.retry_method()));
+        // Not retried, because resending it is unsafe, yet still a warning.
+        assert!(logs_request_error_at_warn(&err, RetryMethod::NoRetry));
+
+        let err = RedisError::from((
+            ErrorKind::FatalSendError,
+            "Failed to send",
+            "broken pipe".to_string(),
+        ));
+        assert_eq!(err.text_for_log(), err.to_string());
+    }
+
+    #[test]
+    fn reply_quoting_client_error_keeps_its_kind_only() {
+        for kind in [ErrorKind::TypeError, ErrorKind::ParseError] {
+            let err =
+                RedisError::from((kind, "Bad reply", "(response was \"secret\")".to_string()));
+            assert_eq!(
+                err.text_for_log(),
+                format!("Bad reply - {kind:?} (detail omitted)")
+            );
+        }
     }
 }
