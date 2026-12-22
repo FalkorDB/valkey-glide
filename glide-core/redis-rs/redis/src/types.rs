@@ -1209,6 +1209,44 @@ impl RedisError {
         }
     }
 
+    /// The error's text for a log line: its `Display` text, without what a
+    /// server reply put in it.
+    ///
+    /// The detail of a server's error reply can quote the command: a script error
+    /// quotes the script, and a graph query syntax error quotes the query with its
+    /// parameters. The caller gets the error itself, so a log line keeps only the
+    /// reply's code (the reply's first word, which RESP reserves for the error kind),
+    /// and the slot and address of a MOVED or ASK redirect.
+    ///
+    /// A type, parse or protocol-desync error raised on the client can quote the
+    /// reply it could not read or did not expect, so it keeps its kind only. Any
+    /// other client-side error, such as an I/O error, keeps its full text: the
+    /// client or the OS wrote it.
+    pub fn text_for_log(&self) -> String {
+        if self.is_server_reply() {
+            let code = self
+                .code()
+                .map_or_else(|| format!("{:?}", self.kind()), str::to_owned);
+            if let Some((address, slot)) = self.redirect_node() {
+                return format!("{code} {slot} {address}");
+            }
+            return match self.detail() {
+                Some(detail) if !detail.is_empty() => {
+                    format!("{code} (server error text omitted)")
+                }
+                _ => code,
+            };
+        }
+        match self.repr {
+            ErrorRepr::WithDescriptionAndDetail(
+                kind @ (ErrorKind::TypeError | ErrorKind::ParseError | ErrorKind::ProtocolDesync),
+                desc,
+                _,
+            ) => format!("{desc} - {kind:?} (detail omitted)"),
+            _ => self.to_string(),
+        }
+    }
+
     /// Returns the name of the error category for display purposes.
     pub fn category(&self) -> &str {
         match self.kind() {
