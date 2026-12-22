@@ -10414,4 +10414,24 @@ mod request_error_log_tests {
             );
         }
     }
+
+    #[test]
+    fn protocol_desync_keeps_its_kind_only() {
+        // The fenced PING's error quotes the unexpected reply, which can be a
+        // server error quoting a command, as in `handle_fenced_second_response`.
+        let unexpected: crate::RedisResult<crate::Value> = Err(RedisError::from((
+            ErrorKind::ResponseError,
+            "An error was signalled by the server",
+            "errMsg: Invalid input '+': CYPHER pw=\"hunter2\" RETURN $pw +".to_string(),
+        )));
+        let err = RedisError::from((
+            ErrorKind::ProtocolDesync,
+            "Expected PONG for fenced command but received different response",
+            format!("Response synchronization lost. Got: {unexpected:?}"),
+        ));
+        assert!(err.to_string().contains("hunter2"));
+        let line = request_error_log_line(&err, NODE);
+        assert!(!line.contains("hunter2"), "{line}");
+        assert!(line.contains("ProtocolDesync (detail omitted)"), "{line}");
+    }
 }

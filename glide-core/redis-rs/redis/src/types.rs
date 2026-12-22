@@ -1218,9 +1218,10 @@ impl RedisError {
     /// reply's code (the reply's first word, which RESP reserves for the error kind),
     /// and the slot and address of a MOVED or ASK redirect.
     ///
-    /// A type or parse error raised on the client can quote the reply it could not
-    /// read, so it keeps its kind only. Any other client-side error, such as an I/O
-    /// error, keeps its full text: the client or the OS wrote it.
+    /// A type, parse or protocol-desync error raised on the client can quote the
+    /// reply it could not read or did not expect, so it keeps its kind only. Any
+    /// other client-side error, such as an I/O error, keeps its full text: the
+    /// client or the OS wrote it.
     pub fn text_for_log(&self) -> String {
         if self.is_server_reply() {
             let code = self
@@ -1238,7 +1239,7 @@ impl RedisError {
         }
         match self.repr {
             ErrorRepr::WithDescriptionAndDetail(
-                kind @ (ErrorKind::TypeError | ErrorKind::ParseError),
+                kind @ (ErrorKind::TypeError | ErrorKind::ParseError | ErrorKind::ProtocolDesync),
                 desc,
                 _,
             ) => format!("{desc} - {kind:?} (detail omitted)"),
