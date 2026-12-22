@@ -33,6 +33,37 @@ def require_graph_module(client: TGlideClient) -> None:
     pytest.skip("the server doesn't load the FalkorDB graph module")
 
 
+# Quotes, a backslash, a NUL and Cypher-looking text: sent as data, not query text.
+TEXT = 'quote " backslash \\ nul \0 " RETURN 1 //'
+SECRET = "secret-value-7f3a"
+EVERY_TYPE = {
+    "n": None,
+    "b": True,
+    "min": -(2**63),
+    "max": 2**63 - 1,
+    "d": 1.0,
+    "s": TEXT,
+    "l": [1, "a", None],
+    "t": (1, "a"),
+    "m": {"z": 1, "a b": [2.5], "y": {"x": [None]}},
+}
+# Refused by glide-core before sending, by position, without the value.
+REFUSED = [
+    ({"params": {"x": float("nan")}}, "parameter 1: a double must be finite"),
+    ({"params": {"x": 2**63}}, "parameter 1: an integer is malformed or outside"),
+    ({"server_timeout": 0}, "a server timeout must be a positive"),
+]
+REFUSED_IDS = ["nan", "past_i64", "zero_timeout"]
+# About 1.2 s on FalkorDB 6.4: longer than the 200 ms request timeout.
+SLOW = "UNWIND range(1, 60000000) AS x RETURN count(x)"
+
+
+def impatient_client(request, cluster_mode: bool) -> TGlideClient:
+    """A client with a 200 ms request timeout. Setup and cleanup use the
+    fixture's patient client, so a slow query still running can't fail them."""
+    return create_sync_client(request, cluster_mode=cluster_mode, request_timeout=200)
+
+
 class TestSyncGraph:
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -136,74 +167,112 @@ class TestSyncGraph:
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
-    def test_sync_graph_parameters_round_trip(self, glide_sync_client: TGlideClient):
+    def test_sync_graph_parameters_of_every_type_round_trip(
+        self, glide_sync_client: TGlideClient
+    ):
         require_graph_module(glide_sync_client)
         graph = f"py-graph-{get_random_string(8)}"
-        params = {
-            "n": None,
-            "b": False,
-            "i": 2**63 - 1,
-            "d": 1.0,
-            "s": 'quote " backslash \\ nul \0',
-            "l": (1, "a"),
-            "m": {"z": {"y": [None]}},
-        }
         result = glide_graph.query(
             glide_sync_client,
             graph,
-            "RETURN $n, $b, $i, $d, $s, $l, $m",
-            params=params,
+            "RETURN $n, $b, $min, $max, $d, $s, $l, $t, $m",
+            params=EVERY_TYPE,
         )
         assert result.rows == [
-            [None, False, 2**63 - 1, 1.0, params["s"], [1, "a"], {"z": {"y": [None]}}]
+            [None, True, -(2**63), 2**63 - 1, 1.0, TEXT, [1, "a", None]]
+            + [[1, "a"], {"z": 1, "a b": [2.5], "y": {"x": [None]}}]
         ]
-        secret = "secret-value-7f3a"
-        with pytest.raises(RequestError) as info:
-            glide_graph.query(
-                glide_sync_client, graph, "RETURN $p +", params={"p": secret}
-            )
-        assert secret not in str(info.value)
-        assert "CYPHER … " in str(info.value)
-        with pytest.raises(TypeError, match="graph parameter 1: bytes"):
-            glide_graph.query(glide_sync_client, graph, "RETURN $p", params={"p": b"x"})
-        # glide-core's refusals reach sync callers through the FFI.
-        with pytest.raises(RequestError, match="parameter 1: a double must be finite"):
-            glide_graph.query(
-                glide_sync_client, graph, "RETURN $x", params={"x": float("nan")}
-            )
-        with pytest.raises(RequestError) as info:
-            glide_graph.query(
-                glide_sync_client, graph, "RETURN $x", params={"x": 2**63}
-            )
-        assert str(2**63) not in str(info.value)
-        with pytest.raises(RequestError):
-            glide_graph.query(glide_sync_client, graph, "RETURN 1", server_timeout=0)
+        assert type(result.rows[0][4]) is float
+        assert list(result.rows[0][8]) == ["z", "a b", "y"]
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    def test_sync_graph_ro_query_carries_parameters(
+        self, glide_sync_client: TGlideClient
+    ):
+        require_graph_module(glide_sync_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        glide_graph.query(glide_sync_client, graph, "CREATE (:P {v: 1}), (:P {v: 2})")
         result = glide_graph.ro_query(
-            glide_sync_client, graph, "RETURN $x", params={"x": 7}
+            glide_sync_client, graph, "MATCH (p:P {v: $v}) RETURN p.v", params={"v": 2}
         )
-        assert result.rows == [[7]]
+        assert result.rows == [[2]]
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    def test_sync_graph_syntax_error_hides_parameter_values(
+        self, glide_sync_client: TGlideClient
+    ):
+        require_graph_module(glide_sync_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        with pytest.raises(RequestError) as info:
+            glide_graph.query(
+                glide_sync_client, graph, "RETURN $p +", params={"p": SECRET}
+            )
+        assert SECRET not in str(info.value)
+        assert "CYPHER … " in str(info.value)
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    @pytest.mark.parametrize("options, error", REFUSED, ids=REFUSED_IDS)
+    def test_sync_graph_refused_option_fails_before_sending_without_its_value(
+        self, glide_sync_client: TGlideClient, options: dict, error: str
+    ):
+        require_graph_module(glide_sync_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        with pytest.raises(RequestError, match=error) as info:
+            glide_graph.query(glide_sync_client, graph, "RETURN $x", **options)
+        assert str(2**63) not in str(info.value)
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    def test_sync_graph_slow_read_fails_at_the_request_timeout(
+        self, request, cluster_mode: bool, glide_sync_client: TGlideClient
+    ):
+        require_graph_module(glide_sync_client)
+        client = impatient_client(request, cluster_mode)
+        try:
+            with pytest.raises(TimeoutError):
+                glide_graph.query(client, f"py-graph-{get_random_string(8)}", SLOW)
+        finally:
+            client.close()
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    @pytest.mark.parametrize("read_only", [False, True], ids=["query", "ro_query"])
     def test_sync_graph_server_timeout_extends_the_clients_wait(
+        self,
+        request,
+        cluster_mode: bool,
+        read_only: bool,
+        glide_sync_client: TGlideClient,
+    ):
+        require_graph_module(glide_sync_client)
+        call = glide_graph.ro_query if read_only else glide_graph.query
+        graph = f"py-graph-{get_random_string(8)}"
+        # ro_query needs the graph to exist.
+        glide_graph.query(glide_sync_client, graph, "CREATE (:Seed)")
+        client = impatient_client(request, cluster_mode)
+        try:
+            result = call(client, graph, SLOW, server_timeout=10000)
+            assert result.rows == [[60000000]]
+        finally:
+            client.close()
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    def test_sync_graph_short_server_timeout_ends_in_falkordbs_error(
         self, request, cluster_mode: bool, glide_sync_client: TGlideClient
     ):
         require_graph_module(glide_sync_client)
         graph = f"py-graph-{get_random_string(8)}"
-        # About 1.2 s on FalkorDB 6.4: longer than the 200 ms request timeout.
-        slow = "UNWIND range(1, 60000000) AS x RETURN count(x)"
-        client = create_sync_client(
-            request, cluster_mode=cluster_mode, request_timeout=200
-        )
+        # ro_query needs the graph to exist.
+        glide_graph.query(glide_sync_client, graph, "CREATE (:Seed)")
+        client = impatient_client(request, cluster_mode)
         try:
-            with pytest.raises(TimeoutError):
-                glide_graph.query(client, graph, slow)
-            result = glide_graph.query(client, graph, slow, server_timeout=10000)
-            assert result.rows == [[60000000]]
-            result = glide_graph.ro_query(client, graph, slow, server_timeout=10000)
-            assert result.rows == [[60000000]]
+            # FalkorDB stops the read itself: its error, not the client's timeout.
             with pytest.raises(RequestError, match="timed out") as info:
-                glide_graph.ro_query(client, graph, slow, server_timeout=20)
+                glide_graph.ro_query(client, graph, SLOW, server_timeout=20)
             assert not isinstance(info.value, TimeoutError)
         finally:
             client.close()

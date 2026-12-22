@@ -33,6 +33,37 @@ async def require_graph_module(client: TGlideClient) -> None:
     pytest.skip("the server doesn't load the FalkorDB graph module")
 
 
+# Quotes, a backslash, a NUL and Cypher-looking text: sent as data, not query text.
+TEXT = 'quote " backslash \\ nul \0 " RETURN 1 //'
+SECRET = "secret-value-7f3a"
+EVERY_TYPE = {
+    "n": None,
+    "b": True,
+    "min": -(2**63),
+    "max": 2**63 - 1,
+    "d": 1.0,
+    "s": TEXT,
+    "l": [1, "a", None],
+    "t": (1, "a"),
+    "m": {"z": 1, "a b": [2.5], "y": {"x": [None]}},
+}
+# Refused by glide-core before sending, by position, without the value.
+REFUSED = [
+    ({"params": {"x": float("nan")}}, "parameter 1: a double must be finite"),
+    ({"params": {"x": 2**63}}, "parameter 1: an integer is malformed or outside"),
+    ({"server_timeout": 0}, "a server timeout must be a positive"),
+]
+REFUSED_IDS = ["nan", "past_i64", "zero_timeout"]
+# About 1.2 s on FalkorDB 6.4: longer than the 200 ms request timeout.
+SLOW = "UNWIND range(1, 60000000) AS x RETURN count(x)"
+
+
+async def impatient_client(request, cluster_mode: bool) -> TGlideClient:
+    """A client with a 200 ms request timeout. Setup and cleanup use the
+    fixture's patient client, so a slow query still running can't fail them."""
+    return await create_client(request, cluster_mode=cluster_mode, request_timeout=200)
+
+
 @pytest.mark.anyio
 class TestGraph:
     @pytest.mark.parametrize("cluster_mode", [True, False])
@@ -137,78 +168,108 @@ class TestGraph:
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
-    async def test_graph_parameters_round_trip(self, glide_client: TGlideClient):
+    async def test_graph_parameters_of_every_type_round_trip(
+        self, glide_client: TGlideClient
+    ):
         await require_graph_module(glide_client)
         graph = f"py-graph-{get_random_string(8)}"
-        text = 'quote " backslash \\ nul \0 " RETURN 1 //'
-        params = {
-            "n": None,
-            "b": True,
-            "min": -(2**63),
-            "max": 2**63 - 1,
-            "d": 1.0,
-            "s": text,
-            "l": [1, "a", None],
-            "m": {"z": 1, "a b": [2.5]},
-        }
         result = await glide_graph.query(
             glide_client,
             graph,
-            "RETURN $n, $b, $min, $max, $d, $s, $l, $m",
-            params=params,
+            "RETURN $n, $b, $min, $max, $d, $s, $l, $t, $m",
+            params=EVERY_TYPE,
         )
-        assert result.rows == [list(params.values())]
+        assert result.rows == [
+            [None, True, -(2**63), 2**63 - 1, 1.0, TEXT, [1, "a", None]]
+            + [[1, "a"], {"z": 1, "a b": [2.5], "y": {"x": [None]}}]
+        ]
         assert type(result.rows[0][4]) is float
-        assert list(result.rows[0][7]) == ["z", "a b"]
+        assert list(result.rows[0][8]) == ["z", "a b", "y"]
 
-        secret = "secret-value-7f3a"
-        with pytest.raises(RequestError) as info:
-            await glide_graph.query(
-                glide_client, graph, "RETURN $p +", params={"p": secret}
-            )
-        assert secret not in str(info.value)
-        assert "CYPHER … " in str(info.value)
-        # Value checks are core's: refused before sending, by position.
-        with pytest.raises(RequestError, match="parameter 1: a double must be finite"):
-            await glide_graph.query(
-                glide_client, graph, "RETURN $x", params={"x": float("nan")}
-            )
-        with pytest.raises(RequestError) as info:
-            await glide_graph.query(
-                glide_client, graph, "RETURN $x", params={"x": 2**63}
-            )
-        assert str(2**63) not in str(info.value)
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_graph_ro_query_carries_parameters(self, glide_client: TGlideClient):
+        await require_graph_module(glide_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        await glide_graph.query(glide_client, graph, "CREATE (:P {v: 1}), (:P {v: 2})")
         result = await glide_graph.ro_query(
-            glide_client, graph, "RETURN $x", params={"x": 7}
+            glide_client, graph, "MATCH (p:P {v: $v}) RETURN p.v", params={"v": 2}
         )
-        assert result.rows == [[7]]
+        assert result.rows == [[2]]
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_graph_syntax_error_hides_parameter_values(
+        self, glide_client: TGlideClient
+    ):
+        await require_graph_module(glide_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        with pytest.raises(RequestError) as info:
+            await glide_graph.query(
+                glide_client, graph, "RETURN $p +", params={"p": SECRET}
+            )
+        assert SECRET not in str(info.value)
+        assert "CYPHER … " in str(info.value)
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    @pytest.mark.parametrize("options, error", REFUSED, ids=REFUSED_IDS)
+    async def test_graph_refused_option_fails_before_sending_without_its_value(
+        self, glide_client: TGlideClient, options: dict, error: str
+    ):
+        await require_graph_module(glide_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        with pytest.raises(RequestError, match=error) as info:
+            await glide_graph.query(glide_client, graph, "RETURN $x", **options)
+        assert str(2**63) not in str(info.value)
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    async def test_graph_slow_read_fails_at_the_request_timeout(
+        self, request, cluster_mode: bool, glide_client: TGlideClient
+    ):
+        await require_graph_module(glide_client)
+        client = await impatient_client(request, cluster_mode)
+        try:
+            with pytest.raises(TimeoutError):
+                await glide_graph.query(
+                    client, f"py-graph-{get_random_string(8)}", SLOW
+                )
+        finally:
+            await client.close()
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    @pytest.mark.parametrize("read_only", [False, True], ids=["query", "ro_query"])
     async def test_graph_server_timeout_extends_the_clients_wait(
+        self, request, cluster_mode: bool, read_only: bool, glide_client: TGlideClient
+    ):
+        await require_graph_module(glide_client)
+        call = glide_graph.ro_query if read_only else glide_graph.query
+        graph = f"py-graph-{get_random_string(8)}"
+        # ro_query needs the graph to exist.
+        await glide_graph.query(glide_client, graph, "CREATE (:Seed)")
+        client = await impatient_client(request, cluster_mode)
+        try:
+            result = await call(client, graph, SLOW, server_timeout=10000)
+            assert result.rows == [[60000000]]
+        finally:
+            await client.close()
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    async def test_graph_short_server_timeout_ends_in_falkordbs_error(
         self, request, cluster_mode: bool, glide_client: TGlideClient
     ):
         await require_graph_module(glide_client)
         graph = f"py-graph-{get_random_string(8)}"
-        # About 1.2 s on FalkorDB 6.4: longer than the 200 ms request timeout.
-        slow = "UNWIND range(1, 60000000) AS x RETURN count(x)"
-        client = await create_client(
-            request, cluster_mode=cluster_mode, request_timeout=200
-        )
+        # ro_query needs the graph to exist.
+        await glide_graph.query(glide_client, graph, "CREATE (:Seed)")
+        client = await impatient_client(request, cluster_mode)
         try:
-            with pytest.raises(TimeoutError):
-                await glide_graph.query(client, graph, slow)
-            result = await glide_graph.query(client, graph, slow, server_timeout=10000)
-            assert result.rows == [[60000000]]
-            result = await glide_graph.ro_query(
-                client, graph, slow, server_timeout=10000
-            )
-            assert result.rows == [[60000000]]
             # FalkorDB stops the read itself: its error, not the client's timeout.
             with pytest.raises(RequestError, match="timed out") as info:
-                await glide_graph.ro_query(client, graph, slow, server_timeout=20)
+                await glide_graph.ro_query(client, graph, SLOW, server_timeout=20)
             assert not isinstance(info.value, TimeoutError)
-            with pytest.raises(RequestError):
-                await glide_graph.query(client, graph, "RETURN 1", server_timeout=0)
         finally:
             await client.close()
