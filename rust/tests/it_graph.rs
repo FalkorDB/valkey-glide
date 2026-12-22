@@ -11,15 +11,15 @@
 //! cd rust && cargo test --test it_graph -- --ignored
 //! ```
 
+#[cfg(feature = "sync")]
+use glide::GraphCommandsSync;
+#[cfg(feature = "sync")]
 use glide::sync::{SyncGlideClient, SyncGlideClusterClient};
 use glide::{
     CustomCommand, GlideClient, GlideClientConfiguration, GlideClusterClient,
     GlideClusterClientConfiguration, GlideError, ProtocolVersion, ValkeyValue,
 };
-use glide::{
-    GraphCommands, GraphCommandsSync, GraphParam, GraphParams, GraphQueryOptions, GraphValue,
-    params,
-};
+use glide::{GraphCommands, GraphParam, GraphParams, GraphQueryOptions, GraphValue, params};
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -362,6 +362,7 @@ async fn graph_params_and_server_timeout_cluster() {
     check_server_timeout(&GlideClusterClient::connect(config).await.unwrap()).await;
 }
 
+#[cfg(feature = "sync")]
 fn check_sync<C: GraphCommandsSync>(client: &C) -> String {
     let graph = graph_name("sync");
     let res = client
@@ -393,6 +394,7 @@ fn check_sync<C: GraphCommandsSync>(client: &C) -> String {
     graph
 }
 
+#[cfg(feature = "sync")]
 #[test]
 #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
 fn graph_blocking_methods() {

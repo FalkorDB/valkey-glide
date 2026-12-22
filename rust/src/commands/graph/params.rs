@@ -26,6 +26,10 @@ const MAX_DEPTH: usize = 100;
 /// An `f32` is sent as its exact value, so `0.1f32` is sent as
 /// `0.10000000149011612`. A list of `f32` is how a vector goes into a query:
 /// `vecf32($v)`.
+///
+/// Like any recursive value, one nested tens of thousands of levels deep can
+/// overflow the stack when it is dropped, whether or not it is sent; a call
+/// refuses more than 100 levels.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum GraphParam {
