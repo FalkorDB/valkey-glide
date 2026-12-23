@@ -21,7 +21,13 @@ else:
 
 import anyio
 import pytest
-from glide import GlideClient, GlideClusterClient, Script, TGlideClient
+from glide import (
+    ClusterScanCursor,
+    GlideClient,
+    GlideClusterClient,
+    Script,
+    TGlideClient,
+)
 from glide.glide_client import _client_registry
 from glide_shared import ClosingError, RequestError
 from glide_shared.commands.batch import Batch, ClusterBatch
@@ -174,6 +180,43 @@ class TestGlideClients:
         info_str = info.decode()
         assert "lib-name=GlidePy" in info_str
         assert "lib-ver=unknown" in info_str
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    @pytest.mark.parametrize(
+        "path", ["command", "batch", "script", "password", "cluster_scan"]
+    )
+    async def test_a_request_that_fails_to_encode_leaves_no_pending_future(
+        self, glide_client: TGlideClient, path: str
+    ):
+        # A request whose arguments can't be encoded never reaches the core, so
+        # no reply would ever remove a future registered for it.
+        is_cluster = isinstance(glide_client, GlideClusterClient)
+        if path == "cluster_scan" and not is_cluster:
+            pytest.skip("cluster scan is cluster-only")
+        bad: Any = object()
+        before = dict(glide_client._pending_futures)
+        with pytest.raises((TypeError, AttributeError)):
+            if path == "command":
+                await glide_client.custom_command(["GET", bad])
+            elif path == "batch":
+                batch = (
+                    ClusterBatch(is_atomic=False)
+                    if is_cluster
+                    else Batch(is_atomic=False)
+                )
+                batch.custom_command(["GET", bad])
+                await glide_client.exec(batch, raise_on_error=True)  # type: ignore[arg-type]
+            elif path == "script":
+                await glide_client.invoke_script(Script("return 1"), keys=[bad])
+            elif path == "password":
+                await glide_client.update_connection_password(bad)
+            else:
+                await cast(GlideClusterClient, glide_client).scan(
+                    ClusterScanCursor(), match=bad
+                )
+        assert glide_client._pending_futures == before
+        assert await glide_client.custom_command(["PING"]) == b"PONG"
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
