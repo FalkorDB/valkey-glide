@@ -35,6 +35,12 @@
 //! a write is applied even when its result can't be decoded: return
 //! properties (`n.name`) rather than the node itself.
 //!
+//! GLIDE's reply parser caps a reply at 100 nested RESP levels, and a list or
+//! map in the compact reply takes two, so a value can nest at most 48 lists
+//! or maps. A deeper value fails only that call, with a
+//! [`GlideError::Request`], after the query has run on the server, so sending
+//! it again runs it again.
+//!
 //! Parameters go in [`GraphQueryOptions::params`], built with
 //! [`params!`](crate::params) or [`GraphParams`], and are referred to as
 //! `$name` in the query. They are checked when the call is made, before

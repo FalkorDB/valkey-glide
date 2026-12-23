@@ -23,6 +23,11 @@ by position, counting from 1. The query still runs on the server, so a write is 
 when its result can't be decoded: return properties (`n.name`) rather than the
 node itself.
 
+GLIDE's reply parser caps a reply at 100 nested RESP levels, and a list or map
+in the compact reply takes two, so a value can nest at most 48 lists or maps. A
+deeper value fails only that call, with a `RequestError`, after the query has
+run on the server, so sending it again runs it again.
+
 Parameters are passed as `params=`, a mapping referred to as `$name` in the
 query. A FalkorDB syntax error shows the query with `CYPHER … ` in place of
 the parameters, so it doesn't quote their values:
