@@ -51,6 +51,12 @@ mod sealed {
 /// integers or text; a `bool` or a float isn't one, so it doesn't compile
 /// rather than go as `1` or `0.5`. Sealed: the client implements it.
 ///
+/// ```
+/// fn send<V: glide::GraphConfigValue>(_: V) {}
+/// send(1_000);
+/// send("yes");
+/// ```
+///
 /// ```compile_fail
 /// fn send<V: glide::GraphConfigValue>(_: V) {}
 /// send(true);

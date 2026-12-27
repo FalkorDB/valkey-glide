@@ -671,14 +671,28 @@ macro_rules! cluster_test {
 }
 
 graph_test!(graph_list_binary_includes_every_graph, client, {
-    let graph = graph_name("list-binary");
-    client
-        .graph_query(graph.as_str(), "RETURN 1", GraphQueryOptions::default())
-        .await
-        .unwrap();
+    // One graph per hash tag: {b}, {c} and {a} hash to slots on the three
+    // primaries, so a cluster list must merge every primary's.
+    let graphs: Vec<String> = ["b", "c", "a"]
+        .iter()
+        .map(|tag| format!("{{{tag}}}{}", graph_name("list-binary")))
+        .collect();
+    for graph in &graphs {
+        client
+            .graph_query(graph.as_str(), "RETURN 1", GraphQueryOptions::default())
+            .await
+            .unwrap();
+    }
     let names = client.graph_list_binary().await.unwrap();
-    delete(&client, &graph).await;
-    assert!(names.iter().any(|name| name.as_ref() == graph.as_bytes()));
+    for graph in &graphs {
+        delete(&client, graph).await;
+    }
+    for graph in &graphs {
+        assert!(
+            names.iter().any(|name| name.as_ref() == graph.as_bytes()),
+            "{graph} in {names:?}"
+        );
+    }
 });
 
 graph_test!(graph_list_returns_utf8_names_as_strings, client, {
