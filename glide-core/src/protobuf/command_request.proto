@@ -501,6 +501,9 @@ enum RequestType {
     // Only ever appended: never renumber or reuse a value.
     GraphQuery                     = 2201;
     GraphRoQuery                   = 2202;
+    GraphList                      = 2203;
+    GraphConfigGet                 = 2204;
+    GraphConfigSet                 = 2205;
 }
 
 message Command {

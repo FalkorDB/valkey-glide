@@ -20,6 +20,12 @@
 //! (plus 0.5 s) instead of its request timeout. Raw `GRAPH.*` custom commands
 //! are never marked, so they go out unchanged and keep their raw replies.
 //!
+//! The server-wide commands `GRAPH.LIST`, `GRAPH.CONFIG GET` and
+//! `GRAPH.CONFIG SET` take the same two ways in: their request types through
+//! `Client::send_command`, or a [`GraphAdminCommand`] through
+//! `Client::send_graph_admin_command`. Both return the same shaped reply,
+//! described in the `admin` module, and both take any route.
+//!
 //! Every typed query also sends `SCHEMA_HASH`, so its reply names the
 //! labels, relationship types and property keys of the nodes and edges it
 //! returns; the `schema` module keeps those names per client and explains
@@ -46,6 +52,7 @@
 //!   the tagged form from them: one extra allocation per cell. An in-place
 //!   conversion could replace it later without changing the tagged form.
 
+mod admin;
 mod decode;
 mod error;
 mod params;
@@ -58,11 +65,16 @@ use std::time::Duration;
 use redis::cluster_routing::RoutingInfo;
 use redis::{Cmd, RedisResult, Value, cmd};
 
+pub(crate) use admin::{
+    GraphAdminKind, check_admin_args, refuse_queued_admin_reply, shape_admin_reply,
+    typed_admin_command, with_command_policy,
+};
 pub(crate) use decode::decode_reply;
 pub(crate) use error::{GraphError, GraphResult, UnsupportedPlace};
 pub(crate) use params::hide_parameter_values;
 pub(crate) use schema::SchemaCache;
 
+pub use admin::GraphAdminCommand;
 /// Decodes a compact `GRAPH.QUERY` or `GRAPH.RO_QUERY` reply, as the graph
 /// hook does. Public only for the shared fixture tests; not a stable API.
 #[doc(hidden)]
@@ -345,7 +357,7 @@ pub(crate) fn refuse_typed(cmd: &Cmd, place: UnsupportedPlace) -> GraphResult<()
 /// Fails a typed graph call whose reply is `QUEUED`: a transaction was open on
 /// the connection although the client's tracking said otherwise (a raw
 /// `DISCARD` the server rejected, a `MULTI` that only some nodes accepted). The
-/// server queued the query, so `EXEC` will run it and return its raw reply;
+/// server queued the command, so `EXEC` will run it and return its raw reply;
 /// nothing has run yet.
 pub(crate) fn refuse_queued(reply: &Value) -> GraphResult<()> {
     if matches!(reply, Value::SimpleString(status) if status == "QUEUED") {
@@ -447,10 +459,22 @@ mod tests {
         // `from_command_name` knows, so graph names must stay out of it.
         use crate::compression::CommandCompressionBehavior;
         use crate::request_type::RequestType;
-        for name in ["GRAPH.QUERY", "GRAPH.RO_QUERY", "graph.query"] {
+        for name in [
+            "GRAPH.QUERY",
+            "GRAPH.RO_QUERY",
+            "graph.query",
+            "GRAPH.LIST",
+            "GRAPH.CONFIG",
+        ] {
             assert!(RequestType::from_command_name(name).is_none(), "{name}");
         }
-        for request in [RequestType::GraphQuery, RequestType::GraphRoQuery] {
+        for request in [
+            RequestType::GraphQuery,
+            RequestType::GraphRoQuery,
+            RequestType::GraphList,
+            RequestType::GraphConfigGet,
+            RequestType::GraphConfigSet,
+        ] {
             assert!(matches!(
                 request.compression_behavior(),
                 CommandCompressionBehavior::NoCompression
@@ -468,6 +492,9 @@ mod tests {
         for (number, request) in [
             (2201, RequestType::GraphQuery),
             (2202, RequestType::GraphRoQuery),
+            (2203, RequestType::GraphList),
+            (2204, RequestType::GraphConfigGet),
+            (2205, RequestType::GraphConfigSet),
         ] {
             assert_eq!(request as u32, number);
             let from_protobuf = RequestType::from(
