@@ -119,13 +119,16 @@ class CoreCommands(Protocol):
         self, password: Optional[str], immediate_auth: bool
     ) -> TResult: ...
 
-    async def _graph_command(self, request: _GraphRequest) -> TResult:
+    async def _graph_command(
+        self, request: _GraphRequest, route: Optional[Route] = None
+    ) -> TResult:
         """
         Internal: sends a typed graph request that only the `glide_graph` module
-        builds, and returns glide-core's tagged reply. Not part of the public
-        API: use `glide_graph` instead. It may change between releases.
+        builds, to the nodes `route` names if given, and returns glide-core's
+        reply. Not part of the public API: use `glide_graph` instead. It may
+        change between releases.
         """
-        return await self._execute_command(request.request_type, request.args)
+        return await self._execute_command(request.request_type, request.args, route)
 
     async def update_connection_password(
         self, password: Optional[str], immediate_auth=False

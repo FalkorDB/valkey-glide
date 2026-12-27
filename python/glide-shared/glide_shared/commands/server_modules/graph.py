@@ -9,9 +9,9 @@ cell a `[tag, payload]` pair. This module turns that into Python values.
 
 from dataclasses import dataclass
 from itertools import islice
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple, Union, cast
 
-from glide_shared.constants import TEncodable
+from glide_shared.constants import TClusterResponse, TEncodable
 from glide_shared.exceptions import RequestError
 from glide_shared.request_type import RequestType
 
@@ -54,9 +54,10 @@ _COUNTER_KEYS = tuple((name, name.encode()) for name in _COUNTERS)
 
 @dataclass(frozen=True)
 class _GraphRequest:
-    """Internal: a typed graph request, `GRAPH.QUERY` or `GRAPH.RO_QUERY` and
-    nothing else, so a client's `_graph_command` sends only a graph request.
-    Not part of the public API, and free to change."""
+    """Internal: a typed graph request (`GRAPH.QUERY`, `GRAPH.RO_QUERY`,
+    `GRAPH.LIST`, `GRAPH.CONFIG GET` or `SET`) and nothing else, so a client's
+    `_graph_command` sends only a graph request. Not part of the public API,
+    and free to change."""
 
     request_type: int
     args: List[TEncodable]
@@ -65,6 +66,9 @@ class _GraphRequest:
         if self.request_type not in (
             RequestType.GraphQuery,
             RequestType.GraphRoQuery,
+            RequestType.GraphList,
+            RequestType.GraphConfigGet,
+            RequestType.GraphConfigSet,
         ):
             raise ValueError("not a graph request type")
 
@@ -94,6 +98,64 @@ class _GraphRequest:
             RequestType.GraphRoQuery,
             _request_args(graph, query, params, server_timeout),
         )
+
+    @classmethod
+    def list_graphs(cls) -> "_GraphRequest":
+        """`GRAPH.LIST`."""
+        return cls(RequestType.GraphList, [])
+
+    @classmethod
+    def config_get(cls, name: TEncodable) -> "_GraphRequest":
+        """`GRAPH.CONFIG GET name`; `*` reads every setting."""
+        return cls(RequestType.GraphConfigGet, [name])
+
+    @classmethod
+    def config_set(
+        cls, name: TEncodable, value: Union[int, TEncodable]
+    ) -> "_GraphRequest":
+        """`GRAPH.CONFIG SET name value`, an int sent as its decimal text."""
+        # bool is an int; refuse it rather than send 1 or 0.
+        if type(value) is bool or not isinstance(value, (int, str, bytes)):
+            raise TypeError(
+                f"a graph config value must be an int, str or bytes, not "
+                f"{type(value).__name__}"
+            )
+        sent = str(value) if isinstance(value, int) else value
+        return cls(RequestType.GraphConfigSet, [name, sent])
+
+
+TConfigValue = Union[int, bytes]
+"""A FalkorDB setting's value: an int, or bytes for a text setting."""
+
+
+def _per_node(reply: Any) -> bool:
+    """Whether a `GRAPH.CONFIG GET` reply is per node: glide-core returns one
+    node's `{name: value}`, or under a multi-node route `{address: {name:
+    value}}`. A setting's value is never a dict."""
+    return (
+        isinstance(reply, dict)
+        and len(reply) > 0
+        and all(isinstance(v, dict) for v in reply.values())
+    )
+
+
+def _one_config_value(reply: Any) -> TConfigValue:
+    """The value of a one-setting `{name: value}` reply."""
+    if not isinstance(reply, dict):
+        raise RequestError(f"unexpected GRAPH.CONFIG GET reply: {type(reply).__name__}")
+    if len(reply) != 1:
+        raise RequestError(
+            f"config_get reads one setting, got {len(reply)}; "
+            "use config_get_all for every setting"
+        )
+    return cast(TConfigValue, next(iter(reply.values())))
+
+
+def _config_get_reply(reply: Any) -> TClusterResponse[TConfigValue]:
+    """`config_get`'s value, or one per node under a multi-node route."""
+    if _per_node(reply):
+        return {address: _one_config_value(map) for address, map in reply.items()}
+    return _one_config_value(reply)
 
 
 def _request_args(

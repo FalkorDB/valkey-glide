@@ -14,6 +14,7 @@ import os
 import pytest
 from glide_shared.config import ProtocolVersion
 from glide_shared.exceptions import RequestError, TimeoutError
+from glide_shared.routes import AllNodes, AllPrimaries
 from glide_sync import Edge, Node, Path, glide_graph
 from glide_sync.glide_client import TGlideClient
 
@@ -325,3 +326,34 @@ class TestSyncGraph:
             assert not isinstance(info.value, TimeoutError)
         finally:
             client.close()
+
+    # ---- Server-wide calls: GRAPH.LIST and GRAPH.CONFIG ----------------------
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    def test_sync_graph_list_and_config_get(self, glide_sync_client: TGlideClient):
+        require_graph_module(glide_sync_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        glide_graph.query(glide_sync_client, graph, "RETURN 1")
+        try:
+            assert graph.encode() in glide_graph.list(glide_sync_client)
+            cache = glide_graph.config_get(glide_sync_client, "CACHE_SIZE")
+            every = glide_graph.config_get_all(glide_sync_client)
+            assert isinstance(every, dict) and every[b"CACHE_SIZE"] == cache
+        finally:
+            glide_sync_client.custom_command(["GRAPH.DELETE", graph])
+
+    @pytest.mark.parametrize("cluster_mode", [True])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    def test_sync_graph_routed_config_set_and_get(
+        self, glide_sync_client: TGlideClient
+    ):
+        require_graph_module(glide_sync_client)
+        field = "MAX_INFO_QUERIES"
+        try:
+            glide_graph.config_set(glide_sync_client, field, 998, route=AllPrimaries())
+            seen = glide_graph.config_get(glide_sync_client, field, route=AllNodes())
+            assert isinstance(seen, dict)
+            assert sorted(seen.values()) == [998] * 3 + [1000] * 3
+        finally:
+            glide_graph.config_set(glide_sync_client, field, 1000)

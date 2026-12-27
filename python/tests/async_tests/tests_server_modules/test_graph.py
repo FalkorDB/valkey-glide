@@ -12,10 +12,11 @@ the ones `utils/start-falkordb-docker.sh` starts do:
 import os
 
 import pytest
-from glide import Edge, Node, Path, glide_graph
+from glide import Edge, GlideClusterClient, Node, Path, glide_graph
 from glide.glide_client import TGlideClient
 from glide_shared.config import ProtocolVersion
 from glide_shared.exceptions import RequestError, TimeoutError
+from glide_shared.routes import AllNodes, AllPrimaries, RandomNode
 
 from tests.async_tests.conftest import create_client
 from tests.utils.utils import get_random_string
@@ -54,6 +55,10 @@ REFUSED = [
     ({"server_timeout": 0}, "a server timeout must be a positive"),
 ]
 REFUSED_IDS = ["nan", "past_i64", "zero_timeout"]
+# A setting only the config tests change, and its default.
+FIELD = "MAX_INFO_QUERIES"
+FIELD_DEFAULT = 1000
+
 # About 1.2 s on FalkorDB 6.4: longer than the 200 ms request timeout.
 SLOW = "UNWIND range(1, 60000000) AS x RETURN count(x)"
 
@@ -320,3 +325,107 @@ class TestGraph:
             assert not isinstance(info.value, TimeoutError)
         finally:
             await client.close()
+
+    # ---- Server-wide calls: GRAPH.LIST and GRAPH.CONFIG ----------------------
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_graph_list_includes_every_graph(self, glide_client: TGlideClient):
+        await require_graph_module(glide_client)
+        # One graph per hash slot range, so a cluster merges several primaries.
+        graphs = [f"{{{tag}}}py-graph-{get_random_string(8)}" for tag in "bca"]
+        for graph in graphs:
+            await glide_graph.query(glide_client, graph, "RETURN 1")
+        try:
+            names = await glide_graph.list(glide_client)
+            assert set(g.encode() for g in graphs) <= set(names)
+        finally:
+            for graph in graphs:
+                await glide_client.custom_command(["GRAPH.DELETE", graph])
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_graph_config_get_reads_one_setting_or_all(
+        self, glide_client: TGlideClient
+    ):
+        await require_graph_module(glide_client)
+        cache = await glide_graph.config_get(glide_client, "cache_size")
+        folder = await glide_graph.config_get(glide_client, "IMPORT_FOLDER")
+        assert isinstance(cache, int) and isinstance(folder, bytes)
+        every = await glide_graph.config_get_all(glide_client)
+        assert isinstance(every, dict)
+        assert every[b"CACHE_SIZE"] == cache and every[b"IMPORT_FOLDER"] == folder
+        with pytest.raises(RequestError, match="use config_get_all"):
+            await glide_graph.config_get(glide_client, "*")
+        with pytest.raises(RequestError, match="configuration field"):
+            await glide_graph.config_get(glide_client, "NO_SUCH_FIELD")
+
+    @pytest.mark.parametrize("cluster_mode", [True])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_graph_routed_config_get_is_one_value_or_one_per_node(
+        self, glide_client: TGlideClient
+    ):
+        await require_graph_module(glide_client)
+        assert isinstance(glide_client, GlideClusterClient)
+        raw = await glide_client.custom_command(
+            ["GRAPH.CONFIG", "GET", "CACHE_SIZE"], AllNodes()
+        )
+        assert isinstance(raw, dict)
+        per_node = await glide_graph.config_get(
+            glide_client, "CACHE_SIZE", route=AllNodes()
+        )
+        assert isinstance(per_node, dict) and set(per_node) == set(raw)
+        assert all(isinstance(v, int) for v in per_node.values())
+        every = await glide_graph.config_get_all(glide_client, route=AllPrimaries())
+        assert isinstance(every, dict) and len(every) == 3
+        assert all(isinstance(m, dict) and b"CACHE_SIZE" in m for m in every.values())
+        one = await glide_graph.config_get(
+            glide_client, "CACHE_SIZE", route=RandomNode()
+        )
+        assert isinstance(one, int)
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    async def test_graph_config_set_changes_every_node(
+        self, cluster_mode: bool, glide_client: TGlideClient
+    ):
+        await require_graph_module(glide_client)
+        # MAX_INFO_QUERIES only bounds GRAPH.INFO's query log. FalkorDB caps it
+        # at 1000, its default, and answers OK to more without applying it.
+        try:
+            assert await glide_graph.config_set(glide_client, FIELD, 999) == "OK"
+            if cluster_mode:
+                seen = await glide_graph.config_get(
+                    glide_client, FIELD, route=AllNodes()
+                )
+                assert isinstance(seen, dict) and len(seen) == 6
+                assert set(seen.values()) == {999}
+            else:
+                assert await glide_graph.config_get(glide_client, FIELD) == 999
+        finally:
+            await glide_graph.config_set(glide_client, FIELD, FIELD_DEFAULT)
+
+    @pytest.mark.parametrize("cluster_mode", [True])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    async def test_graph_routed_config_set_changes_only_those_nodes(
+        self, glide_client: TGlideClient
+    ):
+        await require_graph_module(glide_client)
+        try:
+            await glide_graph.config_set(glide_client, FIELD, 998, route=AllPrimaries())
+            seen = await glide_graph.config_get(glide_client, FIELD, route=AllNodes())
+            assert isinstance(seen, dict)
+            assert sorted(seen.values()) == [998] * 3 + [FIELD_DEFAULT] * 3
+        finally:
+            await glide_graph.config_set(glide_client, FIELD, FIELD_DEFAULT)
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    async def test_graph_config_set_errors_come_from_falkordb(
+        self, glide_client: TGlideClient
+    ):
+        await require_graph_module(glide_client)
+        with pytest.raises(RequestError, match="configuration field"):
+            await glide_graph.config_set(glide_client, "NO_SUCH_FIELD", 1)
+        with pytest.raises(RequestError, match="cannot be set at run-time"):
+            await glide_graph.config_set(glide_client, "THREAD_COUNT", 2)

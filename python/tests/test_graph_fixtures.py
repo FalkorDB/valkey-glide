@@ -19,6 +19,7 @@ from glide_shared.commands.server_modules.graph import (
 )
 from glide_shared.commands.server_modules.graph import Path as GraphPath
 from glide_shared.commands.server_modules.graph import (
+    _config_get_reply,
     _decode_query_reply,
     _GraphRequest,
 )
@@ -346,6 +347,38 @@ def test_graph_request_is_built_only_for_graph_queries():
         query.request_type = RequestType.FlushAll  # type: ignore[misc]
     with pytest.raises(dataclasses.FrozenInstanceError):
         query.args = ["g", "RETURN 2"]  # type: ignore[misc]
+
+
+def test_graph_admin_requests_carry_their_arguments():
+    listing = _GraphRequest.list_graphs()
+    assert (listing.request_type, listing.args) == (RequestType.GraphList, [])
+    get = _GraphRequest.config_get("TIMEOUT_DEFAULT")
+    assert (get.request_type, get.args) == (
+        RequestType.GraphConfigGet,
+        ["TIMEOUT_DEFAULT"],
+    )
+    # An int goes as its decimal text; str and bytes as they are.
+    for value, sent in ((1000, "1000"), (-1, "-1"), ("yes", "yes"), (b"x", b"x")):
+        set_ = _GraphRequest.config_set(b"N", value)
+        assert (set_.request_type, set_.args) == (
+            RequestType.GraphConfigSet,
+            [b"N", sent],
+        )
+    # A bool is an int in Python; refused rather than sent as 1 or 0.
+    for value in (True, 1.5, None, [1]):
+        with pytest.raises(TypeError, match="must be an int, str or bytes"):
+            _GraphRequest.config_set("N", value)  # type: ignore[arg-type]
+
+
+def test_graph_config_get_reply_is_one_value_or_one_per_node():
+    assert _config_get_reply({b"CACHE_SIZE": 25}) == 25
+    assert _config_get_reply({b"IMPORT_FOLDER": b"/x/"}) == b"/x/"
+    per_node = {b"h:1": {b"CACHE_SIZE": 25}, b"h:2": {b"CACHE_SIZE": 30}}
+    assert _config_get_reply(per_node) == {b"h:1": 25, b"h:2": 30}
+    with pytest.raises(RequestError, match="use config_get_all"):
+        _config_get_reply({b"A": 1, b"B": 2})
+    with pytest.raises(RequestError, match="unexpected GRAPH.CONFIG GET reply"):
+        _config_get_reply([b"CACHE_SIZE", 25])
 
 
 def test_graph_format_version_must_be_the_integer_one():
