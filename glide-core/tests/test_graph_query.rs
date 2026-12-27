@@ -2207,6 +2207,57 @@ mod graph_query {
                 );
             });
         }
+
+        /// On a cluster, one primary in a transaction the client doesn't track
+        /// answers `QUEUED` while the others answer. A typed fan-out still
+        /// reports the queued call, rather than `CombineArrays`' generic
+        /// "expected array" error (`GRAPH.LIST`) or another node's `OK`
+        /// (`GRAPH.CONFIG SET`).
+        #[rstest]
+        #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+        #[serial_test::serial]
+        #[timeout(TEST_TIMEOUT)]
+        fn test_a_fan_out_with_one_node_queued_is_reported(
+            #[values(RequestType::GraphList, RequestType::GraphConfigSet)] request: RequestType,
+        ) {
+            block_on_all(async {
+                let _restore = RestoreField(Servers::Cluster);
+                let mut client = connect(Servers::Cluster, ProtocolVersion::RESP3).await;
+                let first = RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(
+                    Route::new(0, SlotAddr::Master),
+                ));
+                let mut multi = raw(&["MULTI"]);
+                assert_eq!(
+                    client
+                        .send_command(&mut multi, Some(first.clone()))
+                        .await
+                        .unwrap(),
+                    Value::Okay
+                );
+                let mut bad_discard = raw(&["DISCARD", "extra"]);
+                client
+                    .send_command(&mut bad_discard, Some(first.clone()))
+                    .await
+                    .unwrap_err();
+                let args: &[&str] = match request {
+                    RequestType::GraphConfigSet => &[FIELD, "999"],
+                    _ => &[],
+                };
+                let err = send(&mut client, typed_admin(request, args))
+                    .await
+                    .unwrap_err();
+                let mut discard = raw(&["DISCARD"]);
+                assert_eq!(
+                    client
+                        .send_command(&mut discard, Some(first))
+                        .await
+                        .unwrap(),
+                    Value::Okay
+                );
+                assert_eq!(err.kind(), ErrorKind::ClientError, "{err}");
+                assert!(err.to_string().contains("queued the command"), "{err}");
+            });
+        }
     }
 }
 

@@ -8,13 +8,14 @@
 //! sends them where GLIDE sends `KEYS` and `CONFIG GET` / `CONFIG SET`:
 //! `GRAPH.LIST` to every primary, merged into one array; `GRAPH.CONFIG GET` to
 //! a random node; `GRAPH.CONFIG SET` to every node, replicas included, since
-//! FalkorDB neither replicates nor persists it. A route sends them elsewhere,
-//! and a multi-node route combines the replies by the command's own policy. A
+//! FalkorDB neither replicates nor persists it. A route sends them elsewhere.
+//! A cluster client takes a multi-node call's replies one per node, checks
+//! each for `QUEUED`, then merges them as the command's own policy would. A
 //! standalone client ignores routes: `GRAPH.CONFIG SET` goes to the primary
 //! and every replica it knows, and the other two follow its read-from
 //! setting.
 
-use redis::cluster_routing::{ResponsePolicy, Routable, RoutingInfo};
+use redis::cluster_routing::RoutingInfo;
 use redis::{Cmd, Value, cmd};
 
 use super::{GraphError, GraphResult, argument_error};
@@ -112,8 +113,7 @@ pub(crate) fn typed_admin_command(kind: GraphAdminKind) -> Cmd {
 }
 
 /// A server-wide graph command for `Client::send_graph_admin_command`. Each
-/// constructor says what the call returns; under a multi-node route, the
-/// reply that the command's policy combines (see each).
+/// constructor says what the call returns, also under a multi-node route.
 ///
 /// No argument is checked: FalkorDB compares a field name in full and
 /// refuses a value it can't parse, so a NUL byte or an unknown name comes back
@@ -148,7 +148,8 @@ impl GraphAdminCommand {
     }
 
     /// `GRAPH.CONFIG SET name value`: `OK`. Under a multi-node route, `OK`
-    /// when every node accepted it, else the first error.
+    /// when every node accepted it, else the first error; the nodes that
+    /// accepted keep the new value.
     pub fn config_set(name: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) -> Self {
         GraphAdminCommand {
             kind: GraphAdminKind::ConfigSet,
@@ -188,18 +189,66 @@ pub(crate) fn check_admin_args(kind: GraphAdminKind, cmd: &Cmd) -> GraphResult<(
     Ok(())
 }
 
-/// `routing` with a multi-node route's reply policy set from the command, as
-/// the bindings' route conversion sets it, so a Rust caller's route merges
-/// `GRAPH.LIST` and checks every node's `GRAPH.CONFIG SET` the same way.
-pub(crate) fn with_command_policy(cmd: &Cmd, routing: Option<RoutingInfo>) -> Option<RoutingInfo> {
-    match routing {
+/// The route a cluster client sends `cmd` by: `routing`, or the command's
+/// own route without one, and whether the reply comes one per node. A
+/// multi-node route loses its reply policy, so each node's reply comes back
+/// on its own, keyed by address: [`refuse_queued_admin_reply`] then sees a
+/// node's `QUEUED` that `GRAPH.LIST`'s `CombineArrays` would turn into a
+/// generic error and `GRAPH.CONFIG SET`'s `AllSucceeded` would hide behind
+/// another node's `OK`, and [`combine_admin_reply`] merges them after. A node's
+/// error still fails the call. A standalone client ignores routes and sends
+/// the call as it is.
+pub(crate) fn per_node_routing(
+    cmd: &Cmd,
+    routing: Option<RoutingInfo>,
+    is_cluster: bool,
+) -> (Option<RoutingInfo>, bool) {
+    if !is_cluster {
+        return (routing, false);
+    }
+    match routing.or_else(|| RoutingInfo::for_routable(cmd)) {
         Some(RoutingInfo::MultiNode((nodes, _))) => {
-            let policy = cmd
-                .command()
-                .and_then(|name| ResponsePolicy::for_command(&name));
-            Some(RoutingInfo::MultiNode((nodes, policy)))
+            (Some(RoutingInfo::MultiNode((nodes, None))), true)
         }
-        other => other,
+        other => (other, false),
+    }
+}
+
+/// Merges a per-node reply, already checked for `QUEUED`, as the command's
+/// own policy would: `GRAPH.LIST`'s arrays into one (`CombineArrays`),
+/// `GRAPH.CONFIG SET`'s `OK`s into one (`AllSucceeded`). `GRAPH.CONFIG GET`
+/// keeps its map of nodes, as its policy (none) does.
+pub(crate) fn combine_admin_reply(
+    kind: GraphAdminKind,
+    reply: Value,
+    per_node: bool,
+) -> GraphResult<Value> {
+    if !per_node || kind == GraphAdminKind::ConfigGet {
+        return Ok(reply);
+    }
+    let undecodable = |what: &str| GraphError::Undecodable(format!("{}: {what}", kind.label()));
+    let Value::Map(per_node) = reply else {
+        return Err(undecodable("expected one reply per node"));
+    };
+    match kind {
+        GraphAdminKind::List => {
+            let mut names = Vec::new();
+            for (_, reply) in per_node {
+                let Value::Array(items) = reply else {
+                    return Err(undecodable("a node's reply is not an array"));
+                };
+                names.extend(items);
+            }
+            Ok(Value::Array(names))
+        }
+        GraphAdminKind::ConfigSet => {
+            if per_node.iter().all(|(_, reply)| *reply == Value::Okay) {
+                Ok(Value::Okay)
+            } else {
+                Err(undecodable("a node's reply is not OK"))
+            }
+        }
+        GraphAdminKind::ConfigGet => unreachable!("returned above"),
     }
 }
 
@@ -231,7 +280,7 @@ pub(crate) fn shape_admin_reply(kind: GraphAdminKind, reply: Value) -> GraphResu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use redis::cluster_routing::{MultipleNodeRoutingInfo, SingleNodeRoutingInfo};
+    use redis::cluster_routing::{MultipleNodeRoutingInfo, ResponsePolicy, SingleNodeRoutingInfo};
     use redis::{ErrorKind, RedisError};
 
     fn args(cmd: &Cmd) -> Vec<Vec<u8>> {
@@ -321,29 +370,40 @@ mod tests {
     }
 
     #[test]
-    fn a_multi_node_route_takes_the_commands_reply_policy() {
-        let all = |policy| RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllNodes, policy));
-        for (command, policy) in [
-            (
-                GraphAdminCommand::list(),
-                Some(ResponsePolicy::CombineArrays),
-            ),
-            (GraphAdminCommand::config_get("TIMEOUT"), None),
-            (
-                GraphAdminCommand::config_set("TIMEOUT", "5"),
-                Some(ResponsePolicy::AllSucceeded),
-            ),
-        ] {
-            let routing = with_command_policy(
-                &command.to_cmd(),
-                Some(all(Some(ResponsePolicy::OneSucceeded))),
-            );
-            assert_eq!(routing, Some(all(policy)), "{command:?}");
-        }
-        let single = Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random));
+    fn a_cluster_fan_out_returns_each_nodes_reply() {
         let cmd = GraphAdminCommand::list().to_cmd();
-        assert_eq!(with_command_policy(&cmd, single.clone()), single);
-        assert_eq!(with_command_policy(&cmd, None), None);
+        let all = |policy| RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllNodes, policy));
+        // A caller's route, whatever its policy.
+        assert_eq!(
+            per_node_routing(&cmd, Some(all(Some(ResponsePolicy::OneSucceeded))), true),
+            (Some(all(None)), true)
+        );
+        // No route: the command's own, every primary, without CombineArrays.
+        assert_eq!(
+            per_node_routing(&cmd, None, true),
+            (
+                Some(RoutingInfo::MultiNode((
+                    MultipleNodeRoutingInfo::AllMasters,
+                    None
+                ))),
+                true
+            )
+        );
+        let set = GraphAdminCommand::config_set("TIMEOUT", "5").to_cmd();
+        assert_eq!(per_node_routing(&set, None, true), (Some(all(None)), true));
+    }
+
+    #[test]
+    fn a_one_node_or_standalone_call_returns_one_reply() {
+        let single = Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random));
+        let list = GraphAdminCommand::list().to_cmd();
+        assert_eq!(
+            per_node_routing(&list, single.clone(), true),
+            (single, false)
+        );
+        let get = GraphAdminCommand::config_get("TIMEOUT").to_cmd();
+        assert!(!per_node_routing(&get, None, true).1);
+        assert_eq!(per_node_routing(&list, None, false), (None, false));
     }
 
     #[test]
@@ -415,5 +475,68 @@ mod tests {
             shape_admin_reply(GraphAdminKind::ConfigSet, Value::Okay).unwrap(),
             Value::Okay
         );
+        // One node's reply is returned as it is.
+        assert_eq!(
+            combine_admin_reply(GraphAdminKind::List, names.clone(), false).unwrap(),
+            names
+        );
+    }
+
+    #[test]
+    fn per_node_list_replies_merge_into_one_array() {
+        let per_node = Value::Map(vec![
+            (bulk("10.0.0.1:6379"), Value::Array(vec![bulk("a")])),
+            (bulk("10.0.0.2:6379"), Value::Array(vec![])),
+            (
+                bulk("10.0.0.3:6379"),
+                Value::Array(vec![bulk("b"), bulk("c")]),
+            ),
+        ]);
+        assert_eq!(
+            combine_admin_reply(GraphAdminKind::List, per_node, true).unwrap(),
+            Value::Array(vec![bulk("a"), bulk("b"), bulk("c")])
+        );
+    }
+
+    #[test]
+    fn per_node_config_set_replies_merge_into_one_ok() {
+        let oks = Value::Map(vec![
+            (bulk("10.0.0.1:6379"), Value::Okay),
+            (bulk("10.0.0.2:6379"), Value::Okay),
+        ]);
+        assert_eq!(
+            combine_admin_reply(GraphAdminKind::ConfigSet, oks, true).unwrap(),
+            Value::Okay
+        );
+    }
+
+    #[test]
+    fn a_per_node_config_get_reply_stays_per_node() {
+        let per_node = Value::Map(vec![(
+            bulk("10.0.0.1:6379"),
+            Value::Array(vec![bulk("TIMEOUT"), Value::Int(0)]),
+        )]);
+        assert_eq!(
+            combine_admin_reply(GraphAdminKind::ConfigGet, per_node.clone(), true).unwrap(),
+            per_node
+        );
+    }
+
+    #[test]
+    fn an_unexpected_per_node_reply_is_undecodable() {
+        for (kind, reply) in [
+            (GraphAdminKind::List, Value::Array(vec![])),
+            (
+                GraphAdminKind::List,
+                Value::Map(vec![(bulk("10.0.0.1:6379"), Value::Int(1))]),
+            ),
+            (
+                GraphAdminKind::ConfigSet,
+                Value::Map(vec![(bulk("10.0.0.1:6379"), Value::Int(1))]),
+            ),
+        ] {
+            let err = combine_admin_reply(kind, reply, true).unwrap_err();
+            assert!(matches!(err, GraphError::Undecodable(_)), "{err:?}");
+        }
     }
 }

@@ -1975,9 +1975,10 @@ impl Client {
     ///
     /// Without `routing`, a cluster client's routing table sends it:
     /// `GRAPH.LIST` to every primary, merged; `GRAPH.CONFIG GET` to a random
-    /// node; `GRAPH.CONFIG SET` to every node, replicas included. A multi-node
-    /// route combines the replies by the command's own policy, whatever policy
-    /// it carries. A standalone client ignores `routing`: it sends
+    /// node; `GRAPH.CONFIG SET` to every node, replicas included. Under a
+    /// multi-node route, whatever reply policy it carries, core checks each
+    /// node's reply for `QUEUED`, then merges them as the command's own
+    /// policy would. A standalone client ignores `routing`: it sends
     /// `GRAPH.CONFIG SET` to the primary and every replica it knows, and the
     /// other two by its read-from setting.
     ///
@@ -2028,10 +2029,11 @@ impl Client {
         kind: crate::graph::GraphAdminKind,
         routing: Option<RoutingInfo>,
     ) -> RedisResult<Value> {
-        let routing = crate::graph::with_command_policy(cmd, routing);
+        let (routing, per_node) = crate::graph::per_node_routing(cmd, routing, self.is_cluster);
         let cmd_name = CmdName::of(cmd);
         let reply = self.send_command_ungated(cmd, cmd_name, routing).await?;
         crate::graph::refuse_queued_admin_reply(&reply)?;
+        let reply = crate::graph::combine_admin_reply(kind, reply, per_node)?;
         Ok(crate::graph::shape_admin_reply(kind, reply)?)
     }
 
