@@ -8,6 +8,7 @@ cell a `[tag, payload]` pair. This module turns that into Python values.
 """
 
 from dataclasses import dataclass
+from itertools import islice
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple
 
 from glide_shared.constants import TEncodable
@@ -335,7 +336,7 @@ class Path(_FrozenSlots):
     def segments(self) -> Iterator[Tuple[Node, Edge, Node]]:
         """Each edge with the nodes it joins in the path:
         `(nodes[i], edges[i], nodes[i + 1])`."""
-        return zip(self.nodes, self.edges, self.nodes[1:])
+        return zip(self.nodes, self.edges, islice(self.nodes, 1, None))
 
 
 class GraphResult:
