@@ -126,8 +126,9 @@ pub struct GraphAdminCommand {
 
 impl GraphAdminCommand {
     /// `GRAPH.LIST`: the graph names, an array of bulk strings. A cluster
-    /// client asks every primary and merges their arrays, also under a
-    /// multi-node route.
+    /// client asks every primary and merges their arrays; under a multi-node
+    /// route, the nodes it names, so a route with replicas lists a graph once
+    /// per node that holds it.
     pub fn list() -> Self {
         GraphAdminCommand {
             kind: GraphAdminKind::List,
@@ -195,14 +196,19 @@ pub(crate) fn check_admin_args(kind: GraphAdminKind, cmd: &Cmd) -> GraphResult<(
 /// on its own, keyed by address: [`refuse_queued_admin_reply`] then sees a
 /// node's `QUEUED` that `GRAPH.LIST`'s `CombineArrays` would turn into a
 /// generic error and `GRAPH.CONFIG SET`'s `AllSucceeded` would hide behind
-/// another node's `OK`, and [`combine_admin_reply`] merges them after. A node's
-/// error still fails the call. A standalone client ignores routes and sends
-/// the call as it is.
+/// another node's `OK`, and [`combine_admin_reply`] merges them after.
+///
+/// A node's error still fails the call: this clears `cmd`'s partial-results
+/// flag, which a binding can set and which a route without a reply policy
+/// would honour, putting a node's error inside the per-node map where the
+/// merge would replace it with its own. A standalone client ignores routes
+/// and sends the call as it is.
 pub(crate) fn per_node_routing(
-    cmd: &Cmd,
+    cmd: &mut Cmd,
     routing: Option<RoutingInfo>,
     is_cluster: bool,
 ) -> (Option<RoutingInfo>, bool) {
+    cmd.set_allow_partial_results(false);
     if !is_cluster {
         return (routing, false);
     }
@@ -371,16 +377,20 @@ mod tests {
 
     #[test]
     fn a_cluster_fan_out_returns_each_nodes_reply() {
-        let cmd = GraphAdminCommand::list().to_cmd();
+        let mut cmd = GraphAdminCommand::list().to_cmd();
         let all = |policy| RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllNodes, policy));
         // A caller's route, whatever its policy.
         assert_eq!(
-            per_node_routing(&cmd, Some(all(Some(ResponsePolicy::OneSucceeded))), true),
+            per_node_routing(
+                &mut cmd,
+                Some(all(Some(ResponsePolicy::OneSucceeded))),
+                true
+            ),
             (Some(all(None)), true)
         );
         // No route: the command's own, every primary, without CombineArrays.
         assert_eq!(
-            per_node_routing(&cmd, None, true),
+            per_node_routing(&mut cmd, None, true),
             (
                 Some(RoutingInfo::MultiNode((
                     MultipleNodeRoutingInfo::AllMasters,
@@ -389,21 +399,34 @@ mod tests {
                 true
             )
         );
-        let set = GraphAdminCommand::config_set("TIMEOUT", "5").to_cmd();
-        assert_eq!(per_node_routing(&set, None, true), (Some(all(None)), true));
+        let mut set = GraphAdminCommand::config_set("TIMEOUT", "5").to_cmd();
+        assert_eq!(
+            per_node_routing(&mut set, None, true),
+            (Some(all(None)), true)
+        );
+    }
+
+    #[test]
+    fn a_typed_admin_call_takes_no_partial_results() {
+        for is_cluster in [true, false] {
+            let mut cmd = GraphAdminCommand::list().to_cmd();
+            cmd.set_allow_partial_results(true);
+            per_node_routing(&mut cmd, None, is_cluster);
+            assert!(!cmd.allow_partial_results(), "cluster: {is_cluster}");
+        }
     }
 
     #[test]
     fn a_one_node_or_standalone_call_returns_one_reply() {
         let single = Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random));
-        let list = GraphAdminCommand::list().to_cmd();
+        let mut list = GraphAdminCommand::list().to_cmd();
         assert_eq!(
-            per_node_routing(&list, single.clone(), true),
+            per_node_routing(&mut list, single.clone(), true),
             (single, false)
         );
-        let get = GraphAdminCommand::config_get("TIMEOUT").to_cmd();
-        assert!(!per_node_routing(&get, None, true).1);
-        assert_eq!(per_node_routing(&list, None, false), (None, false));
+        let mut get = GraphAdminCommand::config_get("TIMEOUT").to_cmd();
+        assert!(!per_node_routing(&mut get, None, true).1);
+        assert_eq!(per_node_routing(&mut list, None, false), (None, false));
     }
 
     #[test]
