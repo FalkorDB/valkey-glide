@@ -41,10 +41,38 @@
 //! [`GlideError::Request`], after the query has run on the server, so sending
 //! it again runs it again.
 //!
-//! Every call waits for the client's request timeout. A
-//! longer query fails with a [`GlideError::Timeout`] while it keeps running on
-//! the server, so a write's outcome is then unknown; use a client with a
-//! larger request timeout for long queries.
+//! Parameters go in [`GraphQueryOptions::params`], built with
+//! [`params!`](crate::params) or [`GraphParams`], and are referred to as
+//! `$name` in the query. They are checked when the call is made, before
+//! anything is sent: a name or value FalkorDB can't take fails with a
+//! [`GlideError::Request`] that never holds the value. A FalkorDB syntax
+//! error shows the query with `CYPHER … ` in place of the parameters, so it
+//! doesn't quote their values.
+//!
+//! ```rust,no_run
+//! use glide::commands::graph::{GraphCommands, GraphQueryOptions};
+//! use glide::params;
+//! # async fn demo(client: glide::GlideClient) -> glide::ValkeyResult<()> {
+//! let res = client
+//!     .graph_ro_query(
+//!         "social",
+//!         "MATCH (p:Person {name: $name}) RETURN p.age",
+//!         GraphQueryOptions::default().params(params! { "name" => "Alice" }),
+//!     )
+//!     .await?;
+//! # Ok(()) }
+//! ```
+//!
+//! Without [`GraphQueryOptions::server_timeout`] a call waits for the
+//! client's request timeout. With it, FalkorDB stops a read that runs
+//! longer, and the call fails with FalkorDB's error, a
+//! [`GlideError::Request`]; the client waits for that timeout plus 0.5 s
+//! instead of its request timeout. A query
+//! that outlasts the client's wait fails with a [`GlideError::Timeout`] while
+//! it keeps running on the server, so a write's outcome is then unknown.
+//! FalkorDB enforces a write's server timeout only when the server sets
+//! `TIMEOUT_DEFAULT` or `TIMEOUT_MAX`, so a write can still commit after the
+//! client gave up.
 //!
 //! While a raw `MULTI` is open on the client, a graph call fails, normally
 //! before it is sent. If the client missed the `MULTI` and the server queued
@@ -63,6 +91,12 @@ use crate::write::ToSingleValkeyArg;
 use async_trait::async_trait;
 use glide_core::graph::{GraphQuery, GraphQueryKind};
 use std::collections::HashMap;
+use std::time::Duration;
+
+mod params;
+#[doc(hidden)]
+pub use params::check_param_name;
+pub use params::{GraphParam, GraphParams};
 
 /// Sends a typed graph request to glide-core's `Client::send_graph_command`
 /// and converts the decoded reply into this crate's types; no `Cmd` is built.
@@ -88,7 +122,13 @@ impl GraphRequest {
         kind: GraphQueryKind,
         graph: K,
         query: &str,
+        options: GraphQueryOptions,
     ) -> ValkeyResult<Self> {
+        // Destructured so that a new option fails to compile until it is sent.
+        let GraphQueryOptions {
+            params,
+            server_timeout,
+        } = options;
         // A `ToSingleValkeyArg` writes exactly one argument; refuse rather
         // than send an empty name if an implementation breaks that.
         let mut args = graph.to_valkey_args().into_iter();
@@ -97,9 +137,17 @@ impl GraphRequest {
                 "a graph name must be exactly one argument".into(),
             ));
         };
-        GraphQuery::new(kind, graph, query)
-            .map(|query| GraphRequest { query })
-            .map_err(GlideError::from_redis_error)
+        let mut query =
+            GraphQuery::new(kind, graph, query).map_err(GlideError::from_redis_error)?;
+        if !params.is_empty() {
+            query = query.with_params(params.into_core()?);
+        }
+        if let Some(timeout) = server_timeout {
+            query = query
+                .with_server_timeout(timeout)
+                .map_err(GlideError::from_redis_error)?;
+        }
+        Ok(GraphRequest { query })
     }
 
     pub(crate) fn into_query(self) -> GraphQuery {
@@ -108,16 +156,48 @@ impl GraphRequest {
 }
 
 /// Options for [`GraphCommands::graph_query`] and
-/// [`GraphCommands::graph_ro_query`]. It has no options yet. Build it with
-/// `GraphQueryOptions::default()`; options will be set through methods, so
-/// adding one doesn't break callers. A struct literal doesn't compile:
+/// [`GraphCommands::graph_ro_query`]. Start from
+/// `GraphQueryOptions::default()` and set options with its methods, so adding
+/// an option later doesn't break callers:
+///
+/// ```
+/// use glide::{GraphQueryOptions, params};
+/// use std::time::Duration;
+/// let options = GraphQueryOptions::default()
+///     .params(params! { "name" => "Alice" })
+///     .server_timeout(Duration::from_secs(1));
+/// ```
+///
+/// A struct literal doesn't compile:
 ///
 /// ```compile_fail
 /// let options = glide::GraphQueryOptions {};
 /// ```
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
-pub struct GraphQueryOptions {}
+pub struct GraphQueryOptions {
+    params: GraphParams,
+    server_timeout: Option<Duration>,
+}
+
+impl GraphQueryOptions {
+    /// The query's parameters, referred to as `$name` in the query. They
+    /// replace any set before.
+    pub fn params(mut self, params: GraphParams) -> Self {
+        self.params = params;
+        self
+    }
+
+    /// FalkorDB's `TIMEOUT` for the query, in whole milliseconds rounded up.
+    /// The client then waits for it plus 0.5 s instead of its request
+    /// timeout. A zero timeout, or one over `u64::MAX` milliseconds, fails
+    /// the call with a [`GlideError::Request`]. FalkorDB enforces a write's
+    /// timeout only when the server sets `TIMEOUT_DEFAULT` or `TIMEOUT_MAX`.
+    pub fn server_timeout(mut self, timeout: Duration) -> Self {
+        self.server_timeout = Some(timeout);
+        self
+    }
+}
 
 /// FalkorDB graph commands.
 ///
@@ -136,10 +216,13 @@ pub trait GraphCommands: GraphDispatch + Sync {
         query: &str,
         options: GraphQueryOptions,
     ) -> ValkeyResult<GraphResult> {
-        // Destructured so that a new option fails to compile until it is sent.
-        let GraphQueryOptions {} = options;
-        self.glide_graph_command(GraphRequest::new(GraphQueryKind::Query, graph, query)?)
-            .await
+        self.glide_graph_command(GraphRequest::new(
+            GraphQueryKind::Query,
+            graph,
+            query,
+            options,
+        )?)
+        .await
     }
 
     /// Runs a read-only Cypher query on `graph` (`GRAPH.RO_QUERY`). It follows
@@ -151,13 +234,65 @@ pub trait GraphCommands: GraphDispatch + Sync {
         query: &str,
         options: GraphQueryOptions,
     ) -> ValkeyResult<GraphResult> {
-        let GraphQueryOptions {} = options;
-        self.glide_graph_command(GraphRequest::new(GraphQueryKind::RoQuery, graph, query)?)
-            .await
+        self.glide_graph_command(GraphRequest::new(
+            GraphQueryKind::RoQuery,
+            graph,
+            query,
+            options,
+        )?)
+        .await
     }
 }
 
 impl<T: GraphDispatch + Sync + ?Sized> GraphCommands for T {}
+
+/// Blocking counterpart of [`GraphDispatch`], implemented by
+/// [`crate::sync::SyncGlideClient`] and [`crate::sync::SyncGlideClusterClient`].
+#[cfg(feature = "sync")]
+#[doc(hidden)]
+#[sealed::sealed(pub(crate))]
+pub trait GraphDispatchSync {
+    fn glide_graph_command(&self, request: GraphRequest) -> ValkeyResult<GraphResult>;
+}
+
+/// FalkorDB graph commands on the blocking clients: [`GraphCommands`]
+/// without `async`. Like every blocking method, they panic when called
+/// inside a Tokio runtime.
+#[cfg(feature = "sync")]
+pub trait GraphCommandsSync: GraphDispatchSync {
+    /// Blocking [`GraphCommands::graph_query`].
+    fn graph_query<K: ToSingleValkeyArg>(
+        &self,
+        graph: K,
+        query: &str,
+        options: GraphQueryOptions,
+    ) -> ValkeyResult<GraphResult> {
+        self.glide_graph_command(GraphRequest::new(
+            GraphQueryKind::Query,
+            graph,
+            query,
+            options,
+        )?)
+    }
+
+    /// Blocking [`GraphCommands::graph_ro_query`].
+    fn graph_ro_query<K: ToSingleValkeyArg>(
+        &self,
+        graph: K,
+        query: &str,
+        options: GraphQueryOptions,
+    ) -> ValkeyResult<GraphResult> {
+        self.glide_graph_command(GraphRequest::new(
+            GraphQueryKind::RoQuery,
+            graph,
+            query,
+            options,
+        )?)
+    }
+}
+
+#[cfg(feature = "sync")]
+impl<T: GraphDispatchSync + ?Sized> GraphCommandsSync for T {}
 
 /// One decoded value of a graph reply.
 #[derive(Clone, Debug, PartialEq)]
@@ -598,7 +733,12 @@ mod tests {
             ("a\0b", "RETURN 1", "graph name"),
             ("g", "RETURN '\0'", "query"),
         ] {
-            match GraphRequest::new(GraphQueryKind::Query, graph, query) {
+            match GraphRequest::new(
+                GraphQueryKind::Query,
+                graph,
+                query,
+                GraphQueryOptions::default(),
+            ) {
                 Err(GlideError::Request(m)) => {
                     assert!(
                         m.contains(&format!("a {what} can't contain a NUL byte")),
@@ -609,7 +749,73 @@ mod tests {
                 Ok(_) => panic!("a NUL byte in the {what} was accepted"),
             }
         }
-        assert!(GraphRequest::new(GraphQueryKind::RoQuery, "g", "RETURN 1").is_ok());
+        assert!(
+            GraphRequest::new(
+                GraphQueryKind::RoQuery,
+                "g",
+                "RETURN 1",
+                GraphQueryOptions::default()
+            )
+            .is_ok()
+        );
+    }
+
+    /// The options reach core's query: parameters, and the server timeout
+    /// rounded up to whole milliseconds.
+    #[test]
+    fn options_are_carried_into_the_core_query() {
+        let options = GraphQueryOptions::default()
+            .params(crate::params! { "a" => 1 })
+            .params(crate::params! { "b" => 2 })
+            .server_timeout(Duration::from_micros(1500));
+        let query = GraphRequest::new(GraphQueryKind::RoQuery, "g", "RETURN $b", options)
+            .unwrap()
+            .into_query();
+        assert_eq!(format!("{:?}", query.params()), r#"{"b": ?}"#);
+        assert_eq!(query.server_timeout(), Some(Duration::from_millis(2)));
+
+        let plain = GraphRequest::new(
+            GraphQueryKind::Query,
+            "g",
+            "RETURN 1",
+            GraphQueryOptions::default(),
+        )
+        .unwrap()
+        .into_query();
+        assert!(plain.params().is_empty());
+        assert_eq!(plain.server_timeout(), None);
+    }
+
+    /// Core's refusals of an option are request errors that hold no value.
+    #[test]
+    fn refused_options_are_request_errors_without_values() {
+        for (options, expected) in [
+            (
+                GraphQueryOptions::default().server_timeout(Duration::ZERO),
+                "server timeout",
+            ),
+            (
+                GraphQueryOptions::default().params(GraphParams::new().param(
+                    "m",
+                    GraphParam::Map(vec![
+                        ("k".into(), "secret-value".into()),
+                        ("k".into(), "secret-value".into()),
+                    ]),
+                )),
+                "parameter 1",
+            ),
+        ] {
+            match GraphRequest::new(GraphQueryKind::Query, "g", "RETURN 1", options) {
+                Err(GlideError::Request(m)) => {
+                    assert!(m.contains(expected), "{m}");
+                    assert!(!m.contains("secret-value"), "{m}");
+                }
+                Err(other) => panic!("expected a request error, got {other:?}"),
+                Ok(_) => panic!("a refused option was accepted"),
+            }
+        }
+        let options = GraphQueryOptions::default().params(crate::params! { "p" => "secret-value" });
+        assert!(!format!("{options:?}").contains("secret-value"));
     }
 
     /// A broken `ToSingleValkeyArg` (zero or two arguments) is refused, not
@@ -628,13 +834,21 @@ mod tests {
         for n in [0, 2] {
             assert!(
                 matches!(
-                    GraphRequest::new(GraphQueryKind::Query, Args(n), "RETURN 1"),
+                    GraphRequest::new(GraphQueryKind::Query, Args(n), "RETURN 1", GraphQueryOptions::default()),
                     Err(GlideError::Request(m)) if m == "a graph name must be exactly one argument"
                 ),
                 "{n} arguments"
             );
         }
-        assert!(GraphRequest::new(GraphQueryKind::Query, Args(1), "RETURN 1").is_ok());
+        assert!(
+            GraphRequest::new(
+                GraphQueryKind::Query,
+                Args(1),
+                "RETURN 1",
+                GraphQueryOptions::default()
+            )
+            .is_ok()
+        );
     }
 
     /// Each getter reads its own counter: every line has a distinct value.
