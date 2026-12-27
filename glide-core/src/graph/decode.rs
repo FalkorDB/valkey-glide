@@ -270,9 +270,10 @@ enum Scope<'a> {
 /// thread, whose stack can be small, and a value nests up to [`MAX_DEPTH`]
 /// levels. Nodes, edges and paths have a fixed shape and call this again for
 /// each property's value; a property can't hold a node, an edge or a path
-/// ([`Scope::Property`]), so that adds at most two calls (a path's node's
-/// property), whatever the nesting. Dropping a decoded value still recurses
-/// per level, in the standard library's drop code, with small frames.
+/// ([`Scope::Property`]), so the chain of calls is bounded whatever the
+/// nesting: at most a path, its node, the node's properties, and one property
+/// value's loop. Dropping a decoded value still recurses per level, in the
+/// standard library's drop code, with small frames.
 fn decode_tagged(
     tag: Value,
     payload: Value,
