@@ -5,6 +5,7 @@ so it can't drift from core's tagged form or from the other bindings."""
 import dataclasses
 import json
 import math
+from enum import IntEnum
 from pathlib import Path
 from typing import Any
 
@@ -254,3 +255,157 @@ def test_graph_non_integer_format_version_is_not_echoed():
         with pytest.raises(RequestError) as raised:
             _decode_query_reply([version, [], [], statistics()])
         assert "user_secret_value" not in str(raised.value)
+
+
+def test_graph_request_writes_options_as_core_tokens():
+    request = _GraphRequest.query(
+        "g",
+        "RETURN $a",
+        params={
+            "n": None,
+            "t": True,
+            "f": False,
+            "i": -42,
+            "d": 1.0,
+            "s": "x",
+            "l": [1, ("a", None)],
+            "m": {"k": {"z": 0.5}},
+        },
+        server_timeout=1500,
+    )
+    assert request.request_type == RequestType.GraphQuery
+    assert request.args == [
+        "g",
+        "RETURN $a",
+        "TIMEOUT", "1500",
+        "PARAM", b"n", "N",
+        "PARAM", b"t", "B", "1",
+        "PARAM", b"f", "B", "0",
+        "PARAM", b"i", "I", "-42",
+        "PARAM", b"d", "D", "1.0",
+        "PARAM", b"s", "S", b"x",
+        "PARAM", b"l", "L", "2", "I", "1", "L", "2", "S", b"a", "N",
+        "PARAM", b"m", "M", "1", b"k", "M", "1", b"z", "D", "0.5",
+    ]  # fmt: skip
+    ro = _GraphRequest.ro_query("g", "RETURN 1", params={})
+    assert (ro.request_type, ro.args) == (RequestType.GraphRoQuery, ["g", "RETURN 1"])
+    ro = _GraphRequest.ro_query("g", "RETURN $a", params={"a": 1}, server_timeout=5)
+    assert ro.args == ["g", "RETURN $a", "TIMEOUT", "5", "PARAM", b"a", "I", "1"]
+
+
+def test_graph_request_writes_doubles_in_their_round_trip_form():
+    for value in (0.1, 1e300, -0.0, 5e-324, math.inf, math.nan):
+        args = _GraphRequest.query("g", "RETURN $d", params={"d": value}).args
+        assert args[-1] == repr(value)
+
+
+def test_graph_request_encodes_subclasses_by_value():
+    class Level(IntEnum):
+        HIGH = 3
+
+    class Shown(float):
+        def __repr__(self) -> str:
+            return "bad"
+
+    class Ms(int):
+        def __str__(self) -> str:
+            return "bad"
+
+        def __int__(self) -> int:
+            return 99
+
+    class Text(str):
+        def __str__(self) -> str:
+            return "bad"
+
+    args = _GraphRequest.query(
+        "g",
+        "RETURN 1",
+        params={"e": Level.HIGH, "m": Ms(9), "f": Shown(1.5), "t": Text("x")},
+        server_timeout=Ms(7),
+    ).args
+    assert args == ["g", "RETURN 1", "TIMEOUT", "7", "PARAM", b"e", "I", "3", "PARAM", b"m", "I", "9",
+                    "PARAM", b"f", "D", "1.5", "PARAM", b"t", "S", b"x"]  # fmt: skip
+
+
+def test_graph_request_refuses_huge_ints_as_core_would():
+    for params, timeout in [({"x": 10**5000}, None), (None, 10**5000)]:
+        with pytest.raises(RequestError, match="outside the 64-bit range") as info:
+            _GraphRequest.query("g", "RETURN 1", params=params, server_timeout=timeout)
+        assert info.value.__cause__ is None and info.value.__suppress_context__
+
+
+def test_graph_request_counts_what_it_writes():
+    class WrongLen(dict):
+        def __len__(self) -> int:
+            return 2
+
+    args = _GraphRequest.query(
+        "g", "RETURN 1", params={"a": WrongLen(x=1), "b": "s"}
+    ).args
+    assert args[2:] == [
+        "PARAM",
+        b"a",
+        "M",
+        "1",
+        b"x",
+        "I",
+        "1",
+        "PARAM",
+        b"b",
+        "S",
+        b"s",
+    ]
+
+
+def test_graph_request_refuses_invalid_utf8_without_the_text():
+    secret = "secret-value-7f3a\ud800"
+    for params, what in [
+        ({"p": secret}, "a str"),
+        ({"p": {secret: 1}}, "a map key"),
+        ({secret: 1}, "the name"),
+    ]:
+        with pytest.raises(TypeError) as info:
+            _GraphRequest.query("g", "RETURN 1", params=params)
+        assert str(info.value) == f"graph parameter 1: {what} must be valid UTF-8"
+        assert info.value.__cause__ is None and info.value.__suppress_context__
+
+
+def test_graph_request_refuses_types_it_cannot_encode_without_the_value():
+    secret = "secret-value-7f3a"
+    for params, expected in [
+        ({"p": b"secret-value-7f3a"}, "graph parameter 1: bytes can't be sent"),
+        ({"a": 1, "p": {secret}}, "graph parameter 2: set can't be sent"),
+        ({"p": [object()]}, "graph parameter 1: object can't be sent"),
+        ({1: secret}, "graph parameter 1: the name must be a str, got int"),
+        ({"p": {2: secret}}, "graph parameter 1: a map key must be a str, got int"),
+        ([("p", secret)], "params must be a mapping"),
+    ]:
+        with pytest.raises(TypeError) as info:
+            _GraphRequest.query("g", "RETURN 1", params=params)  # type: ignore[arg-type]
+        assert expected in str(info.value)
+        assert secret not in str(info.value)
+
+
+def test_graph_request_checks_the_server_timeout_type_only():
+    for bad in (True, 1.5, "100"):
+        with pytest.raises(TypeError, match="server_timeout must be an int"):
+            _GraphRequest.query("g", "RETURN 1", server_timeout=bad)  # type: ignore[arg-type]
+    # Range checks are glide-core's: these are sent, and core refuses them.
+    for value in (0, -1, 2**70):
+        args = _GraphRequest.query("g", "RETURN 1", server_timeout=value).args
+        assert args[2:] == ["TIMEOUT", str(value)]
+
+
+def test_graph_request_leaves_nesting_to_core_and_stops_runaway_recursion():
+    value: Any = None
+    for _ in range(101):  # one level past core's limit: core refuses it
+        value = [value]
+    args = _GraphRequest.query("g", "RETURN $p", params={"p": value}).args
+    assert args.count("L") == 101
+    with pytest.raises(RequestError, match="parameter 1: .*nested more than 100"):
+        _GraphRequest.query("g", "RETURN $p", params={"p": [value]})
+    looped: list = []
+    looped.append(looped)
+    with pytest.raises(RequestError, match="^parameter 1: .*nested more than 100"):
+        _GraphRequest.query("g", "RETURN $p", params={"p": looped})

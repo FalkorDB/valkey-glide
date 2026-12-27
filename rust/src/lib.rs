@@ -146,6 +146,10 @@ pub use commands::geo::GeoSearchStoreOptions;
 pub use commands::geo::GeoUnit;
 pub use commands::graph::FromGraphValue;
 pub use commands::graph::GraphColumnIndex;
+#[cfg(feature = "sync")]
+pub use commands::graph::GraphCommandsSync;
+pub use commands::graph::GraphParam;
+pub use commands::graph::GraphParams;
 pub use commands::graph::GraphQueryOptions;
 pub use commands::graph::GraphResult;
 pub use commands::graph::GraphRow;

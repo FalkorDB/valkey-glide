@@ -30,6 +30,8 @@ pub mod prelude {
     pub use super::generic::GenericCommands;
     pub use super::geo::GeoCommands;
     pub use super::graph::GraphCommands;
+    #[cfg(feature = "sync")]
+    pub use super::graph::GraphCommandsSync;
     pub use super::hash::HashCommands;
     pub use super::json::JsonCommands;
     pub use super::pubsub::PubSubCommands;

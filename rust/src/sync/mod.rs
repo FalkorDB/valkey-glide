@@ -258,6 +258,28 @@ macro_rules! impl_sync_script_invoke {
 impl_sync_script_invoke!(SyncGlideClient);
 impl_sync_script_invoke!(SyncGlideClusterClient);
 
+// ---- Graph dispatch ---------------------------------------------------------
+
+macro_rules! impl_sync_graph_dispatch {
+    ($ty:ty) => {
+        #[::sealed::sealed]
+        impl crate::commands::graph::GraphDispatchSync for $ty {
+            fn glide_graph_command(
+                &self,
+                request: crate::commands::graph::GraphRequest,
+            ) -> ValkeyResult<crate::commands::graph::GraphResult> {
+                runtime().block_on(crate::commands::graph::GraphDispatch::glide_graph_command(
+                    &self.inner,
+                    request,
+                ))
+            }
+        }
+    };
+}
+
+impl_sync_graph_dispatch!(SyncGlideClient);
+impl_sync_graph_dispatch!(SyncGlideClusterClient);
+
 // ---- Pipeline dispatch ------------------------------------------------------
 
 macro_rules! impl_sync_pipeline_dispatch {
