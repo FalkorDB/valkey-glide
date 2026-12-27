@@ -12,7 +12,7 @@ the ones `utils/start-falkordb-docker.sh` starts do:
 import os
 
 import pytest
-from glide import glide_graph
+from glide import Edge, Node, Path, glide_graph
 from glide.glide_client import TGlideClient
 from glide_shared.config import ProtocolVersion
 from glide_shared.exceptions import RequestError, TimeoutError
@@ -101,6 +101,44 @@ class TestGraph:
         assert result.rows == [[1], [2]]
         assert [row[0] for row in result] == [1, 2]
         assert result.as_dicts() == [{"v": 1}, {"v": 2}]
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_graph_nodes_edges_and_paths_come_back_typed(
+        self, glide_client: TGlideClient
+    ):
+        await require_graph_module(glide_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        await glide_graph.query(
+            glide_client, graph, "CREATE (:P:Q {name: 'a', n: 1})-[:K {w: 2}]->(:R)"
+        )
+        result = await glide_graph.ro_query(
+            glide_client, graph, "MATCH p = (a:P)-[k:K]->(b) RETURN a, k, b, p"
+        )
+        ((a, k, b, p),) = result.rows
+        assert a == Node(a.id, ["P", "Q"], {"name": "a", "n": 1})
+        assert k == Edge(k.id, "K", a.id, b.id, {"w": 2})
+        assert b == Node(b.id, ["R"], {})
+        assert p == Path([a, b], [k])
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_graph_node_id_is_a_query_parameter(self, glide_client: TGlideClient):
+        await require_graph_module(glide_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        await glide_graph.query(glide_client, graph, "CREATE (:P {v: 1}), (:P {v: 2})")
+        ((node,),) = (
+            await glide_graph.ro_query(
+                glide_client, graph, "MATCH (p:P {v: 2}) RETURN p"
+            )
+        ).rows
+        result = await glide_graph.ro_query(
+            glide_client,
+            graph,
+            "MATCH (p) WHERE id(p) = $id RETURN p.v",
+            params={"id": node.id},
+        )
+        assert result.rows == [[2]]
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])

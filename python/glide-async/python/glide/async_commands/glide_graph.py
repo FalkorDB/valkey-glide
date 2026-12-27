@@ -17,11 +17,22 @@ Examples:
 Raw `GRAPH.*` commands sent with `custom_command` keep FalkorDB's raw replies.
 
 This version decodes null, string, integer, boolean, double, list and map
-values. A query that returns a node, an edge, a path, a point, a vector or a
-temporal value fails with a `RequestError` that gives the cell's row and column
-by position, counting from 1. The query still runs on the server, so a write is applied even
-when its result can't be decoded: return properties (`n.name`) rather than the
-node itself.
+values, and nodes, edges and paths as `Node`, `Edge` and `Path`. A node's or
+an edge's `properties` keep the graph's property-key order: the order in which
+each key first appeared in the graph. The server reuses the IDs of deleted
+entities. A query that returns a point, a vector or a temporal value fails with
+a `RequestError` that gives the cell's row and column by position, counting
+from 1. The query still runs on the server, so a write is applied even when its
+result can't be decoded: return the value's parts (`p.latitude`) instead.
+
+Example:
+    >>> result = await glide_graph.ro_query(client, "social", "MATCH (p:Person) RETURN p")
+    >>> node = result.rows[0][0]
+    >>> node.labels, node.properties["name"]
+        (['Person'], 'Alice')
+
+Typed queries need FalkorDB 6.2.0 or later; on an older server they fail with
+"server does not support SCHEMA_HASH" after the query ran.
 
 GLIDE's reply parser caps a reply at 100 nested RESP levels, and a list or map
 in the compact reply takes two, so a value can nest at most 48 lists or maps. A

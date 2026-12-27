@@ -8,7 +8,7 @@ cell a `[tag, payload]` pair. This module turns that into Python values.
 """
 
 from dataclasses import dataclass
-from typing import Any, Dict, Iterator, List, Mapping, Optional
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple
 
 from glide_shared.constants import TEncodable
 from glide_shared.exceptions import RequestError
@@ -23,6 +23,9 @@ _INTEGER = 3
 _BOOLEAN = 4
 _DOUBLE = 5
 _LIST = 6
+_EDGE = 7
+_NODE = 8
+_PATH = 9
 _MAP = 10
 
 # The tags whose payload is already the Python value: None, int, bool, float.
@@ -260,16 +263,92 @@ class GraphStatistics:
         return f"GraphStatistics({self.lines!r})"
 
 
+class _FrozenSlots:
+    """Copy and pickle support for the frozen, slotted entities: the default
+    restores slots with `setattr`, which a frozen dataclass refuses."""
+
+    __slots__: Tuple[str, ...] = ()
+
+    def __getstate__(self) -> Tuple[Any, ...]:
+        return tuple(getattr(self, name) for name in self.__slots__)
+
+    def __setstate__(self, state: Tuple[Any, ...]) -> None:
+        for name, value in zip(self.__slots__, state):
+            object.__setattr__(self, name, value)
+
+
+@dataclass(frozen=True)
+class Node(_FrozenSlots):
+    """A graph node.
+
+    `properties` keeps the graph's property-key order: the order in which each
+    key first appeared anywhere in the graph, not the order the query wrote
+    them. The server reuses the IDs of deleted nodes. Nodes compare by value;
+    they aren't hashable (their fields are a list and a dict).
+    """
+
+    # Slots without defaults work on every supported Python (`slots=True`
+    # needs 3.10): 56 bytes a node instead of 144.
+    __slots__ = ("id", "labels", "properties")
+
+    #: The node's ID, which a query can match with `id(n) = $id`.
+    id: int
+    #: The node's labels.
+    labels: List[str]
+    #: The node's properties, by name.
+    properties: Dict[str, Any]
+
+
+@dataclass(frozen=True)
+class Edge(_FrozenSlots):
+    """A graph edge (a relationship), from `source` to `destination`, the
+    IDs of its nodes. `properties` keeps the graph's property-key order, as a
+    node's do. Edges compare by value and aren't hashable."""
+
+    __slots__ = ("id", "relationship_type", "source", "destination", "properties")
+
+    #: The edge's ID, which a query can match with `id(r) = $id`.
+    id: int
+    #: The edge's relationship type.
+    relationship_type: str
+    #: The ID of the node the edge starts at.
+    source: int
+    #: The ID of the node the edge ends at.
+    destination: int
+    #: The edge's properties, by name.
+    properties: Dict[str, Any]
+
+
+@dataclass(frozen=True)
+class Path(_FrozenSlots):
+    """A path: `nodes`, joined by `edges`, one fewer. Edge `i` joins nodes `i`
+    and `i + 1`, in either direction: a path can follow an edge backwards.
+    Paths compare by value and aren't hashable."""
+
+    __slots__ = ("nodes", "edges")
+
+    #: The path's nodes, in order.
+    nodes: List[Node]
+    #: The path's edges, in order.
+    edges: List[Edge]
+
+    def segments(self) -> Iterator[Tuple[Node, Edge, Node]]:
+        """Each edge with the nodes it joins in the path:
+        `(nodes[i], edges[i], nodes[i + 1])`."""
+        return zip(self.nodes, self.edges, self.nodes[1:])
+
+
 class GraphResult:
     """A query result: column names, rows and statistics.
 
-    Values are `None`, `str`, `int`, `bool`, `float`, `list` and `dict` (a dict
-    keeps the server's key order). Every row is converted before the query
-    call returns. Iterating a result iterates `rows`. A result is always
-    truthy, even with no rows: count rows with `len(result.rows)`.
+    Values are `None`, `str`, `int`, `bool`, `float`, `list`, `dict` (a dict
+    keeps the server's key order), `Node`, `Edge` and `Path`. Every row is
+    converted before the query call returns. Iterating a result iterates
+    `rows`. A result is always truthy, even with no rows: count rows with
+    `len(result.rows)`.
 
     A query that returns a value this client version can't decode, such as a
-    node, fails when it is called, with a `RequestError` naming the row and
+    point, fails when it is called, with a `RequestError` naming the row and
     column by position (from 1). Errors never quote values or column names,
     which can hold user data.
 
@@ -323,8 +402,55 @@ def _decode(tag: Any, payload: Any) -> Any:
     if tag == _LIST:
         return [_decode(*cell) for cell in payload]
     if tag == _MAP:
-        return {key.decode(): _decode(*cell) for key, cell in payload.items()}
+        return _properties(payload)
+    if tag == _NODE:
+        return _node(payload)
+    if tag == _EDGE:
+        return _edge(payload)
+    if tag == _PATH:
+        nodes, edges = payload
+        return Path(
+            [_node(_payload(cell, _NODE)) for cell in nodes],
+            [_edge(_payload(cell, _EDGE)) for cell in edges],
+        )
     raise _UnknownTag(tag)
+
+
+def _properties(payload: Any) -> Dict[str, Any]:
+    return {key.decode(): _decode(*cell) for key, cell in payload.items()}
+
+
+def _node(payload: Any) -> Node:
+    node_id, labels, properties = payload
+    return Node(
+        _int(node_id), [label.decode() for label in labels], _properties(properties)
+    )
+
+
+def _edge(payload: Any) -> Edge:
+    edge_id, relationship_type, source, destination, properties = payload
+    return Edge(
+        _int(edge_id),
+        relationship_type.decode(),
+        _int(source),
+        _int(destination),
+        _properties(properties),
+    )
+
+
+def _int(value: Any) -> int:
+    # Exact, so that `True` isn't taken for an ID.
+    if type(value) is not int:
+        raise TypeError
+    return value
+
+
+def _payload(cell: Any, tag: int) -> Any:
+    """The payload of a path's node or edge cell, which must have `tag`."""
+    cell_tag, payload = cell
+    if cell_tag != tag:
+        raise TypeError
+    return payload
 
 
 def _decode_query_reply(reply: Any) -> GraphResult:
