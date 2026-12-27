@@ -64,7 +64,9 @@ pub fn decode_query_reply(reply: Value) -> RedisResult<GraphReply> {
 /// carried them. A reply holding a server error fails and changes nothing, as
 /// the RFC says; a reply that fails only because this client can't decode a
 /// row (a point, say) still stores them, so the cache doesn't keep a stale
-/// hash.
+/// hash. The connection fails a reply holding a server error anywhere before
+/// it gets here (`Value::extract_error`), so the decoder meets one only in a
+/// value passed to it directly, and reports the first error it reaches.
 pub(crate) fn decode_reply(
     reply: Value,
     schema_required: bool,
