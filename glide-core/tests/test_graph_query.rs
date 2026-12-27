@@ -1461,7 +1461,7 @@ mod graph_query {
                 .await
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ClientError, "{err}");
-            assert!(err.to_string().contains("queued the query"), "{err}");
+            assert!(err.to_string().contains("queued the command"), "{err}");
             // The transaction was still open, and discarding it drops the query.
             assert_eq!(
                 send(&mut client, raw(&["DISCARD"])).await.unwrap(),
@@ -1829,6 +1829,375 @@ mod graph_query {
             assert!(read > 0, "no query read a node");
             delete(&mut writer, &graph).await;
         });
+    }
+
+    /// Server-wide graph commands: `GRAPH.LIST`, `GRAPH.CONFIG GET` and `SET`,
+    /// on both paths (the bindings' request types through `send_command`, and
+    /// `send_graph_admin_command`).
+    mod admin {
+        use super::*;
+        use glide_core::graph::GraphAdminCommand;
+
+        /// A field only GRAPH.INFO's query log reads, so changing it for a
+        /// moment doesn't affect the other graph tests.
+        const FIELD: &str = "MAX_INFO_QUERIES";
+
+        fn typed_admin(request: RequestType, args: &[&str]) -> Cmd {
+            let mut cmd = request.get_command().expect("a graph request type");
+            for arg in args {
+                cmd.arg(*arg);
+            }
+            cmd
+        }
+
+        fn bulk(text: &str) -> Value {
+            Value::BulkString(text.as_bytes().to_vec().into())
+        }
+
+        fn names(reply: Value) -> Vec<String> {
+            let Value::Array(items) = reply else {
+                panic!("an array of names, got {reply:?}");
+            };
+            items
+                .into_iter()
+                .map(|item| match item {
+                    Value::BulkString(b) => String::from_utf8(b.to_vec()).unwrap(),
+                    other => panic!("a name, got {other:?}"),
+                })
+                .collect()
+        }
+
+        /// The one value of a `GRAPH.CONFIG GET` map for `FIELD`.
+        fn the_value(reply: Value) -> Value {
+            let Value::Map(mut entries) = reply else {
+                panic!("a map, got {reply:?}");
+            };
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            let (name, value) = entries.pop().unwrap();
+            assert_eq!(name, bulk(FIELD));
+            value
+        }
+
+        /// `FIELD`'s value on one node, read raw.
+        fn value_on(addr: &ConnectionAddr) -> i64 {
+            match send_to(addr, &["GRAPH.CONFIG", "GET", FIELD]) {
+                Value::Array(pair) => match &pair[1] {
+                    Value::Int(n) => *n,
+                    other => panic!("an integer, got {other:?}"),
+                },
+                other => panic!("a pair, got {other:?}"),
+            }
+        }
+
+        /// Graphs whose names hash to different slots, so in a cluster they
+        /// sit on different primaries.
+        async fn create_graphs(client: &mut Client, test: &str) -> Vec<String> {
+            let graphs: Vec<String> = (0..4).map(|i| graph_name(&format!("{test}{i}"))).collect();
+            for graph in &graphs {
+                run(client, RequestType::GraphQuery, graph, "RETURN 1")
+                    .await
+                    .unwrap();
+            }
+            graphs
+        }
+
+        /// The typed `GRAPH.LIST` lists every graph: in a cluster, the routing
+        /// table sends it to every primary and merges the replies.
+        #[rstest]
+        #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+        #[serial_test::serial]
+        #[timeout(TEST_TIMEOUT)]
+        fn test_graph_list_returns_every_graph(
+            #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+            #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+        ) {
+            block_on_all(async {
+                let mut client = connect(servers, protocol).await;
+                let graphs = create_graphs(&mut client, "list").await;
+                let typed = send(&mut client, typed_admin(RequestType::GraphList, &[]))
+                    .await
+                    .unwrap();
+                let direct = client
+                    .send_graph_admin_command(&GraphAdminCommand::list(), None)
+                    .await
+                    .unwrap();
+                for listed in [names(typed), names(direct)] {
+                    for graph in &graphs {
+                        assert!(listed.contains(graph), "{graph} in {listed:?}");
+                    }
+                }
+                for graph in &graphs {
+                    delete(&mut client, graph).await;
+                }
+            });
+        }
+
+        /// `GRAPH.CONFIG GET` returns a map from the field's name to its
+        /// value, and `*` a map of every field.
+        #[rstest]
+        #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+        #[serial_test::serial]
+        #[timeout(TEST_TIMEOUT)]
+        fn test_graph_config_get_returns_a_map(
+            #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+            #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+        ) {
+            block_on_all(async {
+                let mut client = connect(servers, protocol).await;
+                let expected = Value::Int(value_on(&addresses(servers)[0]));
+                let typed = send(
+                    &mut client,
+                    typed_admin(RequestType::GraphConfigGet, &[FIELD]),
+                )
+                .await
+                .unwrap();
+                assert_eq!(the_value(typed), expected);
+                let direct = client
+                    .send_graph_admin_command(&GraphAdminCommand::config_get(FIELD), None)
+                    .await
+                    .unwrap();
+                assert_eq!(the_value(direct), expected);
+
+                let all = send(
+                    &mut client,
+                    typed_admin(RequestType::GraphConfigGet, &["*"]),
+                )
+                .await
+                .unwrap();
+                let Value::Map(fields) = all else {
+                    panic!("a map, got {all:?}");
+                };
+                assert!(fields.len() > 1, "{fields:?}");
+                assert!(fields.contains(&(bulk(FIELD), expected)), "{fields:?}");
+                assert!(
+                    fields
+                        .iter()
+                        .any(|(name, value)| *name == bulk("IMPORT_FOLDER")
+                            && matches!(value, Value::BulkString(_))),
+                    "a text field stays text: {fields:?}"
+                );
+            });
+        }
+
+        /// `GRAPH.CONFIG SET` reaches every node, replicas included, since
+        /// FalkorDB doesn't replicate it.
+        #[rstest]
+        #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+        #[serial_test::serial]
+        #[timeout(TEST_TIMEOUT)]
+        fn test_graph_config_set_reaches_every_node(
+            #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+            #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+        ) {
+            block_on_all(async {
+                let mut client = connect(servers, protocol).await;
+                let nodes = addresses(servers);
+                let before = value_on(&nodes[0]);
+                // Lowered: FalkorDB caps this field at 1000, its default, and answers
+                // OK to a higher value without applying it.
+                assert!(before > 0, "{FIELD} is {before}");
+                let changed = (before - 1).to_string();
+                let reply = send(
+                    &mut client,
+                    typed_admin(RequestType::GraphConfigSet, &[FIELD, &changed]),
+                )
+                .await
+                .unwrap();
+                assert_eq!(reply, Value::Okay);
+                let on_each: Vec<i64> = nodes.iter().map(value_on).collect();
+                // Restore before asserting, so a failure leaves the servers as
+                // they were.
+                let restore = GraphAdminCommand::config_set(FIELD, before.to_string());
+                let restored = client.send_graph_admin_command(&restore, None).await;
+                assert_eq!(on_each, vec![before - 1; nodes.len()], "{nodes:?}");
+                assert_eq!(restored.unwrap(), Value::Okay);
+                let after: Vec<i64> = nodes.iter().map(value_on).collect();
+                assert_eq!(after, vec![before; nodes.len()]);
+            });
+        }
+
+        /// A multi-node route gets one map per node, keyed by address.
+        #[rstest]
+        #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+        #[serial_test::serial]
+        #[timeout(TEST_TIMEOUT)]
+        fn test_a_routed_config_get_returns_each_nodes_map(
+            #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+        ) {
+            block_on_all(async {
+                let mut client = connect(Servers::Cluster, protocol).await;
+                let nodes = addresses(Servers::Cluster);
+                let expected = Value::Int(value_on(&nodes[0]));
+                let mut cmd = typed_admin(RequestType::GraphConfigGet, &[FIELD]);
+                let all_nodes = RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllNodes, None));
+                let reply = client
+                    .send_command(&mut cmd, Some(all_nodes))
+                    .await
+                    .unwrap();
+                let Value::Map(per_node) = reply else {
+                    panic!("a map per node, got {reply:?}");
+                };
+                assert_eq!(per_node.len(), nodes.len(), "{per_node:?}");
+                for (address, map) in per_node {
+                    assert!(matches!(address, Value::BulkString(_)), "{address:?}");
+                    assert_eq!(the_value(map), expected);
+                }
+            });
+        }
+
+        /// A Rust caller's multi-node route combines the replies by the
+        /// command's policy, whatever policy the route carries: `GRAPH.LIST`
+        /// merged into one array, `GRAPH.CONFIG SET` one `OK`.
+        #[rstest]
+        #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+        #[serial_test::serial]
+        #[timeout(TEST_TIMEOUT)]
+        fn test_a_rust_callers_route_takes_the_commands_policy(
+            #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+        ) {
+            block_on_all(async {
+                let mut client = connect(Servers::Cluster, protocol).await;
+                let graphs = create_graphs(&mut client, "route").await;
+                let primaries = RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllMasters, None));
+                let listed = client
+                    .send_graph_admin_command(&GraphAdminCommand::list(), Some(primaries))
+                    .await
+                    .unwrap();
+                let listed = names(listed);
+                for graph in &graphs {
+                    assert!(listed.contains(graph), "{graph} in {listed:?}");
+                }
+                let before = value_on(&addresses(Servers::Cluster)[0]).to_string();
+                let all_nodes = RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllNodes, None));
+                let set = GraphAdminCommand::config_set(FIELD, before);
+                let reply = client
+                    .send_graph_admin_command(&set, Some(all_nodes))
+                    .await
+                    .unwrap();
+                assert_eq!(reply, Value::Okay);
+                for graph in &graphs {
+                    delete(&mut client, graph).await;
+                }
+            });
+        }
+
+        /// FalkorDB's errors come back as server errors, parsed as GLIDE parses
+        /// any (its first word becomes the code): an unknown field, and one
+        /// that can't be set at run time.
+        #[rstest]
+        #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+        #[serial_test::serial]
+        #[timeout(TEST_TIMEOUT)]
+        fn test_admin_server_errors_are_returned_unchanged(
+            #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        ) {
+            block_on_all(async {
+                let mut client = connect(servers, ProtocolVersion::RESP3).await;
+                let unknown = GraphAdminCommand::config_get("NO_SUCH_FIELD");
+                let err = client
+                    .send_graph_admin_command(&unknown, None)
+                    .await
+                    .unwrap_err();
+                assert!(err.is_server_reply(), "{err}");
+                assert!(err.to_string().contains("configuration field"), "{err}");
+                let fixed = typed_admin(RequestType::GraphConfigSet, &["THREAD_COUNT", "2"]);
+                let err = send(&mut client, fixed).await.unwrap_err();
+                assert!(err.is_server_reply(), "{err}");
+                assert!(
+                    err.to_string().contains("cannot be set at run-time"),
+                    "{err}"
+                );
+            });
+        }
+
+        /// The bindings' calls with the wrong number of arguments fail with a
+        /// `ClientError` before sending; the server would answer with an
+        /// `ERR wrong number of arguments` reply.
+        #[rstest]
+        #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+        #[serial_test::serial]
+        #[timeout(TEST_TIMEOUT)]
+        fn test_an_admin_call_with_wrong_arguments_fails_before_sending() {
+            block_on_all(async {
+                let mut client = connect(Servers::Standalone, ProtocolVersion::RESP3).await;
+                for (request, args) in [
+                    (RequestType::GraphList, &["extra"][..]),
+                    (RequestType::GraphConfigGet, &[]),
+                    (RequestType::GraphConfigSet, &[FIELD]),
+                ] {
+                    let err = send(&mut client, typed_admin(request, args))
+                        .await
+                        .unwrap_err();
+                    assert_eq!(err.kind(), ErrorKind::ClientError, "{request:?}: {err}");
+                    assert!(
+                        err.to_string().starts_with("Invalid typed graph command"),
+                        "{err}"
+                    );
+                }
+            });
+        }
+
+        /// While a raw `MULTI` is open, both paths refuse before sending, as
+        /// for queries.
+        #[rstest]
+        #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+        #[serial_test::serial]
+        #[timeout(TEST_TIMEOUT)]
+        fn test_an_admin_call_is_refused_while_a_raw_multi_is_open() {
+            block_on_all(async {
+                let mut client = connect(Servers::Standalone, ProtocolVersion::RESP3).await;
+                assert_eq!(
+                    send(&mut client, raw(&["MULTI"])).await.unwrap(),
+                    Value::Okay
+                );
+                let err = send(&mut client, typed_admin(RequestType::GraphList, &[]))
+                    .await
+                    .unwrap_err();
+                assert_refused_in_open_multi(&err);
+                let err = client
+                    .send_graph_admin_command(&GraphAdminCommand::config_get(FIELD), None)
+                    .await
+                    .unwrap_err();
+                assert_refused_in_open_multi(&err);
+                // Nothing was queued: EXEC runs an empty transaction.
+                assert_eq!(
+                    send(&mut client, raw(&["EXEC"])).await.unwrap(),
+                    Value::Array(vec![])
+                );
+            });
+        }
+
+        /// When the client's tracking misses an open transaction (a rejected
+        /// `DISCARD`), the server answers `QUEUED`, and the call fails saying
+        /// so rather than returning `QUEUED` as a value.
+        #[rstest]
+        #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+        #[serial_test::serial]
+        #[timeout(TEST_TIMEOUT)]
+        fn test_an_admin_call_queued_in_an_untracked_transaction_is_reported() {
+            block_on_all(async {
+                let mut client = connect(Servers::Standalone, ProtocolVersion::RESP3).await;
+                assert_eq!(
+                    send(&mut client, raw(&["MULTI"])).await.unwrap(),
+                    Value::Okay
+                );
+                send(&mut client, raw(&["DISCARD", "extra"]))
+                    .await
+                    .unwrap_err();
+                let err = send(
+                    &mut client,
+                    typed_admin(RequestType::GraphConfigGet, &[FIELD]),
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::ClientError, "{err}");
+                assert!(err.to_string().contains("queued the command"), "{err}");
+                assert_eq!(
+                    send(&mut client, raw(&["DISCARD"])).await.unwrap(),
+                    Value::Okay
+                );
+            });
+        }
     }
 }
 

@@ -88,7 +88,7 @@ impl From<GraphError> for RedisError {
             GraphError::Queued => RedisError::from((
                 ErrorKind::ClientError,
                 "Typed graph command queued in a transaction",
-                "a raw MULTI is open on this connection, so the server queued the query: EXEC \
+                "a raw MULTI is open on this connection, so the server queued the command: EXEC \
                  will run it and return its raw reply. Close the transaction with EXEC or \
                  DISCARD before sending typed calls"
                     .to_string(),

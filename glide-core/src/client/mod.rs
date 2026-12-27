@@ -58,7 +58,7 @@ pub use reconnecting_connection::IAMTokenHandle;
 pub mod monitor_client;
 pub use monitor_client::{MonitorClient, MonitorLine, MonitorLineCallback};
 mod standalone_client;
-mod value_conversion;
+pub(crate) mod value_conversion;
 use crate::pubsub::{PubSubSynchronizer, create_pubsub_synchronizer};
 use crate::request_type::RequestType;
 use glide_telemetry::GlideOpenTelemetry;
@@ -1897,10 +1897,7 @@ impl Client {
             // A typed graph call: core completes the server command and decodes
             // the reply. One flag check; raw `GRAPH.*` commands aren't marked.
             if cmd.is_typed_graph_call() {
-                return self
-                    .send_typed_graph_call(cmd, routing)
-                    .await
-                    .map(crate::graph::GraphReply::into_value);
+                return self.send_typed_graph_call(cmd, routing).await;
             }
             // The uppercased command name, computed once (on the stack) and reused
             // by every name-based check below instead of one `Routable::command()`
@@ -1970,22 +1967,74 @@ impl Client {
             .await
     }
 
+    /// Sends a server-wide graph command, `GRAPH.LIST` or `GRAPH.CONFIG GET` /
+    /// `SET`, and returns its reply in the form the `graph` module's `admin`
+    /// part documents, the same form the bindings get for
+    /// `RequestType::GraphList`, `GraphConfigGet` and `GraphConfigSet`.
+    ///
+    /// Without `routing` the routing table sends it: `GRAPH.LIST` to every
+    /// primary, merged; `GRAPH.CONFIG GET` to a random node; `GRAPH.CONFIG SET`
+    /// to every node, replicas included. A multi-node route combines the
+    /// replies by the command's own policy, whatever policy it carries. A
+    /// standalone client ignores `routing`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::send_graph_command`]: refused before sending while a raw
+    /// `MULTI` is open, `ClientError` if the server queued it, and the
+    /// server's own errors (an unknown field, one that can't be set at run
+    /// time) unchanged.
+    pub async fn send_graph_admin_command(
+        &mut self,
+        command: &crate::graph::GraphAdminCommand,
+        routing: Option<RoutingInfo>,
+    ) -> RedisResult<Value> {
+        let mut cmd = command.to_cmd();
+        self.admit(&cmd).await?;
+        self.refuse_graph_query_in_multi()?;
+        self.send_graph_admin(&mut cmd, command.kind(), routing)
+            .await
+    }
+
     /// The graph hook for a marked command from the bindings, already
-    /// admitted: checks and completes it, then sends it.
+    /// admitted: checks and completes it, then sends it. Returns what
+    /// `send_command` returns the bindings: a query's tagged form, or a
+    /// server-wide command's shaped reply.
     async fn send_typed_graph_call(
         &mut self,
         cmd: &mut Cmd,
         routing: Option<RoutingInfo>,
-    ) -> RedisResult<crate::graph::GraphReply> {
+    ) -> RedisResult<Value> {
         // First, so a refused command is left as it was given.
         self.refuse_graph_query_in_multi()?;
+        if let Some(kind) = crate::graph::GraphAdminKind::of(cmd) {
+            crate::graph::admin_check(kind, cmd)?;
+            return self.send_graph_admin(cmd, kind, routing).await;
+        }
         let prefix_len = crate::graph::prepare(cmd, routing.as_ref())?;
-        self.send_graph_query(cmd, routing, prefix_len).await
+        self.send_graph_query(cmd, routing, prefix_len)
+            .await
+            .map(crate::graph::GraphReply::into_value)
+    }
+
+    /// Sends a complete, admitted server-wide graph command through the
+    /// normal path and shapes its reply. An error reply returns unchanged.
+    async fn send_graph_admin(
+        &mut self,
+        cmd: &mut Cmd,
+        kind: crate::graph::GraphAdminKind,
+        routing: Option<RoutingInfo>,
+    ) -> RedisResult<Value> {
+        let routing = crate::graph::with_command_policy(cmd, routing);
+        let cmd_name = CmdName::of(cmd);
+        let reply = self.send_command_ungated(cmd, cmd_name, routing).await?;
+        crate::graph::refuse_queued(&reply)?;
+        Ok(crate::graph::shape_admin_reply(kind, reply)?)
     }
 
     /// Refuses a typed graph call while a raw `MULTI` is open: the server
-    /// would only queue the query, and `EXEC` would return its reply
-    /// undecoded.
+    /// would only queue the command, and `EXEC` would return its reply
+    /// unshaped.
     fn refuse_graph_query_in_multi(&self) -> RedisResult<()> {
         if self.multi_active.load(Ordering::Acquire) {
             return Err(crate::graph::GraphError::Unsupported(
