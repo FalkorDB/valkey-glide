@@ -2258,6 +2258,27 @@ mod graph_query {
                 assert!(err.to_string().contains("queued the command"), "{err}");
             });
         }
+
+        /// A binding can ask for partial results, which a fan-out without a
+        /// reply policy would honour, putting a node's error inside the
+        /// per-node map. A typed admin call clears the flag, so the node's
+        /// error comes back as that error, not as the merge's own.
+        #[rstest]
+        #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+        #[serial_test::serial]
+        #[timeout(TEST_TIMEOUT)]
+        fn test_a_typed_fan_out_takes_no_partial_results() {
+            block_on_all(async {
+                let mut client = connect(Servers::Cluster, ProtocolVersion::RESP3).await;
+                let mut cmd = typed_admin(RequestType::GraphConfigSet, &["THREAD_COUNT", "2"]);
+                cmd.set_allow_partial_results(true);
+                let err = client.send_command(&mut cmd, None).await.unwrap_err();
+                assert!(
+                    err.to_string().contains("cannot be set at run-time"),
+                    "{err}"
+                );
+            });
+        }
     }
 }
 
