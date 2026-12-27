@@ -1187,12 +1187,13 @@ class BaseClient(CoreCommands):
             )
         self._check_same_process()
 
-        callback_id = self._get_callback_id()
-        fut = _get_new_future_instance()
-
-        self._register_future(callback_id, fut)
-
+        # Everything that can raise runs before the future is registered, so a
+        # command that fails here leaves no entry in `_pending_futures`.
         c_args, c_lengths, buffers = self._to_c_strings(args)
+        if route is None:
+            route_ptr, route_len, route_bytes = self._ffi.NULL, 0, None
+        else:
+            route_ptr, route_len, route_bytes = self._to_c_route_ptr_and_len(route)
 
         # Sample before reading the caller's context. A sampled command span uses
         # the active OTel span as its parent when one is available.
@@ -1211,33 +1212,21 @@ class BaseClient(CoreCommands):
             if allow_partial_results
             else self._lib.command
         )
+        callback_id = self._get_callback_id()
+        fut = _get_new_future_instance()
+        self._register_future(callback_id, fut)
         try:
-            if route is None:
-                command(
-                    self._core_client,
-                    callback_id,
-                    request_type,
-                    len(args),
-                    c_args,
-                    c_lengths,
-                    self._ffi.NULL,
-                    0,
-                    span,
-                )
-            else:
-                route_ptr, route_len, route_bytes = self._to_c_route_ptr_and_len(route)
-                command(
-                    self._core_client,
-                    callback_id,
-                    request_type,
-                    len(args),
-                    c_args,
-                    c_lengths,
-                    route_ptr,
-                    route_len,
-                    span,
-                )
-
+            command(
+                self._core_client,
+                callback_id,
+                request_type,
+                len(args),
+                c_args,
+                c_lengths,
+                route_ptr,
+                route_len,
+                span,
+            )
             return await fut
         finally:
             if span:
@@ -1259,29 +1248,28 @@ class BaseClient(CoreCommands):
             )
         self._check_same_process()
 
-        callback_id = self._get_callback_id()
-        fut = _get_new_future_instance()
-
-        self._register_future(callback_id, fut)
+        # Encoded before the future is registered; see `_execute_command`.
+        batch_info, batch_refs = convert_commands_to_c_batch_info(
+            self._ffi, commands, is_atomic
+        )
+        batch_options, opts_refs = create_c_batch_options(
+            self._ffi,
+            route,
+            retry_server_error=retry_server_error,
+            retry_connection_error=retry_connection_error,
+            timeout=timeout,
+        )
+        _refs = batch_refs + opts_refs  # noqa: F841  prevent GC
 
         span = 0
         if OpenTelemetry.is_tracing_enabled() and OpenTelemetry.should_sample():
             parent_ctx = OpenTelemetry._get_parent_span_context()
             span = _create_batch_span(self._ffi, self._lib, parent_ctx)
 
+        callback_id = self._get_callback_id()
+        fut = _get_new_future_instance()
+        self._register_future(callback_id, fut)
         try:
-            batch_info, batch_refs = convert_commands_to_c_batch_info(
-                self._ffi, commands, is_atomic
-            )
-            batch_options, opts_refs = create_c_batch_options(
-                self._ffi,
-                route,
-                retry_server_error=retry_server_error,
-                retry_connection_error=retry_connection_error,
-                timeout=timeout,
-            )
-            _refs = batch_refs + opts_refs  # noqa: F841  prevent GC
-
             self._lib.batch(
                 self._core_client,
                 callback_id,
@@ -1309,11 +1297,7 @@ class BaseClient(CoreCommands):
             )
         self._check_same_process()
 
-        callback_id = self._get_callback_id()
-        fut = _get_new_future_instance()
-
-        self._register_future(callback_id, fut)
-
+        # Encoded before the future is registered; see `_execute_command`.
         if keys is None:
             keys = []
         if args is None:
@@ -1336,6 +1320,9 @@ class BaseClient(CoreCommands):
                 self._ffi, self._lib, _EVALSHA_SPAN_NAME, parent_ctx
             )
 
+        callback_id = self._get_callback_id()
+        fut = _get_new_future_instance()
+        self._register_future(callback_id, fut)
         try:
             self._lib.invoke_script(
                 self._core_client,
@@ -1393,16 +1380,16 @@ class BaseClient(CoreCommands):
             raise ClosingError("Client is closed.")
         self._check_same_process()
 
-        callback_id = self._get_callback_id()
-        fut = _get_new_future_instance()
-
-        self._register_future(callback_id, fut)
-
+        # Encoded before the future is registered; see `_execute_command`.
         c_password = (
             self._ffi.new("char[]", password.encode(ENCODING))
             if password is not None
             else self._ffi.new("char[]", b"")
         )
+
+        callback_id = self._get_callback_id()
+        fut = _get_new_future_instance()
+        self._register_future(callback_id, fut)
 
         self._lib.update_connection_password(
             self._core_client,
@@ -1701,11 +1688,7 @@ class GlideClusterClient(BaseClient, ClusterCommands):
             )
         self._check_same_process()
 
-        callback_id = self._get_callback_id()
-        fut = _get_new_future_instance()
-
-        self._register_future(callback_id, fut)
-
+        # Encoded before the future is registered; see `_execute_command`.
         # Build scan args
         args = []
         if match is not None:
@@ -1730,6 +1713,9 @@ class GlideClusterClient(BaseClient, ClusterCommands):
             args_len_array = self._ffi.NULL
             arg_count = 0
 
+        callback_id = self._get_callback_id()
+        fut = _get_new_future_instance()
+        self._register_future(callback_id, fut)
         self._lib.request_cluster_scan(
             self._core_client,
             callback_id,
