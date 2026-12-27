@@ -571,7 +571,9 @@ impl GraphValue {
     /// Lists and maps are built with a loop over the open ones, not a call per
     /// level, as the decoder does: a sync client builds this on the caller's
     /// thread. A node's or an edge's properties call this again for each
-    /// value, which adds at most two calls, since a property holds no node.
+    /// value; a property holds no node, edge or path (the decoder refuses
+    /// one), so the chain of calls is bounded: at most a path, its node, and
+    /// one property value's loop.
     pub fn into_value(self) -> Value {
         // The innermost list or map being built, and the ones around it,
         // outermost first; the vector allocates only if lists and maps nest.
