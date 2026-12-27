@@ -60,8 +60,11 @@ pub fn decode_query_reply(reply: Value) -> RedisResult<GraphReply> {
 /// that sent `sent`'s hash (none: 0). With `schema_required`, for a query
 /// that sent `SCHEMA_HASH`, a reply without the schema element fails: it
 /// comes from a server older than FalkorDB 6.2.0, which ignores the argument. A reply that confirms that hash decodes
-/// with `sent`'s names. `store` gets the names to cache, before the rows are
-/// decoded, so a row that fails doesn't keep the old names.
+/// with `sent`'s names. `store` gets the names to cache when the reply
+/// carried them. A reply holding a server error fails and changes nothing, as
+/// the RFC says; a reply that fails only because this client can't decode a
+/// row (a point, say) still stores them, so the cache doesn't keep a stale
+/// hash.
 pub(crate) fn decode_reply(
     reply: Value,
     schema_required: bool,
@@ -79,18 +82,25 @@ pub(crate) fn decode_reply(
     {
         return Err(err.into());
     }
-    let names = match take_schema_element(&mut parts)? {
+    let (names, new) = match take_schema_element(&mut parts)? {
         Some(element) => {
             let (names, new) = resolve_names(element, sent)?;
-            if let Some(new) = new {
-                store(new);
-            }
-            Some(names)
+            (Some(names), new)
         }
         None if schema_required => return Err(decode_error(NO_SCHEMA_HASH.to_string())),
-        None => None,
+        None => (None, None),
     };
-    let names = names.as_deref();
+    let reply = decode_parts(parts, names.as_deref());
+    if let Some(new) = new
+        && !matches!(reply, Err(GraphError::Server(_)))
+    {
+        store(new);
+    }
+    reply
+}
+
+/// The header, rows and statistics of a reply whose schema element is gone.
+fn decode_parts(parts: Vec<Value>, names: Option<&SchemaNames>) -> GraphResult<GraphReply> {
     let len = parts.len();
     let mut parts = parts.into_iter();
     let reply = match (len, parts.next(), parts.next(), parts.next()) {
@@ -940,6 +950,18 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(stored.map(|names| names.hash()), Some(HASH));
+    }
+
+    #[test]
+    fn a_server_error_in_a_row_leaves_the_cache_alone() {
+        let mut stored = None;
+        let failure = redis::parse_redis_value(b"-ERR inner failure\r\n").unwrap();
+        let err = decode_reply(entity_reply(vec![failure]), true, None, |names| {
+            stored = Some(names)
+        })
+        .unwrap_err();
+        assert!(matches!(err, GraphError::Server(_)), "{err:?}");
+        assert!(stored.is_none());
     }
 
     #[test]
