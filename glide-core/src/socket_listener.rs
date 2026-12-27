@@ -10,7 +10,7 @@ use crate::command_request::{
     Batch, ClusterScan, Command, CommandRequest, Routes, SlotTypes, command, command_request,
 };
 use crate::connection_request::ConnectionRequest;
-use crate::errors::{RequestErrorType, error_message, error_type};
+use crate::errors::{RequestErrorType, error_log_message, error_message, error_type};
 use crate::otel_db_semantics::{
     set_db_attributes, set_db_batch_attributes, set_db_script_attributes,
 };
@@ -243,7 +243,7 @@ async fn write_result(
         }
         Err(ClientUsageError::Redis(err)) => {
             let error_message = error_message(&err);
-            log_warn("received error", error_message.as_str());
+            log_warn("received error", error_log_message(&err));
             log_debug("received error", format!("for callback {callback_index}"));
             if let Some(span) = otel_command_span {
                 span.set_status(GlideSpanStatus::Error((&error_message).into()));
