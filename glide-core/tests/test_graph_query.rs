@@ -2041,8 +2041,8 @@ mod schema_cache {
         });
     }
 
-    /// A raw \`GRAPH.QUERY\` (a custom command) goes out as written, with no
-    /// \`SCHEMA_HASH\`, returns the raw reply, and leaves the cache alone.
+    /// A raw `GRAPH.QUERY` (a custom command) goes out as written, with no
+    /// `SCHEMA_HASH`, returns the raw reply, and leaves the cache alone.
     #[test]
     fn a_raw_graph_query_sends_no_hash_and_keeps_its_reply() {
         let mock = primary();
