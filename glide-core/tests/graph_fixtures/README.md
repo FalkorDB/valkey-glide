@@ -1,14 +1,23 @@
 # Graph reply fixtures
 
-`query_plain_values.json` pins how FalkorDB's compact query replies decode, in
-glide-core and in every binding. glide-core's `tests/test_graph_query.rs` reads
-all of it; a binding's fixture test reads `cases` and `tagged_errors`. The tagged
-form itself is specified in `glide-core/src/graph/value.rs`.
+`query_plain_values.json` and `query_entities.json` pin how FalkorDB's compact
+query replies decode, in glide-core and in every binding. glide-core's
+`tests/test_graph_query.rs` reads all of both; a binding's fixture test reads
+their `cases` and `tagged_errors`. The tagged form itself is specified in
+`glide-core/src/graph/value.rs`.
+
+`query_entities.json` holds nodes, edges and paths. Its cases read the graph
+that its `setup` queries build, run in order on an empty graph, so their IDs
+and property-key order are fixed. Each `server_reply` ends with the schema
+element the server sends for `SCHEMA_HASH 0` (every name, RESP2's flat array),
+which the case decodes with.
 
 ## Top level
 
 - `format_version`: the tagged-form version these fixtures describe
   (`GRAPH_REPLY_FORMAT_VERSION`).
+- `setup` (`query_entities.json` only): queries to run in order with
+  `GRAPH.QUERY` on an empty graph before the cases.
 - `cases`: replies that decode.
 - `decode_errors`: server replies that glide-core fails to decode.
 - `tagged_errors`: tagged replies that a binding must fail to decode.
@@ -27,9 +36,11 @@ form itself is specified in `glide-core/src/graph/value.rs`.
 ## `cases`
 
 - `name`, `command` (`GRAPH.QUERY` or `GRAPH.RO_QUERY`) and `query`.
-- `server_reply`: the compact reply, captured from FalkorDB 6.2.1 under RESP2.
-  FalkorDB 6.4.0, the version CI runs, sends the same, and so does RESP3; the
-  server test checks both protocols against the running server.
+- `server_reply`: the compact reply, captured under RESP2 (plain values from
+  FalkorDB 6.2.1, entities from 6.4.0).
+  FalkorDB 6.4.0, the version CI runs, sends the same, and so does RESP3,
+  except the schema element, which it sends as a map; the server test checks
+  both protocols against the running server.
 - `tagged`: what glide-core returns the bindings for that reply.
 - `expected`: the decoded value every binding must produce:
   - `columns`: the column names.
@@ -39,6 +50,11 @@ form itself is specified in `glide-core/src/graph/value.rs`.
     both that and integers past 2^53. A non-finite double is
     `{"double": "inf"}` (or `"-inf"`, `"nan"`); no case has a map that looks
     like that. Maps compare without order (`tagged` pins the order).
+    A node is `{"node": {"id", "labels", "properties"}}`, an edge
+    `{"edge": {"id", "type", "source", "destination", "properties"}}` and a
+    path `{"path": {"nodes": [...], "edges": [...]}}`, its nodes and edges
+    without the `node` and `edge` wrappers; no case has a map with a single
+    `node`, `edge` or `path` key. Properties compare without order.
   - `statistics` (optional): only the keys listed are checked, by their names
     in the tagged form's statistics map.
 
@@ -63,7 +79,9 @@ server test compares replies without them.
   and review the diff.
 - When the server test reports "the server's reply changed", capture the new
   reply: run the case's `query` with `--compact` under RESP2 (for example
-  `redis-cli -p <port> GRAPH.QUERY g "<query>" --compact`), write it into
+  `redis-cli -p <port> GRAPH.QUERY g "<query>" --compact`; for
+  `query_entities.json`, run `setup` on an empty graph first and add
+  `SCHEMA_HASH 0` to the query), write it into
   `server_reply` as typed JSON, then bless. A server on x86-64 prints the NaN
   of `0.0/0.0` as `-nan`; the fixtures hold `"nan"`, and the server test
   compares the two as equal.

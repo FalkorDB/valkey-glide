@@ -926,6 +926,9 @@ mod tests {
         let mut paths: Vec<_> = entries
             .map(|entry| entry.unwrap().path())
             .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            // Nodes, edges and paths decode in this client from the next
+            // change on; core decodes them already.
+            .filter(|path| !path.ends_with("query_entities.json"))
             .collect();
         paths.sort();
         assert!(!paths.is_empty(), "no fixture files in {}", dir.display());

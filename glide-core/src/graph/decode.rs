@@ -2,9 +2,13 @@
 
 //! Decodes FalkorDB's compact query replies into [`GraphReply`].
 
+use std::sync::Arc;
+
 use super::error::{GraphError, GraphResult};
+use super::schema::{NameKind, SchemaNames, resolve_names, take_schema_element};
 use super::value::{
-    DUPLICATE_KEY, GraphMap, GraphReply, GraphStatistics, GraphString, GraphValue, tag,
+    DUPLICATE_KEY, GraphEdge, GraphMap, GraphNode, GraphPath, GraphReply, GraphStatistics,
+    GraphString, GraphValue, tag,
 };
 use redis::{RedisResult, Value};
 
@@ -34,8 +38,13 @@ fn array(value: Value, what: &str) -> GraphResult<Vec<Value>> {
 
 /// Decodes a compact `GRAPH.QUERY` or `GRAPH.RO_QUERY` reply:
 /// `[header, rows, statistics]`, or `[statistics]` when the query has no
-/// `RETURN` clause. String values keep the reply's buffers: they are checked
+/// `RETURN` clause, each followed by the schema element when the query sent
+/// `SCHEMA_HASH`. String values keep the reply's buffers: they are checked
 /// for UTF-8 in place, not copied.
+///
+/// Nodes, edges and paths decode with the names in the reply's schema
+/// element, so here only a reply that carries every name (or the hash 0 of
+/// a graph without names) decodes them.
 ///
 /// A server error in place of a header entry, a column name or type, a row, a
 /// cell, a tag, a value, a map key or a statistics line fails the call with
@@ -44,11 +53,18 @@ fn array(value: Value, what: &str) -> GraphResult<Vec<Value>> {
 /// Errors found here never quote the reply's content, which can hold user
 /// data: they name the row and column by position, and the value's type.
 pub fn decode_query_reply(reply: Value) -> RedisResult<GraphReply> {
-    decode_reply(reply).map_err(Into::into)
+    decode_reply(reply, None, |_| {}).map_err(Into::into)
 }
 
-/// [`decode_query_reply`], with the graph module's own error.
-pub(crate) fn decode_reply(reply: Value) -> GraphResult<GraphReply> {
+/// [`decode_query_reply`], with the graph module's own error, for a query
+/// that sent `sent`'s hash (none: 0). A reply that confirms that hash decodes
+/// with `sent`'s names. `store` gets the names to cache, before the rows are
+/// decoded, so a row that fails doesn't keep the old names.
+pub(crate) fn decode_reply(
+    reply: Value,
+    sent: Option<&Arc<SchemaNames>>,
+    store: impl FnOnce(Arc<SchemaNames>),
+) -> GraphResult<GraphReply> {
     let mut parts = array(reply, "the reply")?;
     // A run-time error arrives as the whole reply, so `send_command` has
     // already returned it; an error element inside the array is treated the
@@ -60,21 +76,35 @@ pub(crate) fn decode_reply(reply: Value) -> GraphResult<GraphReply> {
     {
         return Err(err.into());
     }
+    let names = match take_schema_element(&mut parts)? {
+        Some(element) => {
+            let (names, new) = resolve_names(element, sent)?;
+            if let Some(new) = new {
+                store(new);
+            }
+            Some(names)
+        }
+        None => None,
+    };
+    let names = names.as_deref();
     let len = parts.len();
     let mut parts = parts.into_iter();
-    match (len, parts.next(), parts.next(), parts.next()) {
-        (1, Some(stats), None, None) => Ok(GraphReply::new(
-            Vec::new(),
-            Vec::new(),
-            decode_statistics(stats)?,
-        )),
+    let reply = match (len, parts.next(), parts.next(), parts.next()) {
+        (1, Some(stats), None, None) => {
+            GraphReply::new(Vec::new(), Vec::new(), decode_statistics(stats)?)
+        }
         (3, Some(header), Some(rows), Some(stats)) => {
             let columns = decode_header(header)?;
-            let rows = decode_rows(rows, columns.len())?;
-            Ok(GraphReply::new(columns, rows, decode_statistics(stats)?))
+            let rows = decode_rows(rows, columns.len(), names)?;
+            GraphReply::new(columns, rows, decode_statistics(stats)?)
         }
-        _ => Err(decode_error(format!("expected 1 or 3 elements, got {len}"))),
-    }
+        _ => {
+            return Err(decode_error(format!(
+                "expected 1 or 3 elements before the schema, got {len}"
+            )));
+        }
+    };
+    Ok(reply)
 }
 
 fn decode_header(header: Value) -> GraphResult<Vec<String>> {
@@ -108,16 +138,25 @@ fn decode_header(header: Value) -> GraphResult<Vec<String>> {
         .collect()
 }
 
-fn decode_rows(rows: Value, columns: usize) -> GraphResult<Vec<Vec<GraphValue>>> {
+fn decode_rows(
+    rows: Value,
+    columns: usize,
+    names: Option<&SchemaNames>,
+) -> GraphResult<Vec<Vec<GraphValue>>> {
     array(rows, "the rows")?
         .into_iter()
         .enumerate()
-        .map(|(i, row)| decode_row(row, i + 1, columns))
+        .map(|(i, row)| decode_row(row, i + 1, columns, names))
         .collect()
 }
 
 /// Decodes row number `row` (from 1).
-fn decode_row(row_value: Value, row: usize, columns: usize) -> GraphResult<Vec<GraphValue>> {
+fn decode_row(
+    row_value: Value,
+    row: usize,
+    columns: usize,
+    names: Option<&SchemaNames>,
+) -> GraphResult<Vec<GraphValue>> {
     let cells = match row_value {
         Value::Array(cells) => cells,
         Value::ServerError(err) => return Err(err.into()),
@@ -137,7 +176,7 @@ fn decode_row(row_value: Value, row: usize, columns: usize) -> GraphResult<Vec<G
     cells
         .into_iter()
         .enumerate()
-        .map(|(i, cell)| decode_cell(cell, 0, Position { row, column: i + 1 }))
+        .map(|(i, cell)| decode_cell(cell, 0, Position { row, column: i + 1 }, names))
         .collect()
 }
 
@@ -161,11 +200,14 @@ impl Position {
 
 /// Decodes one `[tag, payload]` cell at `at`; nested cells share its position.
 /// A payload error names the tag. A server error in the cell's place fails the
-/// call with that error, as a whole-reply error does.
-fn decode_cell(cell: Value, depth: usize, at: Position) -> GraphResult<GraphValue> {
-    if depth > MAX_DEPTH {
-        return Err(at.error(format_args!("a value nests deeper than {MAX_DEPTH} levels")));
-    }
+/// call with that error, as a whole-reply error does. `names` names the IDs
+/// in nodes and edges.
+fn decode_cell(
+    cell: Value,
+    depth: usize,
+    at: Position,
+    names: Option<&SchemaNames>,
+) -> GraphResult<GraphValue> {
     let [tag, payload]: [Value; 2] = match cell {
         Value::Array(pair) => pair.try_into().map_err(|pair: Vec<Value>| {
             at.error(format_args!(
@@ -181,6 +223,21 @@ fn decode_cell(cell: Value, depth: usize, at: Position) -> GraphResult<GraphValu
             )));
         }
     };
+    decode_tagged(tag, payload, depth, at, names)
+}
+
+/// Decodes a value given as its tag and payload: a cell's two elements, or a
+/// property's last two.
+fn decode_tagged(
+    tag: Value,
+    payload: Value,
+    depth: usize,
+    at: Position,
+    names: Option<&SchemaNames>,
+) -> GraphResult<GraphValue> {
+    if depth > MAX_DEPTH {
+        return Err(at.error(format_args!("a value nests deeper than {MAX_DEPTH} levels")));
+    }
     let tag = match tag {
         Value::Int(tag) => tag,
         Value::ServerError(err) => return Err(err.into()),
@@ -225,12 +282,15 @@ fn decode_cell(cell: Value, depth: usize, at: Position) -> GraphResult<GraphValu
         tag::LIST => match payload {
             Value::Array(items) => items
                 .into_iter()
-                .map(|item| decode_cell(item, depth + 1, at))
+                .map(|item| decode_cell(item, depth + 1, at, names))
                 .collect::<Result<_, _>>()
                 .map(GraphValue::List),
             other => Err(here(expected("a list", &other))),
         },
-        tag::MAP => decode_map(payload, depth, at, here),
+        tag::MAP => decode_map(payload, depth, at, names, &here),
+        tag::NODE => decode_node(payload, depth, at, names, &here).map(GraphValue::Node),
+        tag::EDGE => decode_edge(payload, depth, at, names, &here).map(GraphValue::Edge),
+        tag::PATH => decode_path(payload, depth, at, names, &here).map(GraphValue::Path),
         _ => Err(at.error(match unsupported_tag_name(tag) {
             Some(name) => format!(
                 "graph value type {name} (tag {tag}) is not supported by this client version"
@@ -249,14 +309,15 @@ fn decode_map(
     payload: Value,
     depth: usize,
     at: Position,
-    here: impl Fn(String) -> GraphError,
+    names: Option<&SchemaNames>,
+    here: Here<'_>,
 ) -> GraphResult<GraphValue> {
     let entry = |(key, cell): (Value, Value)| -> GraphResult<(String, GraphValue)> {
         let key = match key {
             Value::ServerError(err) => return Err(err.into()),
             key => text(key).map_err(|m| here(format!("map key: {m}")))?,
         };
-        Ok((key, decode_cell(cell, depth + 1, at)?))
+        Ok((key, decode_cell(cell, depth + 1, at, names)?))
     };
     let entries: Vec<(String, GraphValue)> = match payload {
         Value::Array(flat) => {
@@ -279,6 +340,181 @@ fn decode_map(
     GraphMap::new(entries)
         .map(GraphValue::Map)
         .map_err(|_| here(DUPLICATE_KEY.to_string()))
+}
+
+/// The error builder of the cell being decoded, which names its tag. Called
+/// only on errors, so dynamic dispatch costs nothing on the way through.
+type Here<'a> = &'a dyn Fn(String) -> GraphError;
+
+/// A node: `[id, [label IDs], properties]`.
+fn decode_node(
+    payload: Value,
+    depth: usize,
+    at: Position,
+    names: Option<&SchemaNames>,
+    here: Here,
+) -> GraphResult<GraphNode> {
+    let [id, labels, properties] = fixed(payload, "[id, labels, properties]", here)?;
+    let names = need_names(names, here)?;
+    let id = integer(id, "the ID", here)?;
+    let labels = array_of(labels, "the labels", here)?
+        .into_iter()
+        .map(|label| name(names, NameKind::Label, label, here))
+        .collect::<GraphResult<_>>()?;
+    let properties = decode_properties(properties, depth, at, names, here)?;
+    Ok(GraphNode::new(id, labels, properties))
+}
+
+/// An edge: `[id, type ID, source ID, destination ID, properties]`.
+fn decode_edge(
+    payload: Value,
+    depth: usize,
+    at: Position,
+    names: Option<&SchemaNames>,
+    here: Here,
+) -> GraphResult<GraphEdge> {
+    let [id, relationship_type, source, destination, properties] =
+        fixed(payload, "[id, type, source, destination, properties]", here)?;
+    let names = need_names(names, here)?;
+    Ok(GraphEdge::new(
+        integer(id, "the ID", here)?,
+        name(names, NameKind::RelationshipType, relationship_type, here)?,
+        integer(source, "the source", here)?,
+        integer(destination, "the destination", here)?,
+        decode_properties(properties, depth, at, names, here)?,
+    ))
+}
+
+/// A path: `[[6, [node cells]], [6, [edge cells]]]`, two compact lists, with
+/// one edge fewer than nodes, edge `i` joining nodes `i` and `i + 1` in either
+/// direction (a path can follow an edge backwards).
+fn decode_path(
+    payload: Value,
+    depth: usize,
+    at: Position,
+    names: Option<&SchemaNames>,
+    here: Here,
+) -> GraphResult<GraphPath> {
+    let [nodes, edges] = fixed(payload, "[nodes, edges]", here)?;
+    // The entities sit two levels down: in a list, in the path.
+    let depth = depth + 2;
+    let nodes = path_list(nodes, "nodes", tag::NODE, here, |node| {
+        decode_node(node, depth, at, names, here)
+    })?;
+    let edges = path_list(edges, "edges", tag::EDGE, here, |edge| {
+        decode_edge(edge, depth, at, names, here)
+    })?;
+    if nodes.len() != edges.len() + 1 {
+        return Err(here(format!(
+            "a path has {} nodes and {} edges; it needs one node more than edges",
+            nodes.len(),
+            edges.len()
+        )));
+    }
+    for (i, edge) in edges.iter().enumerate() {
+        let ends = (edge.source(), edge.destination());
+        let (a, b) = (nodes[i].id(), nodes[i + 1].id());
+        if ends != (a, b) && ends != (b, a) {
+            return Err(here(format!(
+                "edge {} of the path doesn't join its nodes {} and {}",
+                i + 1,
+                i + 1,
+                i + 2
+            )));
+        }
+    }
+    Ok(GraphPath::new(nodes, edges))
+}
+
+/// A path's nodes or edges: a compact list, `[6, [[want, payload], …]]`, each
+/// payload decoded straight into its type.
+fn path_list<T>(
+    list: Value,
+    what: &str,
+    want: i64,
+    here: Here,
+    mut decode: impl FnMut(Value) -> GraphResult<T>,
+) -> GraphResult<Vec<T>> {
+    let [list_tag, items] = fixed(list, &format!("the {what} as a [tag, list] cell"), here)?;
+    if integer(list_tag, "a list's tag", here)? != tag::LIST {
+        return Err(here(format!("expected the {what} to be a list")));
+    }
+    let items = array_of(items, &format!("the {what}"), here)?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let [item_tag, payload] = fixed(item, "a [tag, payload] cell", here)?;
+        if integer(item_tag, "a tag", here)? != want {
+            return Err(here(format!("expected only {what} in the {what}")));
+        }
+        out.push(decode(payload)?);
+    }
+    Ok(out)
+}
+
+/// Properties: `[[key ID, tag, payload], …]`, with unique keys (a [`GraphMap`]).
+fn decode_properties(
+    properties: Value,
+    depth: usize,
+    at: Position,
+    names: &SchemaNames,
+    here: Here,
+) -> GraphResult<GraphMap> {
+    let properties = array_of(properties, "the properties", here)?
+        .into_iter()
+        .map(|property| {
+            let [key, tag, payload] = fixed(property, "a [key, type, value] property", here)?;
+            let key = name(names, NameKind::PropertyKey, key, here)?;
+            Ok((
+                key,
+                decode_tagged(tag, payload, depth + 1, at, Some(names))?,
+            ))
+        })
+        .collect::<GraphResult<Vec<_>>>()?;
+    GraphMap::new(properties).map_err(|_| here("a property key appears twice".to_string()))
+}
+
+/// `payload` as exactly `N` values, described as `what`.
+fn fixed<const N: usize>(payload: Value, what: &str, here: Here) -> GraphResult<[Value; N]> {
+    let items = array_of(payload, what, here)?;
+    let len = items.len();
+    items
+        .try_into()
+        .map_err(|_| here(format!("expected {what}, got {len} elements")))
+}
+
+/// An array's items; a server error in its place is that error.
+fn array_of(value: Value, what: &str, here: Here) -> GraphResult<Vec<Value>> {
+    match value {
+        Value::Array(items) => Ok(items),
+        Value::ServerError(err) => Err(err.into()),
+        other => Err(here(format!("{what}: {}", expected("an array", &other)))),
+    }
+}
+
+fn integer(value: Value, what: &str, here: Here) -> GraphResult<i64> {
+    match value {
+        Value::Int(i) => Ok(i),
+        Value::ServerError(err) => Err(err.into()),
+        other => Err(here(format!("{what}: {}", expected("an integer", &other)))),
+    }
+}
+
+/// The name an ID refers to.
+fn name(names: &SchemaNames, kind: NameKind, id: Value, here: Here) -> GraphResult<String> {
+    let id = integer(id, "a name ID", here)?;
+    names.name(kind, id).map(str::to_owned).map_err(here)
+}
+
+/// The reply's names, which a node or an edge needs. A reply without a
+/// schema element has none: its query was sent without `SCHEMA_HASH`.
+fn need_names<'a>(names: Option<&'a SchemaNames>, here: Here) -> GraphResult<&'a SchemaNames> {
+    names.ok_or_else(|| {
+        here(
+            "the reply has no graph schema to name the node's or edge's IDs by \
+             (FalkorDB 6.2 or later sends one)"
+                .to_string(),
+        )
+    })
 }
 
 /// The statistics lines. A line that isn't valid UTF-8 is kept with its
@@ -314,7 +550,7 @@ fn graph_string(value: Value) -> Result<GraphString, String> {
 }
 
 /// A string payload as an owned `String`, for column names and map keys.
-fn text(value: Value) -> Result<String, String> {
+pub(super) fn text(value: Value) -> Result<String, String> {
     match value {
         Value::SimpleString(s) => Ok(s),
         Value::VerbatimString { text, .. } => Ok(text),
@@ -332,17 +568,23 @@ fn borrowed_text(value: &Value) -> Result<&str, String> {
     }
 }
 
-fn expected(what: &str, got: &Value) -> String {
+pub(super) fn expected(what: &str, got: &Value) -> String {
     format!("expected {what}, got {}", kind(got))
+}
+
+/// Whether `value` is the string `text`, with no allocation either way.
+pub(super) fn is_text(value: &Value, text: &[u8]) -> bool {
+    match value {
+        Value::BulkString(bytes) => bytes.as_ref() == text,
+        Value::SimpleString(s) | Value::VerbatimString { text: s, .. } => s.as_bytes() == text,
+        _ => false,
+    }
 }
 
 /// The name of a value type FalkorDB sends that this version doesn't decode
 /// yet, or `None` for a tag that isn't one.
 fn unsupported_tag_name(tag: i64) -> Option<&'static str> {
     Some(match tag {
-        tag::EDGE => "edge",
-        tag::NODE => "node",
-        tag::PATH => "path",
         tag::POINT => "point",
         tag::VECTOR_F32 => "vector_f32",
         tag::DATETIME => "datetime",
@@ -379,12 +621,16 @@ fn kind(value: &Value) -> &'static str {
 mod tests {
     use super::*;
     use redis::ErrorKind;
+    use std::sync::Arc;
 
     fn bulk(s: &str) -> Value {
         Value::BulkString(s.as_bytes().to_vec().into())
     }
     fn map(entries: Vec<(String, GraphValue)>) -> GraphValue {
-        GraphValue::Map(GraphMap::new(entries).unwrap())
+        GraphValue::Map(props(entries))
+    }
+    fn props(entries: Vec<(String, GraphValue)>) -> GraphMap {
+        GraphMap::new(entries).unwrap()
     }
 
     fn cell(tag: i64, payload: Value) -> Value {
@@ -541,25 +787,478 @@ mod tests {
         assert!(got.rows().is_empty());
     }
 
+    /// FalkorDB 6.4's schema element under RESP2, with every name: labels
+    /// `A B C`, type `R`, keys `x y w`.
+    fn schema_element() -> Value {
+        Value::Array(vec![
+            bulk("hash"),
+            Value::Int(HASH),
+            bulk("labels"),
+            Value::Array(vec![bulk("A"), bulk("B"), bulk("C")]),
+            bulk("relationshipTypes"),
+            Value::Array(vec![bulk("R")]),
+            bulk("propertyKeys"),
+            Value::Array(vec![bulk("x"), bulk("y"), bulk("w")]),
+        ])
+    }
+    const HASH: i64 = -2547738629620977096;
+
+    /// `reply` with a schema element appended.
+    fn with_schema(reply: Value, element: Value) -> Value {
+        let Value::Array(mut parts) = reply else {
+            panic!("a reply")
+        };
+        parts.push(element);
+        Value::Array(parts)
+    }
+
+    fn entity_reply(cells: Vec<Value>) -> Value {
+        let names: Vec<String> = (1..=cells.len()).map(|i| format!("c{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        with_schema(reply(&names, vec![cells]), schema_element())
+    }
+
+    fn node_a() -> Value {
+        // (:A {x: 1}), node 0.
+        cell(
+            8,
+            Value::Array(vec![
+                Value::Int(0),
+                Value::Array(vec![Value::Int(0)]),
+                Value::Array(vec![Value::Array(vec![
+                    Value::Int(0),
+                    Value::Int(3),
+                    Value::Int(1),
+                ])]),
+            ]),
+        )
+    }
+    fn node_bc() -> Value {
+        // (:B:C {y: 's'}), node 1.
+        cell(
+            8,
+            Value::Array(vec![
+                Value::Int(1),
+                Value::Array(vec![Value::Int(1), Value::Int(2)]),
+                Value::Array(vec![Value::Array(vec![
+                    Value::Int(1),
+                    Value::Int(2),
+                    bulk("s"),
+                ])]),
+            ]),
+        )
+    }
+    fn edge_r() -> Value {
+        // [:R {w: 2}], edge 0 from node 0 to node 1.
+        cell(
+            7,
+            Value::Array(vec![
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(1),
+                Value::Array(vec![Value::Array(vec![
+                    Value::Int(2),
+                    Value::Int(3),
+                    Value::Int(2),
+                ])]),
+            ]),
+        )
+    }
+    fn path(nodes: Vec<Value>, edges: Vec<Value>) -> Value {
+        cell(
+            9,
+            Value::Array(vec![
+                cell(6, Value::Array(nodes)),
+                cell(6, Value::Array(edges)),
+            ]),
+        )
+    }
+
+    fn want_a() -> GraphNode {
+        GraphNode::new(
+            0,
+            vec!["A".into()],
+            props(vec![("x".into(), GraphValue::Integer(1))]),
+        )
+    }
+    fn want_bc() -> GraphNode {
+        GraphNode::new(
+            1,
+            vec!["B".into(), "C".into()],
+            props(vec![("y".into(), GraphValue::String("s".into()))]),
+        )
+    }
+    fn want_r() -> GraphEdge {
+        GraphEdge::new(
+            0,
+            "R".into(),
+            0,
+            1,
+            props(vec![("w".into(), GraphValue::Integer(2))]),
+        )
+    }
+
+    /// [`decode_reply`] with what it stores, ignored on an error.
+    fn decode_storing(
+        reply: Value,
+        sent: Option<&Arc<SchemaNames>>,
+    ) -> GraphResult<(GraphReply, Option<Arc<SchemaNames>>)> {
+        let mut stored = None;
+        let got = decode_reply(reply, sent, |names| stored = Some(names))?;
+        Ok((got, stored))
+    }
+
     #[test]
-    fn an_entity_names_the_column_and_the_tag() {
-        let err = decode_query_reply(reply(
-            &["a"],
-            vec![vec![cell(
+    fn a_path_follows_an_edge_either_way() {
+        // MATCH p = (:B)<-[:R]-(:A): node B first, the edge from A to B.
+        let (got, _) = decode_storing(
+            entity_reply(vec![path(vec![node_bc(), node_a()], vec![edge_r()])]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            got.rows()[0],
+            vec![GraphValue::Path(GraphPath::new(
+                vec![want_bc(), want_a()],
+                vec![want_r()]
+            ))]
+        );
+    }
+
+    #[test]
+    fn a_reply_stores_its_names_even_when_a_row_fails() {
+        let mut stored = None;
+        let point = cell(11, Value::Array(vec![bulk("1"), bulk("2")]));
+        decode_reply(entity_reply(vec![point]), None, |names| {
+            stored = Some(names)
+        })
+        .unwrap_err();
+        assert_eq!(stored.map(|names| names.hash()), Some(HASH));
+    }
+
+    #[test]
+    fn nodes_edges_and_paths_decode_with_the_replys_names() {
+        // MATCH p = (a)-[r]->(b) RETURN a, r, p, as FalkorDB 6.4 sends it
+        // under RESP2 for CREATE (:A {x: 1})-[:R {w: 2}]->(:B:C {y: 's'}).
+        let (got, store) = decode_storing(
+            entity_reply(vec![
+                node_a(),
+                edge_r(),
+                path(vec![node_a(), node_bc()], vec![edge_r()]),
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            got.rows()[0],
+            vec![
+                GraphValue::Node(want_a()),
+                GraphValue::Edge(want_r()),
+                GraphValue::Path(GraphPath::new(vec![want_a(), want_bc()], vec![want_r()])),
+            ]
+        );
+        // The names the reply carried, for the cache.
+        assert_eq!(store.map(|names| names.hash()), Some(HASH));
+    }
+
+    #[test]
+    fn a_reply_without_rows_still_gives_its_names() {
+        let (got, store) =
+            decode_storing(Value::Array(vec![stats(), schema_element()]), None).unwrap();
+        assert!(got.rows().is_empty());
+        assert_eq!(store.map(|names| names.hash()), Some(HASH));
+    }
+
+    #[test]
+    fn a_hash_alone_decodes_with_the_names_sent() {
+        let sent = Arc::new(SchemaNames::for_tests(
+            HASH,
+            &["A", "B", "C"],
+            &["R"],
+            &["x", "y", "w"],
+        ));
+        let hash_only = Value::Array(vec![bulk("hash"), Value::Int(HASH)]);
+        let (got, store) = decode_storing(
+            with_schema(reply(&["a"], vec![vec![node_bc()]]), hash_only),
+            Some(&sent),
+        )
+        .unwrap();
+        assert_eq!(got.rows()[0], vec![GraphValue::Node(want_bc())]);
+        assert!(store.is_none(), "nothing new to cache");
+    }
+
+    #[test]
+    fn a_graph_without_names_decodes_a_node_without_labels_or_properties() {
+        let empty = Value::Map(vec![(bulk("hash"), Value::Int(0))]);
+        let node = cell(
+            8,
+            Value::Array(vec![
+                Value::Int(3),
+                Value::Array(vec![]),
+                Value::Array(vec![]),
+            ]),
+        );
+        let (got, _) =
+            decode_storing(with_schema(reply(&["n"], vec![vec![node]]), empty), None).unwrap();
+        assert_eq!(
+            got.rows()[0],
+            vec![GraphValue::Node(GraphNode::new(
+                3,
+                vec![],
+                GraphMap::default()
+            ))]
+        );
+    }
+
+    #[test]
+    fn property_values_keep_their_types_and_nest() {
+        // {x: [1, {y: null}]}
+        let node = cell(
+            8,
+            Value::Array(vec![
+                Value::Int(0),
+                Value::Array(vec![]),
+                Value::Array(vec![Value::Array(vec![
+                    Value::Int(0),
+                    Value::Int(6),
+                    Value::Array(vec![
+                        cell(3, Value::Int(1)),
+                        cell(10, Value::Array(vec![bulk("y"), cell(1, Value::Nil)])),
+                    ]),
+                ])]),
+            ]),
+        );
+        let got = decode_query_reply(entity_reply(vec![node])).unwrap();
+        assert_eq!(
+            got.rows()[0],
+            vec![GraphValue::Node(GraphNode::new(
+                0,
+                vec![],
+                props(vec![(
+                    "x".into(),
+                    GraphValue::List(vec![
+                        GraphValue::Integer(1),
+                        map(vec![("y".into(), GraphValue::Null)]),
+                    ])
+                )])
+            ))]
+        );
+    }
+
+    #[test]
+    fn malformed_entities_are_errors_that_name_the_position_and_the_problem() {
+        let node =
+            |id: Value, labels: Value, props: Value| cell(8, Value::Array(vec![id, labels, props]));
+        let none = || Value::Array(vec![]);
+        let prop = |key: i64| {
+            Value::Array(vec![Value::Array(vec![
+                Value::Int(key),
+                Value::Int(3),
+                Value::Int(1),
+            ])])
+        };
+        let edge = |kind: i64| {
+            cell(
+                7,
+                Value::Array(vec![
+                    Value::Int(0),
+                    Value::Int(kind),
+                    Value::Int(0),
+                    Value::Int(1),
+                    none(),
+                ]),
+            )
+        };
+        for (bad, problem) in [
+            (
+                cell(8, Value::Int(1)),
+                "tag 8: [id, labels, properties]: expected an array",
+            ),
+            (
+                cell(8, Value::Array(vec![Value::Int(0), none()])),
+                "tag 8: expected [id, labels, properties], got 2 elements",
+            ),
+            (
+                node(bulk("0"), none(), none()),
+                "tag 8: the ID: expected an integer",
+            ),
+            (node(Value::Int(0), Value::Int(1), none()), "the labels"),
+            (
+                node(Value::Int(0), Value::Array(vec![Value::Int(3)]), none()),
+                "label ID 3 is not among the graph's 3 label names",
+            ),
+            (
+                node(Value::Int(0), none(), prop(3)),
+                "property key ID 3 is not among the graph's 3 property key names",
+            ),
+            (
+                node(
+                    Value::Int(0),
+                    none(),
+                    Value::Array(vec![Value::Array(vec![Value::Int(0), Value::Int(3)])]),
+                ),
+                "a [key, type, value] property, got 2 elements",
+            ),
+            (
+                node(
+                    Value::Int(0),
+                    none(),
+                    Value::Array(vec![
+                        Value::Array(vec![Value::Int(0), Value::Int(3), Value::Int(1)]),
+                        Value::Array(vec![Value::Int(0), Value::Int(3), Value::Int(2)]),
+                    ]),
+                ),
+                "a property key appears twice",
+            ),
+            (
+                node(
+                    Value::Int(0),
+                    none(),
+                    Value::Array(vec![Value::Array(vec![
+                        Value::Int(0),
+                        Value::Int(3),
+                        bulk("1"),
+                    ])]),
+                ),
+                "tag 3: expected an integer",
+            ),
+            (edge(1), "relationship type ID 1 is not among the graph's 1"),
+            (
+                cell(7, Value::Array(vec![Value::Int(0)])),
+                "tag 7: expected [id, type, source, destination, properties], got 1 elements",
+            ),
+            (
+                path(vec![node_a(), node_bc()], vec![]),
+                "a path has 2 nodes and 0 edges",
+            ),
+            (path(vec![], vec![]), "a path has 0 nodes and 0 edges"),
+            (
+                path(vec![edge_r()], vec![]),
+                "expected only nodes in the nodes",
+            ),
+            (
+                path(vec![node_a(), node_bc()], vec![node_a()]),
+                "expected only edges in the edges",
+            ),
+            (
+                cell(9, Value::Array(vec![none(), cell(6, none())])),
+                "expected the nodes as a [tag, list] cell, got 0 elements",
+            ),
+            (
+                cell(
+                    9,
+                    Value::Array(vec![cell(3, Value::Int(1)), cell(6, none())]),
+                ),
+                "expected the nodes to be a list",
+            ),
+            (
+                // Edge R joins nodes 0 and 1; here they are 0 and 0.
+                path(vec![node_a(), node_a()], vec![edge_r()]),
+                "edge 1 of the path doesn't join its nodes 1 and 2",
+            ),
+        ] {
+            let err = decode_query_reply(entity_reply(vec![bad.clone()]))
+                .expect_err(&format!("{bad:?} must fail"));
+            assert_eq!(err.kind(), ErrorKind::TypeError, "{bad:?}");
+            let text = err.to_string();
+            assert!(text.contains("row 1, column 1"), "{text}");
+            assert!(text.contains(problem), "{problem:?} in {text}");
+        }
+    }
+
+    #[test]
+    fn an_entity_without_a_schema_element_is_an_error() {
+        // A reply to a query sent without SCHEMA_HASH.
+        let err = decode_query_reply(reply(&["a"], vec![vec![node_a()]])).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("row 1, column 1"), "{text}");
+        assert!(
+            text.contains("tag 8: the reply has no graph schema"),
+            "{text}"
+        );
+        assert!(text.contains("ran on the server"), "{text}");
+    }
+
+    #[test]
+    fn a_server_error_inside_an_entity_fails_the_call_with_that_error() {
+        for bad in [
+            cell(8, server_error()),
+            cell(
+                8,
+                Value::Array(vec![
+                    server_error(),
+                    Value::Array(vec![]),
+                    Value::Array(vec![]),
+                ]),
+            ),
+            cell(
+                8,
+                Value::Array(vec![
+                    Value::Int(0),
+                    Value::Array(vec![server_error()]),
+                    Value::Array(vec![]),
+                ]),
+            ),
+            cell(
                 8,
                 Value::Array(vec![
                     Value::Int(0),
                     Value::Array(vec![]),
+                    Value::Array(vec![server_error()]),
+                ]),
+            ),
+            cell(
+                7,
+                Value::Array(vec![
+                    Value::Int(0),
+                    Value::Int(0),
+                    server_error(),
+                    Value::Int(1),
                     Value::Array(vec![]),
                 ]),
-            )]],
+            ),
+            path(vec![server_error()], vec![]),
+        ] {
+            let err = decode_query_reply(entity_reply(vec![bad.clone()])).unwrap_err();
+            assert!(err.is_server_reply(), "{bad:?}: {err}");
+        }
+        let err = decode_query_reply(with_schema(
+            reply(&["a"], vec![]),
+            Value::Map(vec![(bulk("hash"), server_error())]),
         ))
         .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::TypeError);
-        let text = err.to_string();
-        assert!(text.contains("row 1, column 1"), "{text}");
-        assert!(text.contains("node (tag 8)"), "{text}");
-        assert!(text.contains("ran on the server"), "{text}");
+        assert!(err.is_server_reply(), "{err}");
+    }
+
+    #[test]
+    fn entity_errors_never_quote_names_or_values() {
+        let secret = "s3cr3t";
+        let element = Value::Array(vec![
+            bulk("hash"),
+            Value::Int(1),
+            bulk("labels"),
+            Value::Array(vec![bulk(secret)]),
+            bulk("relationshipTypes"),
+            Value::Array(vec![bulk(secret)]),
+            bulk("propertyKeys"),
+            Value::Array(vec![bulk(secret)]),
+        ]);
+        let node = cell(
+            8,
+            Value::Array(vec![
+                Value::Int(0),
+                Value::Array(vec![Value::Int(0)]),
+                Value::Array(vec![Value::Array(vec![
+                    Value::Int(0),
+                    Value::Int(3),
+                    bulk(secret),
+                ])]),
+            ]),
+        );
+        let err =
+            decode_query_reply(with_schema(reply(&["n"], vec![vec![node]]), element)).unwrap_err();
+        assert!(!err.to_string().contains(secret), "{err}");
     }
 
     #[test]
@@ -733,9 +1432,6 @@ mod tests {
     #[test]
     fn every_unsupported_tag_is_named_and_others_are_unknown() {
         for (tag, name) in [
-            (7, "edge"),
-            (8, "node"),
-            (9, "path"),
             (11, "point"),
             (12, "vector_f32"),
             (13, "datetime"),

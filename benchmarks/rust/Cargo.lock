@@ -1086,6 +1086,7 @@ dependencies = [
  "glide-telemetry",
  "http",
  "libc",
+ "lru",
  "lz4",
  "nanoid",
  "num_cpus",
