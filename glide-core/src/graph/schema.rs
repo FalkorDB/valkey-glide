@@ -133,19 +133,25 @@ pub(crate) enum ReplySchema {
 }
 
 /// Removes and parses the schema element, the reply's last element when the
-/// query sent `SCHEMA_HASH`: a map under RESP3, a flat `[key, value, …]`
-/// array under RESP2, which FalkorDB starts with `hash`. Keys it doesn't
-/// know are skipped. Returns `None`, leaving `parts` as it was, when the last
-/// element isn't one: a reply to a query sent without `SCHEMA_HASH`, whose
-/// statistics are an array of `name: value` lines, never the word `hash`.
+/// query sent `SCHEMA_HASH`: a map with a `hash` key under RESP3, a flat
+/// `[key, value, …]` array under RESP2, which FalkorDB starts with `hash` and
+/// its integer. Keys it doesn't know are skipped. Returns `None`, leaving
+/// `parts` as it was, when the last element isn't one: a reply from a server
+/// that ignores `SCHEMA_HASH`, or to a query sent without it, whose
+/// statistics are an array of `name: value` lines. The detection and the
+/// rules below are falkordb-rs's (`graph_schema/schema_hash.rs`), as are
+/// most of the tests.
 pub(crate) fn take_schema_element(parts: &mut Vec<Value>) -> GraphResult<Option<ReplySchema>> {
     let pairs: Vec<(Value, Value)> = match parts.last() {
-        Some(Value::Map(_)) => match parts.pop() {
-            Some(Value::Map(pairs)) => pairs,
-            _ => unreachable!("the last element is a map"),
-        },
+        Some(Value::Map(pairs)) if pairs.iter().any(|(key, _)| is_text(key, b"hash")) => {
+            match parts.pop() {
+                Some(Value::Map(pairs)) => pairs,
+                _ => unreachable!("the last element is a map"),
+            }
+        }
         Some(Value::Array(flat))
-            if flat.len() % 2 == 0 && flat.first().is_some_and(|key| is_text(key, b"hash")) =>
+            if flat.len() % 2 == 0
+                && matches!(flat.as_slice(), [key, Value::Int(_), ..] if is_text(key, b"hash")) =>
         {
             let Some(Value::Array(flat)) = parts.pop() else {
                 unreachable!("the last element is an array")
@@ -183,6 +189,8 @@ pub(crate) fn take_schema_element(parts: &mut Vec<Value>) -> GraphResult<Option<
         };
         lists[slot] = Some(names(value)?);
     }
+    // The detection above found the `hash` key, so this can't fail; an error
+    // rather than a panic, should that change.
     let hash = hash.ok_or_else(|| schema_error("no hash".to_string()))?;
     Ok(Some(match lists {
         [None, None, None] => ReplySchema::Hash(hash),
@@ -413,18 +421,54 @@ mod tests {
     }
 
     #[test]
-    fn statistics_last_are_not_taken_for_an_element() {
+    fn replies_without_an_element_are_left_alone() {
+        // Every shape a server that ignores SCHEMA_HASH sends, including
+        // `[header, stats]`, which has as many elements as `[stats, element]`.
+        let header = strings(&["n"]);
+        for reply in [
+            vec![stats()],
+            vec![header.clone(), stats()],
+            vec![header, Value::Array(vec![]), stats()],
+            vec![],
+        ] {
+            let mut parts = reply.clone();
+            assert_eq!(take_schema_element(&mut parts).unwrap(), None);
+            assert_eq!(parts, reply);
+        }
+        // Statistics with an even number of lines are not taken for pairs,
+        // and neither is a last value that isn't a map keyed by `hash` or an
+        // array of pairs starting with `hash` and its integer.
         for last in [
-            stats(),
             strings(&["Nodes created: 1", "Cached execution: 0"]),
-            Value::Array(vec![]),
-            // Starts with `hash` but isn't key and value pairs.
+            strings(&["hash", "Nodes created: 1"]),
             strings(&["hash"]),
+            Value::Array(vec![Value::Int(1), Value::Int(2)]),
+            Value::Map(vec![(bulk("other"), Value::Int(1))]),
+            Value::Int(1),
+            Value::Nil,
         ] {
             let mut parts = vec![last.clone()];
             assert_eq!(take_schema_element(&mut parts).unwrap(), None);
             assert_eq!(parts, vec![last]);
         }
+    }
+
+    #[test]
+    fn empty_lists_are_names() {
+        let element = Value::Array(vec![
+            bulk("hash"),
+            Value::Int(0),
+            bulk("labels"),
+            strings(&[]),
+            bulk("relationshipTypes"),
+            strings(&[]),
+            bulk("propertyKeys"),
+            strings(&[]),
+        ]);
+        assert_eq!(
+            take_schema_element(&mut vec![stats(), element]).unwrap(),
+            Some(ReplySchema::Names(SchemaNames::default()))
+        );
     }
 
     #[test]
@@ -450,9 +494,8 @@ mod tests {
             ])
         };
         for (element, problem) in [
-            (Value::Map(vec![]), "no hash"),
             (
-                Value::Array(vec![bulk("hash"), bulk("1")]),
+                Value::Map(vec![(bulk("hash"), bulk("1"))]),
                 "hash: expected an integer, got bulk string",
             ),
             (

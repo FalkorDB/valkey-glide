@@ -53,15 +53,18 @@ fn array(value: Value, what: &str) -> GraphResult<Vec<Value>> {
 /// Errors found here never quote the reply's content, which can hold user
 /// data: they name the row and column by position, and the value's type.
 pub fn decode_query_reply(reply: Value) -> RedisResult<GraphReply> {
-    decode_reply(reply, None, |_| {}).map_err(Into::into)
+    decode_reply(reply, false, None, |_| {}).map_err(Into::into)
 }
 
 /// [`decode_query_reply`], with the graph module's own error, for a query
-/// that sent `sent`'s hash (none: 0). A reply that confirms that hash decodes
+/// that sent `sent`'s hash (none: 0). With `schema_required`, for a query
+/// that sent `SCHEMA_HASH`, a reply without the schema element fails: it
+/// comes from a server older than FalkorDB 6.2.0, which ignores the argument. A reply that confirms that hash decodes
 /// with `sent`'s names. `store` gets the names to cache, before the rows are
 /// decoded, so a row that fails doesn't keep the old names.
 pub(crate) fn decode_reply(
     reply: Value,
+    schema_required: bool,
     sent: Option<&Arc<SchemaNames>>,
     store: impl FnOnce(Arc<SchemaNames>),
 ) -> GraphResult<GraphReply> {
@@ -84,6 +87,7 @@ pub(crate) fn decode_reply(
             }
             Some(names)
         }
+        None if schema_required => return Err(decode_error(NO_SCHEMA_HASH.to_string())),
         None => None,
     };
     let names = names.as_deref();
@@ -509,11 +513,7 @@ fn name(names: &SchemaNames, kind: NameKind, id: Value, here: Here) -> GraphResu
 /// schema element has none: its query was sent without `SCHEMA_HASH`.
 fn need_names<'a>(names: Option<&'a SchemaNames>, here: Here) -> GraphResult<&'a SchemaNames> {
     names.ok_or_else(|| {
-        here(
-            "the reply has no graph schema to name the node's or edge's IDs by \
-             (FalkorDB 6.2 or later sends one)"
-                .to_string(),
-        )
+        here("the reply has no graph schema to name the node's or edge's IDs by".to_string())
     })
 }
 
@@ -535,6 +535,11 @@ fn decode_statistics(stats: Value) -> GraphResult<GraphStatistics> {
         .collect::<GraphResult<_>>()?;
     Ok(GraphStatistics::from_lines(lines))
 }
+
+/// The error for a reply without the schema element to a query that sent
+/// `SCHEMA_HASH` (the RFC's wording).
+pub(crate) const NO_SCHEMA_HASH: &str =
+    "server does not support SCHEMA_HASH; FalkorDB 6.2.0 or later is required";
 
 const NOT_UTF8: &str = "a string is not valid UTF-8";
 
@@ -905,7 +910,7 @@ mod tests {
         sent: Option<&Arc<SchemaNames>>,
     ) -> GraphResult<(GraphReply, Option<Arc<SchemaNames>>)> {
         let mut stored = None;
-        let got = decode_reply(reply, sent, |names| stored = Some(names))?;
+        let got = decode_reply(reply, true, sent, |names| stored = Some(names))?;
         Ok((got, stored))
     }
 
@@ -930,7 +935,7 @@ mod tests {
     fn a_reply_stores_its_names_even_when_a_row_fails() {
         let mut stored = None;
         let point = cell(11, Value::Array(vec![bulk("1"), bulk("2")]));
-        decode_reply(entity_reply(vec![point]), None, |names| {
+        decode_reply(entity_reply(vec![point]), true, None, |names| {
             stored = Some(names)
         })
         .unwrap_err();

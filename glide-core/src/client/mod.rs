@@ -2033,7 +2033,7 @@ impl Client {
         // miss an open transaction; the server's `QUEUED` is the proof.
         crate::graph::refuse_queued(&reply)?;
         let schemas = &self.graph_schemas;
-        crate::graph::decode_reply(reply, sent.as_ref(), |names| {
+        crate::graph::decode_reply(reply, true, sent.as_ref(), |names| {
             schemas.offer(database, graph(cmd), sent_hash, names)
         })
         .map_err(|err| hide(cmd, err.into()))
