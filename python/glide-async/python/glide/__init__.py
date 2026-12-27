@@ -52,6 +52,7 @@ from glide_shared import (
     ConsistencyMode,
     DataType,
     DistanceMetricType,
+    Edge,
     EvictionPolicy,
     ExclusiveIdBound,
     ExecAbortError,
@@ -124,6 +125,7 @@ from glide_shared import (
     MigrateOptions,
     MinId,
     MonitorMsg,
+    Node,
     NodeAddress,
     NodeDiscoveryMode,
     NumericField,
@@ -135,6 +137,7 @@ from glide_shared import (
     OpenTelemetryMetricsConfig,
     OpenTelemetryTracesConfig,
     OrderBy,
+    Path,
     PeriodicChecksManualInterval,
     PeriodicChecksStatus,
     ProtocolVersion,
@@ -440,6 +443,9 @@ __all__ = [
     # Graph
     "glide_graph",
     "GraphResult",
+    "Edge",
+    "Node",
+    "Path",
     "GraphStatistics",
     # Json
     "glide_json",

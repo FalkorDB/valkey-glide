@@ -108,7 +108,13 @@ from .commands.server_modules.ft_options.ft_search_options import (
     ReturnField,
     ShardScope,
 )
-from .commands.server_modules.graph import GraphResult, GraphStatistics
+from .commands.server_modules.graph import (
+    Edge,
+    GraphResult,
+    GraphStatistics,
+    Node,
+    Path,
+)
 from .commands.server_modules.json_options import (
     JsonArrIndexOptions,
     JsonArrPopOptions,
@@ -359,6 +365,9 @@ __all__ = [
     "MonitorMsg",
     # Graph
     "GraphResult",
+    "Edge",
+    "Node",
+    "Path",
     "GraphStatistics",
     # Json
     "json_batch",

@@ -2,16 +2,23 @@
 """Decodes glide-core's shared graph reply fixtures with the Python converter,
 so it can't drift from core's tagged form or from the other bindings."""
 
+import copy
 import dataclasses
 import json
 import math
+import pickle
 from enum import IntEnum
 from pathlib import Path
 from typing import Any
 
 import pytest
 from glide_shared.commands.server_modules.graph import (
+    Edge,
     GraphResult,
+    Node,
+)
+from glide_shared.commands.server_modules.graph import Path as GraphPath
+from glide_shared.commands.server_modules.graph import (
     _decode_query_reply,
     _GraphRequest,
 )
@@ -26,9 +33,7 @@ FIXTURES = (
 def _load_fixtures() -> dict:
     # Every fixture file, so one added for a new value type reaches this decoder
     # without a change here.
-    # Nodes, edges and paths (query_entities.json) decode in this binding from
-    # the next change on; core decodes them already.
-    files = sorted(p for p in FIXTURES.glob("*.json") if p.stem != "query_entities")
+    files = sorted(FIXTURES.glob("*.json"))
     assert files, f"no graph fixtures in {FIXTURES}"
     merged: dict = {"cases": [], "tagged_errors": []}
     for path in files:
@@ -64,9 +69,45 @@ def to_python(typed: Any) -> Any:
     raise AssertionError(f"unknown typed value kind {kind}")
 
 
+def same_node(actual: Any, expected: dict) -> bool:
+    return (
+        isinstance(actual, Node)
+        and same(actual.id, expected["id"])
+        and same(actual.labels, expected["labels"])
+        and same(actual.properties, expected["properties"])
+    )
+
+
+def same_edge(actual: Any, expected: dict) -> bool:
+    return (
+        isinstance(actual, Edge)
+        and same(actual.id, expected["id"])
+        and same(actual.relationship_type, expected["type"])
+        and same(actual.source, expected["source"])
+        and same(actual.destination, expected["destination"])
+        and same(actual.properties, expected["properties"])
+    )
+
+
 def same(actual: Any, expected: Any) -> bool:
     """Equal values of the same types: 1 and 1.0 and True differ here. An
-    expected non-finite double is {"double": "inf"} (or "-inf", "nan")."""
+    expected non-finite double is {"double": "inf"} (or "-inf", "nan"),
+    and an entity is {"node": …}, {"edge": …} or {"path": …} (see the
+    fixtures' README)."""
+    if isinstance(actual, Node):
+        return isinstance(expected, dict) and same_node(actual, expected["node"])
+    if isinstance(actual, Edge):
+        return isinstance(expected, dict) and same_edge(actual, expected["edge"])
+    if isinstance(actual, GraphPath):
+        if not isinstance(expected, dict):
+            return False
+        path = expected["path"]
+        return (
+            len(actual.nodes) == len(path["nodes"])
+            and len(actual.edges) == len(path["edges"])
+            and all(same_node(a, e) for a, e in zip(actual.nodes, path["nodes"]))
+            and all(same_edge(a, e) for a, e in zip(actual.edges, path["edges"]))
+        )
     if isinstance(expected, dict) and set(expected) == {"double"}:
         expected = float(expected["double"])
         if math.isnan(expected):
@@ -116,6 +157,69 @@ def test_graph_maps_keep_the_server_key_order():
     (case,) = [c for c in CASES["cases"] if c["name"].endswith("/collections")]
     m = _decode_query_reply(to_python(case["tagged"])).rows[0][2]
     assert list(m) == ["b", "a", "n"]
+
+
+def test_graph_properties_keep_the_graph_key_order():
+    # Keys z, a, q were created in that order, before node B set a, q, z.
+    (case,) = [
+        c for c in CASES["cases"] if c["name"].endswith("/properties_in_key_order")
+    ]
+    node = _decode_query_reply(to_python(case["tagged"])).rows[0][0]
+    assert list(node.properties) == ["z", "a", "q"]
+
+
+def _path() -> GraphPath:
+    (case,) = [c for c in CASES["cases"] if c["name"].endswith("entities/path")]
+    return _decode_query_reply(to_python(case["tagged"])).rows[0][0]
+
+
+def test_graph_path_segments_pair_each_edge_with_its_nodes():
+    path = _path()
+    assert list(path.segments()) == [(path.nodes[0], path.edges[0], path.nodes[1])]
+
+
+def test_graph_entities_compare_by_value_and_are_frozen():
+    assert _path() == _path()
+    node = _path().nodes[0]
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        node.id = 5  # type: ignore[misc]
+    assert not hasattr(node, "__dict__")
+
+
+@pytest.mark.parametrize("clone", [copy.copy, copy.deepcopy, pickle.loads])
+def test_graph_entities_copy_and_pickle(clone):
+    path = _path()
+    for value in [path, path.nodes[0], path.edges[0]]:
+        arg = pickle.dumps(value) if clone is pickle.loads else value
+        assert clone(arg) == value
+
+
+def test_graph_one_node_path_is_truthy():
+    path = GraphPath([_path().nodes[0]], [])
+    assert path
+    assert list(path.segments()) == []
+
+
+def _node_cell(node_id: Any) -> list:
+    return [8, [node_id, [b"A"], {}]]
+
+
+@pytest.mark.parametrize(
+    "cell",
+    [
+        pytest.param(_node_cell(True), id="node-id-a-bool"),
+        pytest.param([8, [0, [b"A"]]], id="node-missing-properties"),
+        pytest.param([7, [0, b"R", 0, 1]], id="edge-missing-properties"),
+        pytest.param([7, [0, b"R", False, 1, {}]], id="edge-source-a-bool"),
+        pytest.param([9, [[[7, [0, b"R", 0, 1, {}]]], []]], id="path-edge-as-node"),
+        pytest.param([9, [[_node_cell(0)], [_node_cell(1)]]], id="path-node-as-edge"),
+        # A well-formed node, but tagged as an edge: only the tag check fails it.
+        pytest.param([9, [[[7, [0, [b"A"], {}]]], []]], id="path-node-tagged-edge"),
+    ],
+)
+def test_graph_malformed_entity_is_one_request_error(cell):
+    with pytest.raises(RequestError, match="^malformed graph reply$"):
+        _decode_query_reply([1, [b"c"], [[cell]], statistics()])
 
 
 def statistics(**values: Any) -> dict:
