@@ -114,6 +114,7 @@ from .commands.server_modules.graph import (
     GraphStatistics,
     Node,
     Path,
+    TConfigValue,
 )
 from .commands.server_modules.json_options import (
     JsonArrIndexOptions,
@@ -365,6 +366,7 @@ __all__ = [
     "MonitorMsg",
     # Graph
     "GraphResult",
+    "TConfigValue",
     "Edge",
     "Node",
     "Path",

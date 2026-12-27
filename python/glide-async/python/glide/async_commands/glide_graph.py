@@ -68,7 +68,7 @@ Server-wide calls take no graph name: `list` lists the graphs (from every
 primary of a cluster), and `config_get`, `config_get_all` and `config_set`
 read and change FalkorDB's settings. A cluster client reads a setting from a
 random node and changes it on every node, replicas included, since FalkorDB
-doesn't replicate it; `route=` picks the nodes.
+doesn't replicate it; the config calls take `route=` to pick the nodes.
 """
 
 from typing import Any, Dict, List, Mapping, Optional, Union, cast
@@ -217,8 +217,8 @@ async def config_get(
 
     Returns:
         TClusterResponse[TConfigValue]: The value, an int or bytes for a text
-        setting. Under a multi-node route, a dict from each node's address to
-        its value.
+        setting. Under a multi-node route, a dict from each node's address
+        (bytes) to its value.
 
     Examples:
         >>> await glide_graph.config_get(client, "TIMEOUT_DEFAULT")
@@ -246,8 +246,8 @@ async def config_get_all(
 
     Returns:
         TClusterResponse[Dict[bytes, TConfigValue]]: Each setting's value by
-        name. Under a multi-node route, a dict from each node's address to
-        that dict.
+        name. Under a multi-node route, a dict from each node's address
+        (bytes) to that dict.
 
     Examples:
         >>> (await glide_graph.config_get_all(client))[b"CACHE_SIZE"]
@@ -265,10 +265,11 @@ async def config_set(
     route: Optional[Route] = None,
 ) -> TOK:
     """
-    Changes a FalkorDB setting (`GRAPH.CONFIG SET`). A cluster client sets it
-    on every node, replicas included, unless `route` is given, because
-    FalkorDB neither replicates nor persists it; the call fails unless every
-    node accepts it. A restarted node goes back to its module arguments.
+    Changes a FalkorDB setting (`GRAPH.CONFIG SET`) on every node, replicas
+    included, unless `route` is given, because FalkorDB doesn't replicate it
+    (a standalone client: the primary and the replicas it knows). If any node
+    refuses, the call raises, but the nodes that accepted keep the new value.
+    A restarted node goes back to its module arguments.
 
     Args:
         client (TGlideClient): The client to execute the command.

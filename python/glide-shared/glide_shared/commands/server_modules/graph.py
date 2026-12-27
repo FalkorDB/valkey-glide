@@ -115,12 +115,15 @@ class _GraphRequest:
     ) -> "_GraphRequest":
         """`GRAPH.CONFIG SET name value`, an int sent as its decimal text."""
         # bool is an int; refuse it rather than send 1 or 0.
-        if type(value) is bool or not isinstance(value, (int, str, bytes)):
+        if isinstance(value, bool) or not isinstance(
+            value, (int, str, bytes, bytearray, memoryview)
+        ):
             raise TypeError(
-                f"a graph config value must be an int, str or bytes, not "
-                f"{type(value).__name__}"
+                f"a graph config value must be an int or a str, bytes, bytearray "
+                f"or memoryview, not {type(value).__name__}"
             )
-        sent = str(value) if isinstance(value, int) else value
+        # int() first: an int subclass such as an IntEnum may print its name.
+        sent = str(int(value)) if isinstance(value, int) else value
         return cls(RequestType.GraphConfigSet, [name, sent])
 
 
@@ -154,7 +157,7 @@ def _one_config_value(reply: Any) -> TConfigValue:
 def _config_get_reply(reply: Any) -> TClusterResponse[TConfigValue]:
     """`config_get`'s value, or one per node under a multi-node route."""
     if _per_node(reply):
-        return {address: _one_config_value(map) for address, map in reply.items()}
+        return {address: _one_config_value(fields) for address, fields in reply.items()}
     return _one_config_value(reply)
 
 
