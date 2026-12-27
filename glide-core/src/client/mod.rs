@@ -531,6 +531,10 @@ pub struct ClientShared {
     // Tracks the current database selected at runtime (updated on SELECT and RESET).
     // Used by scope connections to inherit the parent's current database.
     current_database: Arc<AtomicU32>,
+    // The names typed graph queries decode nodes and edges with, per graph
+    // (see `graph::schema`). Shared by every clone. Scope connections have
+    // none: they refuse typed graph calls (see the graph module's Limits).
+    graph_schemas: crate::graph::SchemaCache,
     // Set before dispatching any SELECT (single or batch) or batch RESET; cleared
     // only by a successful release reset. `current_database` can under-report the
     // live db — a SELECT can apply on the connection even when the call errors or
@@ -1995,12 +1999,25 @@ impl Client {
     /// table, request timeout) and decodes the reply. An error reply returns
     /// before decoding. The query argument starts with a `prefix_len`-byte
     /// parameter prefix; a server error quoting it has the values hidden.
+    ///
+    /// It appends `SCHEMA_HASH` with the hash of the names the client holds
+    /// for the graph, captured now; the reply decodes with those names or the
+    /// ones it carries, which replace them (`graph::schema`).
     async fn send_graph_query(
         &mut self,
         cmd: &mut Cmd,
         routing: Option<RoutingInfo>,
         prefix_len: usize,
     ) -> RedisResult<crate::graph::GraphReply> {
+        let database = self.current_database.load(Ordering::Acquire);
+        // `GRAPH.QUERY <graph> <query> …`: `to_cmd` always sets the graph.
+        fn graph(cmd: &Cmd) -> &[u8] {
+            cmd.arg_idx(1).unwrap_or_default()
+        }
+        debug_assert!(cmd.arg_idx(1).is_some(), "a graph command names its graph");
+        let sent = self.graph_schemas.get(database, graph(cmd));
+        let sent_hash = sent.as_ref().map_or(0, |names| names.hash());
+        cmd.arg("SCHEMA_HASH").arg(sent_hash);
         let cmd_name = CmdName::of(cmd);
         let hide = |cmd: &Cmd, err: RedisError| {
             let query = cmd.arg_idx(2).and_then(|text| text.get(prefix_len..));
@@ -2014,7 +2031,11 @@ impl Client {
         // The callers' open-MULTI refusal reads client-side tracking, which can
         // miss an open transaction; the server's `QUEUED` is the proof.
         crate::graph::refuse_queued(&reply)?;
-        crate::graph::decode_reply(reply).map_err(|err| hide(cmd, err.into()))
+        let schemas = &self.graph_schemas;
+        crate::graph::decode_reply(reply, sent.as_ref(), |names| {
+            schemas.offer(database, graph(cmd), sent_hash, names)
+        })
+        .map_err(|err| hide(cmd, err.into()))
     }
 
     /// Record what an admitted command may change on the connection, for the
@@ -4366,6 +4387,7 @@ impl Client {
                         ))
                     }),
                     current_database: Arc::new(AtomicU32::new(request.database_id as u32)),
+                    graph_schemas: Default::default(),
                     db_maybe_dirty: Arc::new(AtomicBool::new(false)),
                     unresettable: Arc::new(AtomicBool::new(false)),
                     multi_seen: Arc::new(AtomicBool::new(false)),
@@ -5361,6 +5383,7 @@ impl Client {
                 latency_tracker: Arc::new(crate::timeout_watchdog::LatencyTracker::new(64)),
                 circuit_breaker: None,
                 current_database: Arc::new(AtomicU32::new(0)),
+                graph_schemas: Default::default(),
                 db_maybe_dirty: Arc::new(AtomicBool::new(false)),
                 unresettable: Arc::new(AtomicBool::new(false)),
                 multi_seen: Arc::new(AtomicBool::new(false)),
@@ -5451,6 +5474,7 @@ pub fn create_test_glide_client() -> Client {
             latency_tracker: Arc::new(crate::timeout_watchdog::LatencyTracker::new(64)),
             circuit_breaker: None,
             current_database: Arc::new(AtomicU32::new(0)),
+            graph_schemas: Default::default(),
             db_maybe_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             unresettable: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             multi_seen: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -6832,6 +6856,7 @@ mod tests {
                 latency_tracker: Arc::new(crate::timeout_watchdog::LatencyTracker::new(64)),
                 circuit_breaker: None,
                 current_database: Arc::new(AtomicU32::new(0)),
+                graph_schemas: Default::default(),
                 db_maybe_dirty: Arc::new(AtomicBool::new(false)),
                 unresettable: Arc::new(AtomicBool::new(false)),
                 multi_seen: Arc::new(AtomicBool::new(false)),

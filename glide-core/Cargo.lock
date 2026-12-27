@@ -1233,6 +1233,7 @@ dependencies = [
  "http",
  "integer-encoding",
  "libc",
+ "lru",
  "lz4",
  "nanoid",
  "num_cpus",

@@ -22,8 +22,8 @@ mod constants;
 mod utilities;
 
 use glide_core::graph::{
-    GRAPH_REPLY_FORMAT_VERSION, GraphParam, GraphParams, GraphQuery, GraphQueryKind, GraphReply,
-    GraphValue, decode_query_reply,
+    GRAPH_REPLY_FORMAT_VERSION, GraphEdge, GraphNode, GraphParam, GraphParams, GraphQuery,
+    GraphQueryKind, GraphReply, GraphValue, decode_query_reply,
 };
 use redis::Value;
 use serde_json::{Value as Json, json};
@@ -33,8 +33,20 @@ const FIXTURES: &str = concat!(
     "/tests/graph_fixtures/query_plain_values.json"
 );
 
+/// Nodes, edges and paths: cases that read the graph its `setup` builds.
+const ENTITY_FIXTURES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/graph_fixtures/query_entities.json"
+);
+
+const ALL_FIXTURES: [&str; 2] = [FIXTURES, ENTITY_FIXTURES];
+
 fn load_fixtures() -> Json {
-    serde_json::from_str(&std::fs::read_to_string(FIXTURES).expect("read the fixtures"))
+    load(FIXTURES)
+}
+
+fn load(path: &str) -> Json {
+    serde_json::from_str(&std::fs::read_to_string(path).expect("read the fixtures"))
         .expect("the fixtures are JSON")
 }
 
@@ -138,14 +150,42 @@ fn graph_to_json(v: &GraphValue) -> Json {
         GraphValue::Double(d) if !d.is_finite() => json!({ "double": double_json(*d) }),
         GraphValue::Double(d) => json!(d),
         GraphValue::List(items) => Json::Array(items.iter().map(graph_to_json).collect()),
-        GraphValue::Map(entries) => Json::Object(
-            entries
-                .iter()
-                .map(|(k, v)| (k.clone(), graph_to_json(v)))
-                .collect(),
-        ),
+        GraphValue::Map(entries) => properties_json(entries),
+        GraphValue::Node(node) => json!({ "node": node_json(node) }),
+        GraphValue::Edge(edge) => json!({ "edge": edge_json(edge) }),
+        GraphValue::Path(path) => json!({ "path": {
+            "nodes": path.nodes().iter().map(node_json).collect::<Vec<_>>(),
+            "edges": path.edges().iter().map(edge_json).collect::<Vec<_>>(),
+        }}),
         other => panic!("no expected form for {other:?}"),
     }
+}
+
+fn properties_json(entries: &[(String, GraphValue)]) -> Json {
+    Json::Object(
+        entries
+            .iter()
+            .map(|(k, v)| (k.clone(), graph_to_json(v)))
+            .collect(),
+    )
+}
+
+fn node_json(node: &GraphNode) -> Json {
+    json!({
+        "id": node.id(),
+        "labels": node.labels(),
+        "properties": properties_json(node.properties()),
+    })
+}
+
+fn edge_json(edge: &GraphEdge) -> Json {
+    json!({
+        "id": edge.id(),
+        "type": edge.relationship_type(),
+        "source": edge.source(),
+        "destination": edge.destination(),
+        "properties": properties_json(edge.properties()),
+    })
 }
 
 fn check_expected(name: &str, decoded: &GraphReply, expected: &Json) {
@@ -184,10 +224,26 @@ fn without_statistics(tagged_or_raw: &Json) -> Json {
     Json::Array(parts)
 }
 
+/// A raw reply that ends with the schema element, without its statistics,
+/// the element before it.
+fn without_statistics_before_schema(raw: &Json) -> Json {
+    let mut parts = raw["array"].as_array().expect("array").clone();
+    let schema = parts.pop().expect("a schema element");
+    parts.pop();
+    parts.push(schema);
+    Json::Array(parts)
+}
+
 #[test]
 fn fixtures_decode_to_their_expected_values_and_tagged_form() {
+    for path in ALL_FIXTURES {
+        check_fixture_cases(path);
+    }
+}
+
+fn check_fixture_cases(path: &str) {
     let bless = std::env::var_os("GRAPH_FIXTURES_BLESS").is_some();
-    let mut fixtures = load_fixtures();
+    let mut fixtures = load(path);
     for case in fixtures["cases"].as_array_mut().expect("cases") {
         let name = case["name"].as_str().expect("name").to_string();
         let decoded = decode_query_reply(value_from_json(&case["server_reply"]))
@@ -206,9 +262,9 @@ fn fixtures_decode_to_their_expected_values_and_tagged_form() {
     if bless {
         // Through a temporary file and a rename, so a test reading the fixtures
         // meanwhile sees the old file or the new one, never a truncated one.
-        let staged = format!("{FIXTURES}.tmp");
+        let staged = format!("{path}.tmp");
         std::fs::write(&staged, fixtures_text(&fixtures)).expect("write the fixtures");
-        std::fs::rename(&staged, FIXTURES).expect("replace the fixtures");
+        std::fs::rename(&staged, path).expect("replace the fixtures");
     }
 }
 
@@ -224,8 +280,13 @@ fn fixtures_text(fixtures: &Json) -> String {
             Some(items) => {
                 out += "[\n";
                 for (j, item) in items.iter().enumerate() {
+                    let Some(fields) = item.as_object() else {
+                        // `setup`: one query per line.
+                        let comma = if j + 1 < items.len() { "," } else { "" };
+                        out += &format!("    {}{comma}\n", compact(item));
+                        continue;
+                    };
                     out += "    {\n";
-                    let fields = item.as_object().expect("a case object");
                     for (k, (name, field)) in fields.iter().enumerate() {
                         let comma = if k + 1 < fields.len() { "," } else { "" };
                         out += &format!(
@@ -269,20 +330,23 @@ fn fixture_decode_errors_name_the_position_and_the_tag() {
 /// they are tagged replies.
 #[test]
 fn fixtures_match_this_format_version() {
-    let fixtures = load_fixtures();
-    assert_eq!(
-        fixtures["format_version"],
-        json!(GRAPH_REPLY_FORMAT_VERSION),
-        "the fixtures' format_version"
-    );
-    for case in fixtures["cases"].as_array().expect("cases") {
+    for path in ALL_FIXTURES {
+        let fixtures = load(path);
         assert_eq!(
-            case["tagged"]["array"][0],
-            json!({ "int": GRAPH_REPLY_FORMAT_VERSION }),
-            "{}",
-            case["name"]
+            fixtures["format_version"],
+            json!(GRAPH_REPLY_FORMAT_VERSION),
+            "{path}: format_version"
         );
+        for case in fixtures["cases"].as_array().expect("cases") {
+            assert_eq!(
+                case["tagged"]["array"][0],
+                json!({ "int": GRAPH_REPLY_FORMAT_VERSION }),
+                "{}",
+                case["name"]
+            );
+        }
     }
+    let fixtures = load_fixtures();
     for case in fixtures["tagged_errors"].as_array().expect("tagged_errors") {
         let Value::Array(parts) = value_from_json(&case["tagged"]) else {
             panic!("{}: tagged is an array", case["name"]);
@@ -441,6 +505,9 @@ mod graph_query {
 
     const COUNT_A: &str = "MATCH (a:A) RETURN count(a)";
 
+    /// A write that returns a point, a type this version can't decode yet.
+    const CREATE_A_POINT: &str = "CREATE (n:N {p: point({latitude: 1, longitude: 2})}) RETURN n.p";
+
     fn graph_name(test: &str) -> String {
         format!("r1a-{test}-{}", generate_random_string(8))
     }
@@ -540,13 +607,9 @@ mod graph_query {
             let err = client.send_graph_command(&write, None).await.unwrap_err();
             assert!(err.is_server_reply(), "{err}");
             assert!(err.to_string().contains("read-only"), "{err}");
-            let node = GraphQuery::new(
-                GraphQueryKind::Query,
-                graph.as_str(),
-                "CREATE (n:N) RETURN n",
-            )
-            .unwrap();
-            let err = client.send_graph_command(&node, None).await.unwrap_err();
+            let point =
+                GraphQuery::new(GraphQueryKind::Query, graph.as_str(), CREATE_A_POINT).unwrap();
+            let err = client.send_graph_command(&point, None).await.unwrap_err();
             assert_eq!(err.kind(), ErrorKind::TypeError, "{err}");
             assert!(err.to_string().contains("ran on the server"), "{err}");
             delete(&mut client, &graph).await;
@@ -623,20 +686,15 @@ mod graph_query {
                 .unwrap_err();
             assert!(err.to_string().contains("read-only"), "{err}");
 
-            // A node can't be decoded before R2a: a decode error naming the
+            // A point can't be decoded before R3: a decode error naming the
             // position and the tag, and saying the query ran. The write ran, and
             // the connection stays usable.
-            let err = run(
-                &mut client,
-                RequestType::GraphQuery,
-                &graph,
-                "CREATE (n:N) RETURN n",
-            )
-            .await
-            .unwrap_err();
+            let err = run(&mut client, RequestType::GraphQuery, &graph, CREATE_A_POINT)
+                .await
+                .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::TypeError);
             assert!(err.to_string().contains("row 1, column 1"), "{err}");
-            assert!(err.to_string().contains("node (tag 8)"), "{err}");
+            assert!(err.to_string().contains("point (tag 11)"), "{err}");
             assert!(err.to_string().contains("ran on the server"), "{err}");
 
             let reply = run(&mut client, RequestType::GraphRoQuery, &graph, "RETURN 1")
@@ -1550,6 +1608,435 @@ mod graph_query {
             send_to(primary, &["CLIENT", "UNPAUSE"]);
             assert!(err.is_timeout(), "{err}");
             delete(&mut client, &graph).await;
+        });
+    }
+
+    /// Builds the entity fixtures' graph, then runs every case raw (with
+    /// `--compact SCHEMA_HASH 0`, so the reply carries every name) and typed,
+    /// and checks the server still sends the fixture's reply and core still
+    /// returns its tagged form (statistics aside).
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_entity_fixtures_match_the_server(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("entities");
+            let fixtures = load(ENTITY_FIXTURES);
+            for query in fixtures["setup"].as_array().unwrap() {
+                send(
+                    &mut client,
+                    raw(&["GRAPH.QUERY", &graph, query.as_str().unwrap(), "--compact"]),
+                )
+                .await
+                .unwrap();
+            }
+            for case in fixtures["cases"].as_array().unwrap() {
+                let name = case["name"].as_str().unwrap();
+                let query = case["query"].as_str().unwrap();
+                let raw_reply = send(
+                    &mut client,
+                    raw(&[
+                        "GRAPH.RO_QUERY",
+                        &graph,
+                        query,
+                        "--compact",
+                        "SCHEMA_HASH",
+                        "0",
+                    ]),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+                let raw_json = value_to_json(&raw_reply);
+                // RESP3 sends the schema element as a map; the fixture holds
+                // RESP2's flat array.
+                let raw_json = match protocol {
+                    ProtocolVersion::RESP3 => resp2_schema(raw_json),
+                    _ => raw_json,
+                };
+                assert_eq!(
+                    without_statistics_before_schema(&raw_json),
+                    without_statistics_before_schema(&case["server_reply"]),
+                    "{name}: the server's reply changed; recapture the fixture"
+                );
+                let tagged = run(&mut client, RequestType::GraphRoQuery, &graph, query)
+                    .await
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!(
+                    without_statistics(&value_to_json(&tagged)),
+                    without_statistics(&case["tagged"]),
+                    "{name}: tagged form"
+                );
+            }
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// A raw reply's last element, a RESP3 map, as RESP2's flat array.
+    fn resp2_schema(mut raw: Json) -> Json {
+        let parts = raw["array"].as_array_mut().unwrap();
+        let last = parts.pop().unwrap();
+        let flat: Vec<Json> = last["map"]
+            .as_array()
+            .expect("a RESP3 schema map")
+            .iter()
+            .flat_map(|pair| [pair[0].clone(), pair[1].clone()])
+            .collect();
+        parts.push(json!({ "array": flat }));
+        raw
+    }
+
+    /// What a typed query's first column holds, one row each: a node's labels
+    /// joined by `:`, or an edge's relationship type.
+    async fn names(client: &mut Client, graph: &str, query: &str) -> Vec<String> {
+        let query = GraphQuery::new(GraphQueryKind::Query, graph, query).unwrap();
+        let reply = client.send_graph_command(&query, None).await.unwrap();
+        reply
+            .rows()
+            .iter()
+            .map(|row| match &row[0] {
+                GraphValue::Node(node) => node.labels().join(":"),
+                GraphValue::Edge(edge) => edge.relationship_type().to_string(),
+                other => panic!("a node or an edge, got {other:?}"),
+            })
+            .collect()
+    }
+
+    /// A graph deleted and created again, out of the client's sight (raw
+    /// commands, which don't touch its names), with names much like the old
+    /// ones: the client sends the old names' hash, and the server sees they
+    /// are stale. Each case is one way a weak hash could confuse the two.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_a_graph_recreated_with_similar_names_decodes_with_its_own(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("recreated");
+            let nodes = "MATCH (n) RETURN n ORDER BY id(n)";
+            for (old, new, query, want) in [
+                // Label ID 0 named another way.
+                ("CREATE (:Old)", "CREATE (:New)", nodes, vec!["New"]),
+                // Two names, then the two joined.
+                ("CREATE (:A), (:B)", "CREATE (:AB)", nodes, vec!["AB"]),
+                // The same names in the other order.
+                (
+                    "CREATE (:A), (:B)",
+                    "CREATE (:B), (:A)",
+                    nodes,
+                    vec!["B", "A"],
+                ),
+                // A prefix of the old names, which an older version of the
+                // graph would also have.
+                ("CREATE (:A), (:B)", "CREATE (:A)", nodes, vec!["A"]),
+                // One name, moved from the labels to the relationship types.
+                (
+                    "CREATE (:X)",
+                    "CREATE ()-[:X]->()",
+                    "MATCH ()-[r]->() RETURN r",
+                    vec!["X"],
+                ),
+            ] {
+                send(&mut client, raw(&["GRAPH.QUERY", &graph, old]))
+                    .await
+                    .unwrap();
+                // The client now holds the old names.
+                names(&mut client, &graph, nodes).await;
+                delete(&mut client, &graph).await;
+                send(&mut client, raw(&["GRAPH.QUERY", &graph, new]))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    names(&mut client, &graph, query).await,
+                    want,
+                    "{old} then {new}"
+                );
+                delete(&mut client, &graph).await;
+            }
+        });
+    }
+
+    /// Queries that run while another client deletes the graph and creates
+    /// it again, with the label `X` at ID 0 or 1 in turn, each decode with
+    /// the names of the graph they ran on: every node read is an `X`.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_concurrent_queries_decode_with_the_names_of_the_graph_they_ran_on(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+    ) {
+        block_on_all(async {
+            let protocol = ProtocolVersion::RESP3;
+            let mut writer = connect(servers, protocol).await;
+            let reader = connect(servers, protocol).await;
+            let graph = graph_name("concurrent");
+            run(&mut writer, RequestType::GraphQuery, &graph, "CREATE (:X)")
+                .await
+                .unwrap();
+            const ROUNDS: usize = 30;
+            let readers: Vec<_> = (0..4)
+                .map(|_| {
+                    let mut reader = reader.clone();
+                    let graph = graph.clone();
+                    tokio::spawn(async move {
+                        let mut read = 0;
+                        for _ in 0..ROUNDS * 3 {
+                            let query = GraphQuery::new(
+                                GraphQueryKind::Query,
+                                graph.as_str(),
+                                "MATCH (n:X) RETURN n",
+                            )
+                            .unwrap();
+                            // A query between a delete and a create reads an
+                            // empty graph; any error is a failure.
+                            let reply = reader.send_graph_command(&query, None).await.unwrap();
+                            for row in reply.rows() {
+                                match &row[0] {
+                                    GraphValue::Node(node) => {
+                                        assert_eq!(node.labels(), ["X"]);
+                                        read += 1;
+                                    }
+                                    other => panic!("a node, got {other:?}"),
+                                }
+                            }
+                        }
+                        read
+                    })
+                })
+                .collect();
+            for round in 0..ROUNDS {
+                delete(&mut writer, &graph).await;
+                let create = if round % 2 == 0 {
+                    "CREATE (:Y), (:X)"
+                } else {
+                    "CREATE (:X), (:Y)"
+                };
+                run(&mut writer, RequestType::GraphQuery, &graph, create)
+                    .await
+                    .unwrap();
+            }
+            let mut read = 0;
+            for reader in readers {
+                read += reader.await.unwrap();
+            }
+            assert!(read > 0, "no query read a node");
+            delete(&mut writer, &graph).await;
+        });
+    }
+}
+
+/// The schema cache, against a mock server that checks the exact command:
+/// which `SCHEMA_HASH` each query sends, and which names its reply decodes
+/// with. No FalkorDB needed.
+#[cfg(test)]
+mod schema_cache {
+    use super::utilities::mocks::{Mock, ServerMock};
+    use super::utilities::*;
+    use super::*;
+    use glide_core::client::Client;
+    use redis::ErrorKind;
+    use std::collections::HashMap;
+
+    const QUERY: &str = "MATCH (n) RETURN n";
+
+    /// The handshake replies a standalone primary gives.
+    fn primary() -> ServerMock {
+        let bulk = |s: &str| Value::BulkString(s.as_bytes().to_vec().into());
+        let mut responses = HashMap::new();
+        responses.insert("*1\r\n$4\r\nPING\r\n".to_string(), bulk("PONG"));
+        responses.insert(
+            "*2\r\n$4\r\nINFO\r\n$11\r\nREPLICATION\r\n".to_string(),
+            bulk("role:master\r\n"),
+        );
+        responses.insert(
+            "*2\r\n$5\r\nHELLO\r\n$1\r\n3\r\n".to_string(),
+            Value::Map(vec![
+                (bulk("proto"), Value::Int(3)),
+                (bulk("role"), bulk("master")),
+            ]),
+        );
+        ServerMock::new(responses)
+    }
+
+    async fn client(mock: &ServerMock) -> Client {
+        let request = create_connection_request(
+            &mock.get_addresses(),
+            &TestConfiguration {
+                request_timeout: Some(1_000),
+                ..Default::default()
+            },
+        );
+        Client::new(request.into(), None)
+            .await
+            .expect("connect to the mock")
+    }
+
+    fn bulk(s: &str) -> String {
+        format!("${}\r\n{s}\r\n", s.len())
+    }
+    fn int(i: i64) -> String {
+        format!(":{i}\r\n")
+    }
+    fn array(items: &[String]) -> String {
+        format!("*{}\r\n{}", items.len(), items.concat())
+    }
+
+    /// A compact reply with one column `n` holding a node with label ID
+    /// `label` and no properties, then `schema`.
+    fn node_reply(label: i64, schema: String) -> String {
+        let header = array(&[array(&[int(1), bulk("n")])]);
+        let node = array(&[int(8), array(&[int(0), array(&[int(label)]), array(&[])])]);
+        let rows = array(&[array(&[node])]);
+        let stats = array(&[bulk("Cached execution: 0")]);
+        array(&[header, rows, stats, schema])
+    }
+
+    /// The RESP3 schema element with every name.
+    fn names(hash: i64, labels: &[&str]) -> String {
+        let labels: Vec<String> = labels.iter().map(|l| bulk(l)).collect();
+        format!(
+            "%4\r\n{}{}{}{}{}{}{}{}",
+            bulk("hash"),
+            int(hash),
+            bulk("labels"),
+            array(&labels),
+            bulk("relationshipTypes"),
+            array(&[]),
+            bulk("propertyKeys"),
+            array(&[]),
+        )
+    }
+
+    /// The RESP3 schema element with the hash alone.
+    fn hash_only(hash: i64) -> String {
+        format!("%1\r\n{}{}", bulk("hash"), int(hash))
+    }
+
+    /// The command a typed query on `graph` sends with `hash`.
+    fn sent(graph: &str, hash: i64) -> redis::Cmd {
+        let mut cmd = redis::cmd("GRAPH.QUERY");
+        cmd.arg(graph)
+            .arg(QUERY)
+            .arg("--compact")
+            .arg("SCHEMA_HASH")
+            .arg(hash);
+        cmd
+    }
+
+    async fn label_of_the_node(client: &mut Client, graph: &str) -> redis::RedisResult<String> {
+        let query = GraphQuery::new(GraphQueryKind::Query, graph, QUERY).unwrap();
+        let reply = client.send_graph_command(&query, None).await?;
+        match &reply.rows()[0][0] {
+            GraphValue::Node(node) => Ok(node.labels().concat()),
+            other => panic!("a node, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_query_sends_the_hash_of_the_names_its_graph_last_replied_with() {
+        let mock = primary();
+        // The mock fails a query that doesn't send exactly these, in order.
+        // 1. Nothing held: hash 0; the reply names label 0 `A`.
+        mock.add_response(&sent("g", 0), node_reply(0, names(11, &["A"])));
+        // 2. Hash 11 sent and confirmed: label 0 is still `A`.
+        mock.add_response(&sent("g", 11), node_reply(0, hash_only(11)));
+        // 3. The graph changed: new names, label 1 is now `A`.
+        mock.add_response(&sent("g", 11), node_reply(1, names(22, &["B", "A"])));
+        // 4. The new hash is sent; label 0 is `B` now.
+        mock.add_response(&sent("g", 22), node_reply(0, hash_only(22)));
+        // 5. Another graph has its own entry: nothing held.
+        mock.add_response(&sent("h", 0), node_reply(0, names(33, &["C"])));
+        // 6. A server answering with a hash it didn't send names for fails
+        //    the call and leaves the entry alone...
+        mock.add_response(&sent("g", 22), node_reply(0, hash_only(44)));
+        // 7. ...which the next query sends again.
+        mock.add_response(&sent("g", 22), node_reply(0, hash_only(22)));
+        // 8. A reply with older names (a lagging replica) replaces the entry,
+        //    and decodes with its own names.
+        mock.add_response(&sent("g", 22), node_reply(0, names(11, &["A"])));
+        mock.add_response(&sent("g", 11), node_reply(0, hash_only(11)));
+        block_on_all(async {
+            let mut client = client(&mock).await;
+            assert_eq!(label_of_the_node(&mut client, "g").await.unwrap(), "A");
+            assert_eq!(label_of_the_node(&mut client, "g").await.unwrap(), "A");
+            assert_eq!(label_of_the_node(&mut client, "g").await.unwrap(), "A");
+            assert_eq!(label_of_the_node(&mut client, "g").await.unwrap(), "B");
+            assert_eq!(label_of_the_node(&mut client, "h").await.unwrap(), "C");
+            let err = label_of_the_node(&mut client, "g").await.unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::TypeError, "{err}");
+            assert!(err.to_string().contains("without names"), "{err}");
+            assert_eq!(label_of_the_node(&mut client, "g").await.unwrap(), "B");
+            assert_eq!(label_of_the_node(&mut client, "g").await.unwrap(), "A");
+            assert_eq!(label_of_the_node(&mut client, "g").await.unwrap(), "A");
+        });
+    }
+
+    #[test]
+    fn each_database_has_its_own_entry() {
+        let mock = primary();
+        let select = |db: &str| {
+            let mut cmd = redis::cmd("SELECT");
+            cmd.arg(db);
+            cmd
+        };
+        mock.add_response(&sent("g", 0), node_reply(0, names(11, &["A"])));
+        mock.add_response(&select("1"), "+OK\r\n".to_string());
+        // Database 1 holds nothing for `g` yet.
+        mock.add_response(&sent("g", 0), node_reply(0, names(22, &["B"])));
+        mock.add_response(&select("0"), "+OK\r\n".to_string());
+        mock.add_response(&sent("g", 11), node_reply(0, hash_only(11)));
+        block_on_all(async {
+            let mut client = client(&mock).await;
+            assert_eq!(label_of_the_node(&mut client, "g").await.unwrap(), "A");
+            client.send_command(&mut select("1"), None).await.unwrap();
+            assert_eq!(label_of_the_node(&mut client, "g").await.unwrap(), "B");
+            client.send_command(&mut select("0"), None).await.unwrap();
+            assert_eq!(label_of_the_node(&mut client, "g").await.unwrap(), "A");
+        });
+    }
+
+    #[test]
+    fn clones_of_a_client_share_its_names() {
+        let mock = primary();
+        mock.add_response(&sent("g", 0), node_reply(0, names(11, &["A"])));
+        mock.add_response(&sent("g", 11), node_reply(0, hash_only(11)));
+        block_on_all(async {
+            let mut client = client(&mock).await;
+            let mut clone = client.clone();
+            assert_eq!(label_of_the_node(&mut client, "g").await.unwrap(), "A");
+            assert_eq!(label_of_the_node(&mut clone, "g").await.unwrap(), "A");
+        });
+    }
+
+    #[test]
+    fn the_bindings_path_sends_the_hash_too() {
+        let mock = primary();
+        mock.add_response(&sent("g", 0), node_reply(0, names(11, &["A"])));
+        mock.add_response(&sent("g", 11), node_reply(0, hash_only(11)));
+        block_on_all(async {
+            let mut client = client(&mock).await;
+            for _ in 0..2 {
+                let mut cmd = glide_core::request_type::RequestType::GraphQuery
+                    .get_command()
+                    .unwrap();
+                cmd.arg("g").arg(QUERY);
+                let tagged = client.send_command(&mut cmd, None).await.unwrap();
+                let rows = value_to_json(&tagged)["array"][2].clone();
+                assert_eq!(rows["array"][0]["array"][0]["array"][0], json!({"int": 8}));
+                assert_eq!(
+                    rows["array"][0]["array"][0]["array"][1]["array"][1],
+                    json!({"array": [{"bulk": "A"}]})
+                );
+            }
         });
     }
 }

@@ -20,6 +20,11 @@
 //! (plus 0.5 s) instead of its request timeout. Raw `GRAPH.*` custom commands
 //! are never marked, so they go out unchanged and keep their raw replies.
 //!
+//! Every typed query also sends `SCHEMA_HASH`, so its reply names the
+//! labels, relationship types and property keys of the nodes and edges it
+//! returns; the `schema` module keeps those names per client and explains
+//! why a stale entry can't give a wrong name.
+//!
 //! # Limits
 //!
 //! - Typed calls can't be batched or sent on a scoped connection yet; raw
@@ -29,6 +34,10 @@
 //!   or map takes two, so a value nested about 49 levels deep exceeds it.
 //!   A parameter may be nested up to 100 levels, an input bound only: one
 //!   nested past about 49 can be sent but not returned.
+//! - Nodes, edges and paths need FalkorDB 6.2 or later, which sends the
+//!   graph's names for `SCHEMA_HASH` (checked on 6.2.0 and 6.4.0). An
+//!   older server ignores the argument (checked on 4.10.3): plain values
+//!   decode, and an entity fails as having no graph schema.
 //! - FalkorDB enforces a write's `TIMEOUT` only when the server sets
 //!   `TIMEOUT_DEFAULT` or `TIMEOUT_MAX`, so the client can give up on a write
 //!   that later finishes.
@@ -39,6 +48,7 @@
 mod decode;
 mod error;
 mod params;
+mod schema;
 mod value;
 
 use std::num::NonZeroU64;
@@ -50,13 +60,17 @@ use redis::{Cmd, RedisResult, Value, cmd};
 pub(crate) use decode::decode_reply;
 pub(crate) use error::{GraphError, GraphResult, UnsupportedPlace};
 pub(crate) use params::hide_parameter_values;
+pub(crate) use schema::SchemaCache;
 
 /// Decodes a compact `GRAPH.QUERY` or `GRAPH.RO_QUERY` reply, as the graph
 /// hook does. Public only for the shared fixture tests; not a stable API.
 #[doc(hidden)]
 pub use decode::decode_query_reply;
 pub use params::{GraphParam, GraphParams};
-pub use value::{GRAPH_REPLY_FORMAT_VERSION, GraphReply, GraphStatistics, GraphValue};
+pub use value::{
+    GRAPH_REPLY_FORMAT_VERSION, GraphEdge, GraphNode, GraphPath, GraphProperties, GraphReply,
+    GraphStatistics, GraphValue,
+};
 
 /// Which typed graph query a [`GraphQuery`] runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,7 +197,8 @@ impl GraphQuery {
 
     /// The server command: `<command> <graph> [CYPHER …] <query> --compact
     /// [TIMEOUT <ms>]`. `--compact` is the reply form [`decode_query_reply`]
-    /// decodes; the client's `get_request_timeout` reads `TIMEOUT`.
+    /// decodes; the client's `get_request_timeout` reads `TIMEOUT`. The
+    /// client appends `SCHEMA_HASH <h>` when it sends the command.
     pub(crate) fn to_cmd(&self) -> Cmd {
         server_command(
             self.kind,
