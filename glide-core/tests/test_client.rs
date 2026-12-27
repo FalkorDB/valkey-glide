@@ -81,21 +81,7 @@ pub(crate) mod shared_client_tests {
                     .map(|server| server.get_client_addr())
                     .unwrap_or(get_shared_server_address(configuration.use_tls));
 
-                // TODO - this is a patch, handling the situation where the new server
-                // still isn't available to connection. This should be fixed in [RedisServer].
-                retry(|| async {
-                    Client::new(
-                        create_connection_request(
-                            std::slice::from_ref(&connection_addr),
-                            &configuration,
-                        )
-                        .into(),
-                        None,
-                    )
-                    .await
-                    .ok()
-                })
-                .await
+                create_standalone_client(&connection_addr, &configuration).await
             }
             BackingServer::Cluster(cluster) => {
                 create_cluster_client(cluster.as_ref(), configuration).await

@@ -983,6 +983,31 @@ pub(crate) struct TestClientBasics {
     pub(crate) server: BackingServer,
     pub(crate) client: Client,
 }
+/// How long [`create_standalone_client`] keeps trying. A server that was just started can refuse
+/// connections, or accept them before it answers, so one attempt can last the whole connection
+/// timeout (2 s by default); the budget covers several attempts.
+pub(crate) const NEW_SERVER_CONNECT_BUDGET: Duration = Duration::from_secs(10);
+
+/// A client to the standalone server at `addr`, retried while the server, which may have just been
+/// started, isn't answering yet.
+pub(crate) async fn create_standalone_client(
+    addr: &ConnectionAddr,
+    configuration: &TestConfiguration,
+) -> Client {
+    retry_until_timeout(
+        || async {
+            Client::new(
+                create_connection_request(std::slice::from_ref(addr), configuration).into(),
+                None,
+            )
+            .await
+            .ok()
+        },
+        NEW_SERVER_CONNECT_BUDGET,
+    )
+    .await
+}
+
 pub(crate) async fn create_client(
     server: &BackingServer,
     configuration: TestConfiguration,
@@ -994,21 +1019,7 @@ pub(crate) async fn create_client(
                 .map(|server| server.get_client_addr())
                 .unwrap_or(get_shared_server_address(configuration.use_tls));
 
-            // TODO - this is a patch, handling the situation where the new server
-            // still isn't available to connection. This should be fixed in [RedisServer].
-            retry(|| async {
-                Client::new(
-                    create_connection_request(
-                        std::slice::from_ref(&connection_addr),
-                        &configuration,
-                    )
-                    .into(),
-                    None,
-                )
-                .await
-                .ok()
-            })
-            .await
+            create_standalone_client(&connection_addr, &configuration).await
         }
         BackingServer::Cluster(cluster) => {
             create_cluster_client(cluster.as_ref(), configuration).await
