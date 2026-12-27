@@ -135,14 +135,14 @@ def _encode_params(params: Mapping[str, Any], out: List[TEncodable]) -> None:
 
 def _utf8(text: str, position: int, what: str) -> bytes:
     # Encoded here so a lone surrogate fails with the parameter's position and
-    # without the text: a UnicodeEncodeError raised later keeps the whole
-    # string in its `object` attribute.
+    # without the text: a UnicodeEncodeError keeps the whole string in its
+    # `object` attribute. The TypeError is raised after the handler, so the
+    # UnicodeEncodeError isn't kept as its `__context__` either.
     try:
         return str.encode(text, "utf-8")  # the value, never a subclass's override
     except UnicodeEncodeError:
-        raise TypeError(
-            f"graph parameter {position}: {what} must be valid UTF-8"
-        ) from None
+        pass
+    raise TypeError(f"graph parameter {position}: {what} must be valid UTF-8")
 
 
 def _int_text(value: int, what: str) -> str:

@@ -368,7 +368,8 @@ def test_graph_request_refuses_invalid_utf8_without_the_text():
         with pytest.raises(TypeError) as info:
             _GraphRequest.query("g", "RETURN 1", params=params)
         assert str(info.value) == f"graph parameter 1: {what} must be valid UTF-8"
-        assert info.value.__cause__ is None and info.value.__suppress_context__
+        # Nothing chained: a UnicodeEncodeError would hold the text.
+        assert info.value.__cause__ is None and info.value.__context__ is None
 
 
 def test_graph_request_refuses_types_it_cannot_encode_without_the_value():
