@@ -17,6 +17,32 @@ mod standalone_client_tests {
     use std::collections::HashMap;
     use utilities::*;
 
+    #[rstest]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn create_standalone_client_waits_for_a_server_that_answers_late() {
+        block_on_all(async {
+            // Holding the port without answering, as a server still starting can, makes each
+            // attempt last the whole connection timeout. The server starts after two of them.
+            let listener = get_listener_on_available_port();
+            let port = listener.local_addr().unwrap().port();
+            let addr = redis::ConnectionAddr::Tcp(IP_ADDRESS_V4.to_string(), port);
+            let server_addr = addr.clone();
+            let server = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(4500));
+                drop(listener);
+                RedisServer::new_with_addr_and_modules(server_addr, &[])
+            });
+
+            let mut client = create_standalone_client(&addr, &TestConfiguration::default()).await;
+            let _server = server.join().unwrap();
+            let pong = client
+                .send_command(&mut redis::cmd("PING"), None)
+                .await
+                .unwrap();
+            assert_eq!(pong, Value::SimpleString("PONG".to_string()));
+        });
+    }
+
     async fn get_connected_clients(client: &mut StandaloneClient) -> usize {
         let mut cmd = redis::Cmd::new();
         cmd.arg("CLIENT").arg("LIST");
