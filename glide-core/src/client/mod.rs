@@ -957,14 +957,15 @@ fn get_timeout_from_cmd_arg(
 ///
 /// The keyword is looked for, in any case, only after the graph name and the
 /// query (from argument 3 on), so a graph named `timeout`, or the word inside
-/// a query, is never read as it. A missing value, `0` (FalkorDB's "use
+/// a query, is never read as it. When the keyword appears more than once,
+/// the last one counts, as on the server. A missing value, `0` (FalkorDB's "use
 /// `TIMEOUT_DEFAULT`", which the client can't know) or one that isn't a
 /// string of ASCII digits keeps the client's request timeout; the server
 /// reports a bad value itself.
 fn graph_query_timeout(cmd: &Cmd) -> RequestTimeoutOption {
     const FIRST_OPTION: usize = 3;
     let ms = (FIRST_OPTION..cmd.args_iter().len())
-        .find(|&i| {
+        .rfind(|&i| {
             cmd.arg_idx(i)
                 .is_some_and(|arg| arg.eq_ignore_ascii_case(b"TIMEOUT"))
         })
@@ -6449,6 +6450,20 @@ mod tests {
             wait(&["GRAPH.QUERY", "timeout", "TIMEOUT", "TIMEOUT", "9"]),
             extended(9)
         );
+        // The last TIMEOUT counts, as on the server.
+        let twice = |a: &str, b: &str| {
+            wait(&[
+                "GRAPH.RO_QUERY",
+                "g",
+                "RETURN 1",
+                "TIMEOUT",
+                a,
+                "TIMEOUT",
+                b,
+            ])
+        };
+        assert_eq!(twice("20", "20000"), extended(20000));
+        assert_eq!(twice("20000", "0"), Some(default));
         // None, 0 (the server's default) or an unreadable value: the client's
         // own timeout; the server reports a bad value.
         for args in [
