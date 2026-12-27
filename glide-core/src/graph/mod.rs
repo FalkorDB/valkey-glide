@@ -66,8 +66,8 @@ use redis::cluster_routing::RoutingInfo;
 use redis::{Cmd, RedisResult, Value, cmd};
 
 pub(crate) use admin::{
-    GraphAdminKind, check_admin_args, refuse_queued_admin_reply, shape_admin_reply,
-    typed_admin_command, with_command_policy,
+    GraphAdminKind, check_admin_args, combine_admin_reply, per_node_routing,
+    refuse_queued_admin_reply, shape_admin_reply, typed_admin_command,
 };
 pub(crate) use decode::decode_reply;
 pub(crate) use error::{GraphError, GraphResult, UnsupportedPlace};
