@@ -19,7 +19,9 @@ use glide::{
     CustomCommand, GlideClient, GlideClientConfiguration, GlideClusterClient,
     GlideClusterClientConfiguration, GlideError, ProtocolVersion, ValkeyValue,
 };
-use glide::{GraphCommands, GraphParam, GraphParams, GraphQueryOptions, GraphValue, params};
+use glide::{
+    Edge, GraphCommands, GraphParam, GraphParams, GraphQueryOptions, GraphValue, Node, Path, params,
+};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -170,6 +172,68 @@ graph_test!(ro_query_reads_the_graph, client, {
         .unwrap();
     let values: Vec<i64> = res.rows().map(|r| r.get("v").unwrap()).collect();
     assert_eq!(values, [1, 2]);
+    delete(&client, &graph).await;
+});
+
+graph_test!(nodes_edges_and_paths_come_back_typed, client, {
+    let graph = graph_name("entities");
+    client
+        .graph_query(
+            graph.as_str(),
+            "CREATE (:P:Q {name: 'a', n: 1})-[:K {w: 2}]->(:R)",
+            GraphQueryOptions::default(),
+        )
+        .await
+        .unwrap();
+    let res = client
+        .graph_ro_query(
+            graph.as_str(),
+            "MATCH p = (a:P)-[k:K]->(b) RETURN a, k, b, p",
+            GraphQueryOptions::default(),
+        )
+        .await
+        .unwrap();
+    let row = res.rows().next().unwrap();
+    let (a, k, b, p): (Node, Edge, Node, Path) = (
+        row.get("a").unwrap(),
+        row.get("k").unwrap(),
+        row.get("b").unwrap(),
+        row.get("p").unwrap(),
+    );
+    assert_eq!(a.labels, ["P", "Q"]);
+    assert_eq!(a.get::<String>("name").unwrap(), "a");
+    assert_eq!(a.get::<i64>("n").unwrap(), 1);
+    assert_eq!(k.relationship_type, "K");
+    assert_eq!(k.endpoints(), (a.id, b.id));
+    assert_eq!(k.get::<i64>("w").unwrap(), 2);
+    assert_eq!(b.labels, ["R"]);
+    let segments: Vec<_> = p.segments().collect();
+    assert_eq!(segments, [(&a, &k, &b)]);
+    delete(&client, &graph).await;
+});
+
+graph_test!(a_node_id_is_a_query_parameter, client, {
+    let graph = graph_name("node_id");
+    two_nodes(&client, &graph).await;
+    let res = client
+        .graph_ro_query(
+            graph.as_str(),
+            "MATCH (p:P {v: 2}) RETURN p",
+            GraphQueryOptions::default(),
+        )
+        .await
+        .unwrap();
+    let node: Node = res.rows().next().unwrap().get(0).unwrap();
+    let res = client
+        .graph_ro_query(
+            graph.as_str(),
+            "MATCH (p) WHERE id(p) = $id RETURN p.v",
+            GraphQueryOptions::default().params(params! { "id" => node.id }),
+        )
+        .await
+        .unwrap();
+    let v: i64 = res.rows().next().unwrap().get(0).unwrap();
+    assert_eq!(v, 2);
     delete(&client, &graph).await;
 });
 
