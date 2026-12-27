@@ -2041,6 +2041,26 @@ mod schema_cache {
         });
     }
 
+    /// A raw \`GRAPH.QUERY\` (a custom command) goes out as written, with no
+    /// \`SCHEMA_HASH\`, returns the raw reply, and leaves the cache alone.
+    #[test]
+    fn a_raw_graph_query_sends_no_hash_and_keeps_its_reply() {
+        let mock = primary();
+        let mut raw = redis::cmd("GRAPH.QUERY");
+        raw.arg("g").arg(QUERY).arg("--compact");
+        let raw_reply = node_reply(0, names(11, &["A"]));
+        mock.add_response(&raw, raw_reply.clone());
+        mock.add_response(&sent("g", 0), node_reply(0, names(11, &["A"])));
+        block_on_all(async {
+            let mut client = client(&mock).await;
+            let got = client.send_command(&mut raw.clone(), None).await.unwrap();
+            assert_eq!(got, redis::parse_redis_value(raw_reply.as_bytes()).unwrap());
+            // The raw reply's names weren't cached: the typed query sends 0.
+            let query = GraphQuery::new(GraphQueryKind::Query, "g", QUERY).unwrap();
+            client.send_graph_command(&query, None).await.unwrap();
+        });
+    }
+
     #[test]
     fn the_bindings_path_sends_the_hash_too() {
         let mock = primary();
