@@ -34,10 +34,11 @@
 //!   or map takes two, so a value nested about 49 levels deep exceeds it.
 //!   A parameter may be nested up to 100 levels, an input bound only: one
 //!   nested past about 49 can be sent but not returned.
-//! - Nodes, edges and paths need FalkorDB 6.2 or later, which sends the
-//!   graph's names for `SCHEMA_HASH` (checked on 6.2.0 and 6.4.0). An
-//!   older server ignores the argument (checked on 4.10.3): plain values
-//!   decode, and an entity fails as having no graph schema.
+//! - Typed queries need FalkorDB 6.2.0 or later, which answers
+//!   `SCHEMA_HASH` (checked on 6.2.0 and 6.4.0). An older server ignores the
+//!   argument (checked on 4.10.3), and the call fails with "server does not
+//!   support SCHEMA_HASH; FalkorDB 6.2.0 or later is required" after the
+//!   query ran.
 //! - FalkorDB enforces a write's `TIMEOUT` only when the server sets
 //!   `TIMEOUT_DEFAULT` or `TIMEOUT_MAX`, so the client can give up on a write
 //!   that later finishes.

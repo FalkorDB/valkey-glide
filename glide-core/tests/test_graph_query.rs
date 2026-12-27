@@ -2017,6 +2017,30 @@ mod schema_cache {
         });
     }
 
+    /// A server older than FalkorDB 6.2.0 ignores `SCHEMA_HASH` and sends no
+    /// schema element: the call fails, saying so, even for plain values.
+    #[test]
+    fn a_reply_without_the_schema_element_fails_as_an_old_server() {
+        let mock = primary();
+        let header = array(&[array(&[int(1), bulk("n")])]);
+        let rows = array(&[array(&[array(&[int(3), int(1)])])]);
+        let stats = array(&[bulk("Cached execution: 0")]);
+        mock.add_response(&sent("g", 0), array(&[header, rows, stats]));
+        block_on_all(async {
+            let mut client = client(&mock).await;
+            let query = GraphQuery::new(GraphQueryKind::Query, "g", QUERY).unwrap();
+            let err = client.send_graph_command(&query, None).await.unwrap_err();
+            let text = err.to_string();
+            assert!(
+                text.contains(
+                    "server does not support SCHEMA_HASH; FalkorDB 6.2.0 or later is required"
+                ),
+                "{text}"
+            );
+            assert!(text.contains("ran on the server"), "{text}");
+        });
+    }
+
     #[test]
     fn the_bindings_path_sends_the_hash_too() {
         let mock = primary();
