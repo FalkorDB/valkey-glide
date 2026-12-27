@@ -123,7 +123,9 @@ fn masking_pattern(cmd_name: &str) -> MaskingPattern {
 /// Serialize command arguments for `db.query.text`, hiding sensitive values
 /// according to the command's `MaskingPattern`.
 pub fn serialize_query_text(cmd: &Cmd) -> Option<String> {
-    if cmd.is_typed_graph_call() {
+    // Typed queries only: a typed server-wide command (`GRAPH.CONFIG SET`)
+    // is masked like the raw one, as `Client::send_graph_admin_command` sends it.
+    if cmd.is_typed_graph_call() && crate::graph::GraphAdminKind::of(cmd).is_none() {
         return serialize_typed_graph_call(cmd);
     }
     let mut args = cmd.args_iter().filter_map(|arg| match arg {
@@ -378,6 +380,16 @@ mod tests {
         assert_eq!(text, "GRAPH.QUERY ? ? ? ? ? ? ? ?");
         let bare = crate::graph::typed_command(crate::graph::GraphQueryKind::Query);
         assert_eq!(serialize_query_text(&bare).unwrap(), "GRAPH.QUERY");
+    }
+
+    #[test]
+    fn a_typed_admin_command_is_masked_like_the_raw_one() {
+        let mut typed = crate::graph::typed_admin_command(crate::graph::GraphAdminKind::ConfigSet);
+        typed.arg("TIMEOUT").arg("5");
+        let raw = make_cmd("GRAPH.CONFIG", &["SET", "TIMEOUT", "5"]);
+        let text = serialize_query_text(&raw).unwrap();
+        assert_eq!(serialize_query_text(&typed).unwrap(), text);
+        assert!(!text.contains("TIMEOUT") && !text.contains('5'), "{text}");
     }
 
     #[test]

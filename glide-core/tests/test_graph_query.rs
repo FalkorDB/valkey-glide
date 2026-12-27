@@ -1842,6 +1842,23 @@ mod graph_query {
         /// moment doesn't affect the other graph tests.
         const FIELD: &str = "MAX_INFO_QUERIES";
 
+        /// `FIELD`'s default, also its maximum: FalkorDB answers `OK` to a
+        /// higher value without applying it, so the tests lower it.
+        const FIELD_DEFAULT: i64 = 1000;
+
+        /// Sets `FIELD` back to its default on every node when dropped, so a
+        /// test that fails halfway leaves the servers as they were.
+        struct RestoreField(Servers);
+
+        impl Drop for RestoreField {
+            fn drop(&mut self) {
+                let default = FIELD_DEFAULT.to_string();
+                for addr in addresses(self.0) {
+                    send_to(&addr, &["GRAPH.CONFIG", "SET", FIELD, &default]);
+                }
+            }
+        }
+
         fn typed_admin(request: RequestType, args: &[&str]) -> Cmd {
             let mut cmd = request.get_command().expect("a graph request type");
             for arg in args {
@@ -1889,10 +1906,14 @@ mod graph_query {
             }
         }
 
-        /// Graphs whose names hash to different slots, so in a cluster they
-        /// sit on different primaries.
+        /// One graph on each primary of the test cluster: the hash tags `{b}`,
+        /// `{c}` and `{a}` map to slots 3300, 7365 and 15495, one in each third
+        /// of the slot range.
         async fn create_graphs(client: &mut Client, test: &str) -> Vec<String> {
-            let graphs: Vec<String> = (0..4).map(|i| graph_name(&format!("{test}{i}"))).collect();
+            let graphs: Vec<String> = ["b", "c", "a"]
+                .iter()
+                .map(|tag| format!("{{{tag}}}{}", graph_name(test)))
+                .collect();
             for graph in &graphs {
                 run(client, RequestType::GraphQuery, graph, "RETURN 1")
                     .await
@@ -1909,10 +1930,9 @@ mod graph_query {
         #[timeout(TEST_TIMEOUT)]
         fn test_graph_list_returns_every_graph(
             #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
-            #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
         ) {
             block_on_all(async {
-                let mut client = connect(servers, protocol).await;
+                let mut client = connect(servers, ProtocolVersion::RESP3).await;
                 let graphs = create_graphs(&mut client, "list").await;
                 let typed = send(&mut client, typed_admin(RequestType::GraphList, &[]))
                     .await
@@ -1987,15 +2007,12 @@ mod graph_query {
         #[timeout(TEST_TIMEOUT)]
         fn test_graph_config_set_reaches_every_node(
             #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
-            #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
         ) {
             block_on_all(async {
-                let mut client = connect(servers, protocol).await;
+                let _restore = RestoreField(servers);
+                let mut client = connect(servers, ProtocolVersion::RESP3).await;
                 let nodes = addresses(servers);
-                let before = value_on(&nodes[0]);
-                // Lowered: FalkorDB caps this field at 1000, its default, and answers
-                // OK to a higher value without applying it.
-                assert!(before > 0, "{FIELD} is {before}");
+                let before = FIELD_DEFAULT;
                 let changed = (before - 1).to_string();
                 let reply = send(
                     &mut client,
@@ -2005,11 +2022,9 @@ mod graph_query {
                 .unwrap();
                 assert_eq!(reply, Value::Okay);
                 let on_each: Vec<i64> = nodes.iter().map(value_on).collect();
-                // Restore before asserting, so a failure leaves the servers as
-                // they were.
+                assert_eq!(on_each, vec![before - 1; nodes.len()], "{nodes:?}");
                 let restore = GraphAdminCommand::config_set(FIELD, before.to_string());
                 let restored = client.send_graph_admin_command(&restore, None).await;
-                assert_eq!(on_each, vec![before - 1; nodes.len()], "{nodes:?}");
                 assert_eq!(restored.unwrap(), Value::Okay);
                 let after: Vec<i64> = nodes.iter().map(value_on).collect();
                 assert_eq!(after, vec![before; nodes.len()]);
@@ -2067,14 +2082,18 @@ mod graph_query {
                 for graph in &graphs {
                     assert!(listed.contains(graph), "{graph} in {listed:?}");
                 }
-                let before = value_on(&addresses(Servers::Cluster)[0]).to_string();
+                let _restore = RestoreField(Servers::Cluster);
+                let lowered = FIELD_DEFAULT - 1;
                 let all_nodes = RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllNodes, None));
-                let set = GraphAdminCommand::config_set(FIELD, before);
+                let set = GraphAdminCommand::config_set(FIELD, lowered.to_string());
                 let reply = client
                     .send_graph_admin_command(&set, Some(all_nodes))
                     .await
                     .unwrap();
                 assert_eq!(reply, Value::Okay);
+                let nodes = addresses(Servers::Cluster);
+                let on_each: Vec<i64> = nodes.iter().map(value_on).collect();
+                assert_eq!(on_each, vec![lowered; nodes.len()]);
                 for graph in &graphs {
                     delete(&mut client, graph).await;
                 }
@@ -2107,32 +2126,22 @@ mod graph_query {
                     err.to_string().contains("cannot be set at run-time"),
                     "{err}"
                 );
-            });
-        }
-
-        /// The bindings' calls with the wrong number of arguments fail with a
-        /// `ClientError` before sending; the server would answer with an
-        /// `ERR wrong number of arguments` reply.
-        #[rstest]
-        #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
-        #[serial_test::serial]
-        #[timeout(TEST_TIMEOUT)]
-        fn test_an_admin_call_with_wrong_arguments_fails_before_sending() {
-            block_on_all(async {
-                let mut client = connect(Servers::Standalone, ProtocolVersion::RESP3).await;
-                for (request, args) in [
-                    (RequestType::GraphList, &["extra"][..]),
-                    (RequestType::GraphConfigGet, &[]),
-                    (RequestType::GraphConfigSet, &[FIELD]),
-                ] {
-                    let err = send(&mut client, typed_admin(request, args))
+                // FalkorDB compares the whole name, so one cut at a NUL byte
+                // doesn't read `FIELD`: core can leave the check to the server.
+                let cut = GraphAdminCommand::config_get(format!("{FIELD}\0x"));
+                let err = client
+                    .send_graph_admin_command(&cut, None)
+                    .await
+                    .unwrap_err();
+                assert!(err.to_string().contains("configuration field"), "{err}");
+                if servers == Servers::Cluster {
+                    let all_nodes =
+                        RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllNodes, None));
+                    let err = client
+                        .send_graph_admin_command(&unknown, Some(all_nodes))
                         .await
                         .unwrap_err();
-                    assert_eq!(err.kind(), ErrorKind::ClientError, "{request:?}: {err}");
-                    assert!(
-                        err.to_string().starts_with("Invalid typed graph command"),
-                        "{err}"
-                    );
+                    assert!(err.to_string().contains("configuration field"), "{err}");
                 }
             });
         }

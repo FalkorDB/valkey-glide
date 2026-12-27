@@ -10,7 +10,7 @@ use redis::{ErrorKind, RedisError, ServerError};
 pub(crate) type GraphResult<T> = Result<T, GraphError>;
 
 /// How a typed graph call failed, as the graph module reports it. The
-/// variants say whether the query reached the server, which decides whether
+/// variants say whether the command reached the server, which decides whether
 /// sending it again is safe. Each becomes a [`RedisError`] in one place, the
 /// `From` impl below; until the bindings get their own error codes (#8280),
 /// they tell these apart by error kind and message.
@@ -26,8 +26,8 @@ pub(crate) enum GraphError {
     /// Ran on the server, but the reply didn't decode. A write is not undone,
     /// and sending it again repeats it.
     Undecodable(String),
-    /// The server's own error, unchanged: a Cypher error, or `GRAPH.RO_QUERY`
-    /// given a write.
+    /// The server's own error, unchanged: a Cypher error, `GRAPH.RO_QUERY`
+    /// given a write, or an unknown config field.
     Server(RedisError),
 }
 
@@ -39,7 +39,7 @@ pub(crate) enum UnsupportedPlace {
     Batch,
     /// A scoped connection, which also skips the graph hook.
     ScopedConnection,
-    /// A raw `MULTI` is open: the server would only queue the query, and
+    /// A raw `MULTI` is open: the server would only queue the command, and
     /// `EXEC` would return its reply undecoded.
     OpenMulti,
 }

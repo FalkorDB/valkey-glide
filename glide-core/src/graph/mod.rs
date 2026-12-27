@@ -66,8 +66,8 @@ use redis::cluster_routing::RoutingInfo;
 use redis::{Cmd, RedisResult, Value, cmd};
 
 pub(crate) use admin::{
-    GraphAdminKind, check as admin_check, shape as shape_admin_reply, typed_admin_command,
-    with_command_policy,
+    GraphAdminKind, check_admin_args, refuse_queued_admin_reply, shape_admin_reply,
+    typed_admin_command, with_command_policy,
 };
 pub(crate) use decode::decode_reply;
 pub(crate) use error::{GraphError, GraphResult, UnsupportedPlace};
@@ -357,7 +357,7 @@ pub(crate) fn refuse_typed(cmd: &Cmd, place: UnsupportedPlace) -> GraphResult<()
 /// Fails a typed graph call whose reply is `QUEUED`: a transaction was open on
 /// the connection although the client's tracking said otherwise (a raw
 /// `DISCARD` the server rejected, a `MULTI` that only some nodes accepted). The
-/// server queued the query, so `EXEC` will run it and return its raw reply;
+/// server queued the command, so `EXEC` will run it and return its raw reply;
 /// nothing has run yet.
 pub(crate) fn refuse_queued(reply: &Value) -> GraphResult<()> {
     if matches!(reply, Value::SimpleString(status) if status == "QUEUED") {
