@@ -595,7 +595,8 @@ macro_rules! impl_graph_dispatch {
             ) -> ValkeyFuture<'a, ValkeyValue> {
                 let mut client = self.inner.clone();
                 let command = request.into_command();
-                // glide-core sets a multi-node route's reply policy from the command.
+                // glide-core merges a multi-node route's replies as the command's policy
+                // would, after checking each node's for QUEUED.
                 let routing = route.map(|r| r.to_routing_info(None));
                 Box::pin(async move {
                     let value = client
