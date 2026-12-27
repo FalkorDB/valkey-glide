@@ -156,6 +156,7 @@ pub use commands::graph::GraphRow;
 pub use commands::graph::GraphRows;
 pub use commands::graph::GraphStatistics;
 pub use commands::graph::GraphValue;
+pub use commands::graph::{Edge, EdgeId, Node, NodeId, Path, Properties};
 pub use commands::set::SIsMemberStatusCode;
 pub use commands::sorted_set::AggregationType;
 pub use commands::sorted_set::LexBound;

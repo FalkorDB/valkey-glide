@@ -28,12 +28,51 @@
 //! keep FalkorDB's raw replies.
 //!
 //! This version decodes null, string, integer, boolean, double, list and map
-//! values. A query that returns a node, an edge, a path, a point, a vector or
-//! a temporal value fails with a [`GlideError::Request`] that gives the
-//! cell's row and column by position, counting from 1 (`row 1, column 2`
-//! is `get(1)` of the first row). The query still runs on the server, so
-//! a write is applied even when its result can't be decoded: return
-//! properties (`n.name`) rather than the node itself.
+//! values, and nodes, edges and paths ([`Node`], [`Edge`], [`Path`]), with
+//! their labels, relationship types and property names. A node's or an
+//! edge's properties come in the graph's property-key order, the order in
+//! which each key first appeared in the graph, not the order the query wrote
+//! them. The server reuses the IDs of deleted entities.
+//!
+//! ```rust,no_run
+//! use glide::commands::graph::{GraphCommands, GraphQueryOptions, Node, Path};
+//! use glide::params;
+//! # async fn demo(client: glide::GlideClient) -> glide::ValkeyResult<()> {
+//! let res = client
+//!     .graph_ro_query(
+//!         "social",
+//!         "MATCH p = (a:Person)-[:KNOWS]->(b) RETURN a, p",
+//!         GraphQueryOptions::default(),
+//!     )
+//!     .await?;
+//! for row in &res {
+//!     let a: Node = row.get("a")?;
+//!     let name: Option<String> = a.get("name")?;
+//!     let path: Path = row.get("p")?;
+//!     for (from, edge, to) in path.segments() {
+//!         println!("{} -[{}]- {}", from.id, edge.relationship_type, to.id);
+//!     }
+//!     // An ID is an integer parameter.
+//!     let again = client
+//!         .graph_ro_query(
+//!             "social",
+//!             "MATCH (n) WHERE id(n) = $id RETURN n",
+//!             GraphQueryOptions::default().params(params! { "id" => a.id }),
+//!         )
+//!         .await?;
+//! #   let _ = (name, again);
+//! }
+//! # Ok(()) }
+//! ```
+//!
+//! A query that returns a point, a vector or a temporal value fails with a
+//! [`GlideError::Request`] that gives the cell's row and column by position,
+//! counting from 1 (`row 1, column 2` is `get(1)` of the first row). The
+//! query still runs on the server, so a write is applied even when its
+//! result can't be decoded: return the value's parts (`p.latitude`) instead.
+//!
+//! Typed graph calls need FalkorDB 6.2.0 or later; on an older server they
+//! fail with "server does not support SCHEMA_HASH" after the query ran.
 //!
 //! GLIDE's reply parser caps a reply at 100 nested RESP levels, and a list or
 //! map in the compact reply takes two, so a value can nest at most 48 lists
@@ -93,7 +132,9 @@ use glide_core::graph::{GraphQuery, GraphQueryKind};
 use std::collections::HashMap;
 use std::time::Duration;
 
+mod entities;
 mod params;
+pub use entities::{Edge, EdgeId, Node, NodeId, Path, Properties};
 #[doc(hidden)]
 pub use params::check_param_name;
 pub use params::{GraphParam, GraphParams};
@@ -314,6 +355,12 @@ pub enum GraphValue {
     /// unique. Read it as a `HashMap` with [`GraphRow::get`] when the order
     /// doesn't matter.
     Map(Vec<(String, GraphValue)>),
+    /// A node.
+    Node(Node),
+    /// An edge (a relationship).
+    Edge(Edge),
+    /// A path: nodes joined by edges.
+    Path(Path),
 }
 
 impl GraphValue {
@@ -334,12 +381,22 @@ impl GraphValue {
                     .map(GraphValue::from_core)
                     .collect::<Result<_, _>>()?,
             ),
-            Core::Map(map) => GraphValue::Map(
-                map.into_entries()
-                    .into_iter()
-                    .map(|(k, v)| Ok((k, GraphValue::from_core(v)?)))
-                    .collect::<Result<_, &str>>()?,
-            ),
+            Core::Map(entries) => GraphValue::Map(properties_from_core(entries)?),
+            Core::Node(node) => GraphValue::Node(node_from_core(node)?),
+            Core::Edge(edge) => GraphValue::Edge(edge_from_core(edge)?),
+            Core::Path(path) => {
+                let (nodes, edges) = path.into_parts();
+                GraphValue::Path(Path {
+                    nodes: nodes
+                        .into_iter()
+                        .map(node_from_core)
+                        .collect::<Result<_, _>>()?,
+                    edges: edges
+                        .into_iter()
+                        .map(edge_from_core)
+                        .collect::<Result<_, _>>()?,
+                })
+            }
             // Core's enum is non-exhaustive, so a type core adds later lands
             // here with no build error.
             _ => return Err(NO_CLIENT_TYPE),
@@ -356,8 +413,38 @@ impl GraphValue {
             GraphValue::Double(_) => "double",
             GraphValue::List(_) => "list",
             GraphValue::Map(_) => "map",
+            GraphValue::Node(_) => "node",
+            GraphValue::Edge(_) => "edge",
+            GraphValue::Path(_) => "path",
         }
     }
+}
+
+fn properties_from_core(map: glide_core::graph::GraphMap) -> Result<Properties, &'static str> {
+    map.into_entries()
+        .into_iter()
+        .map(|(k, v)| Ok((k, GraphValue::from_core(v)?)))
+        .collect()
+}
+
+fn node_from_core(node: glide_core::graph::GraphNode) -> Result<Node, &'static str> {
+    let (id, labels, properties) = node.into_parts();
+    Ok(Node {
+        id: NodeId::new(id),
+        labels,
+        properties: properties_from_core(properties)?,
+    })
+}
+
+fn edge_from_core(edge: glide_core::graph::GraphEdge) -> Result<Edge, &'static str> {
+    let (id, relationship_type, source, destination, properties) = edge.into_parts();
+    Ok(Edge {
+        id: EdgeId::new(id),
+        relationship_type,
+        source: NodeId::new(source),
+        destination: NodeId::new(destination),
+        properties: properties_from_core(properties)?,
+    })
 }
 
 /// The detail of the error for a value type core decoded but this client has
@@ -641,7 +728,7 @@ pub trait FromGraphValue: Sized {
     fn from_graph_value(value: &GraphValue) -> ValkeyResult<Self>;
 }
 
-fn mismatch<T>(expected: &str, got: &GraphValue) -> ValkeyResult<T> {
+pub(super) fn mismatch<T>(expected: &str, got: &GraphValue) -> ValkeyResult<T> {
     Err(GlideError::Request(format!(
         "expected {expected}, got {}",
         got.type_name()
@@ -1140,9 +1227,6 @@ mod tests {
         let mut paths: Vec<_> = entries
             .map(|entry| entry.unwrap().path())
             .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-            // Nodes, edges and paths decode in this client from the next
-            // change on; core decodes them already.
-            .filter(|path| !path.ends_with("query_entities.json"))
             .collect();
         paths.sort();
         assert!(!paths.is_empty(), "no fixture files in {}", dir.display());
@@ -1193,12 +1277,40 @@ mod tests {
                 (GraphValue::List(g), Json::Array(w)) => {
                     g.len() == w.len() && g.iter().zip(w).all(|(g, w)| same(g, w))
                 }
-                (GraphValue::Map(g), Json::Object(w)) => {
-                    g.len() == w.len()
-                        && g.iter().all(|(k, v)| w.get(k).is_some_and(|w| same(v, w)))
+                (GraphValue::Map(g), Json::Object(w)) => same_properties(g, w),
+                (GraphValue::Node(g), Json::Object(w)) => {
+                    w.get("node").is_some_and(|w| same_node(g, w))
                 }
+                (GraphValue::Edge(g), Json::Object(w)) => {
+                    w.get("edge").is_some_and(|w| same_edge(g, w))
+                }
+                (GraphValue::Path(g), Json::Object(w)) => w.get("path").is_some_and(|w| {
+                    let (nodes, edges) = (
+                        w["nodes"].as_array().unwrap(),
+                        w["edges"].as_array().unwrap(),
+                    );
+                    g.nodes.len() == nodes.len()
+                        && g.edges.len() == edges.len()
+                        && g.nodes.iter().zip(nodes).all(|(g, w)| same_node(g, w))
+                        && g.edges.iter().zip(edges).all(|(g, w)| same_edge(g, w))
+                }),
                 _ => false,
             }
+        }
+        fn same_properties(g: &[(String, GraphValue)], w: &serde_json::Map<String, Json>) -> bool {
+            g.len() == w.len() && g.iter().all(|(k, v)| w.get(k).is_some_and(|w| same(v, w)))
+        }
+        fn same_node(g: &Node, w: &Json) -> bool {
+            w["id"].as_i64() == Some(g.id.get())
+                && w["labels"] == serde_json::json!(g.labels)
+                && same_properties(&g.properties, w["properties"].as_object().unwrap())
+        }
+        fn same_edge(g: &Edge, w: &Json) -> bool {
+            w["id"].as_i64() == Some(g.id.get())
+                && w["type"].as_str() == Some(g.relationship_type.as_str())
+                && w["source"].as_i64() == Some(g.source.get())
+                && w["destination"].as_i64() == Some(g.destination.get())
+                && same_properties(&g.properties, w["properties"].as_object().unwrap())
         }
 
         // The keys of a map in `server_reply`, in the server's order, at every
@@ -1206,24 +1318,47 @@ mod tests {
         fn map_keys(got: &GraphValue, out: &mut Vec<Vec<String>>) {
             match got {
                 GraphValue::List(items) => items.iter().for_each(|v| map_keys(v, out)),
-                GraphValue::Map(entries) => {
-                    out.push(entries.iter().map(|(k, _)| k.clone()).collect());
-                    entries.iter().for_each(|(_, v)| map_keys(v, out));
+                GraphValue::Map(entries) => properties_keys(entries, out),
+                GraphValue::Node(n) => properties_keys(&n.properties, out),
+                GraphValue::Edge(e) => properties_keys(&e.properties, out),
+                GraphValue::Path(p) => {
+                    p.nodes
+                        .iter()
+                        .for_each(|n| properties_keys(&n.properties, out));
+                    p.edges
+                        .iter()
+                        .for_each(|e| properties_keys(&e.properties, out));
                 }
                 _ => {}
             }
+        }
+        fn properties_keys(entries: &[(String, GraphValue)], out: &mut Vec<Vec<String>>) {
+            out.push(entries.iter().map(|(k, _)| k.clone()).collect());
+            entries.iter().for_each(|(_, v)| map_keys(v, out));
         }
         fn core_map_keys(got: &glide_core::graph::GraphValue, out: &mut Vec<Vec<String>>) {
             use glide_core::graph::GraphValue as Core;
             match got {
                 Core::List(items) => items.iter().for_each(|v| core_map_keys(v, out)),
-                Core::Map(map) => {
-                    let entries = map.entries();
-                    out.push(entries.iter().map(|(k, _)| k.clone()).collect());
-                    entries.iter().for_each(|(_, v)| core_map_keys(v, out));
+                Core::Map(entries) => core_keys(entries, out),
+                Core::Node(n) => core_keys(n.properties(), out),
+                Core::Edge(e) => core_keys(e.properties(), out),
+                Core::Path(p) => {
+                    p.nodes()
+                        .iter()
+                        .for_each(|n| core_keys(n.properties(), out));
+                    p.edges()
+                        .iter()
+                        .for_each(|e| core_keys(e.properties(), out));
                 }
                 _ => {}
             }
+        }
+
+        fn core_keys(map: &glide_core::graph::GraphMap, out: &mut Vec<Vec<String>>) {
+            let entries = map.entries();
+            out.push(entries.iter().map(|(k, _)| k.clone()).collect());
+            entries.iter().for_each(|(_, v)| core_map_keys(v, out));
         }
 
         for path in &paths {
