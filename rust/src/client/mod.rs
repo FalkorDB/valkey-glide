@@ -587,6 +587,24 @@ macro_rules! impl_graph_dispatch {
                     crate::commands::graph::GraphResult::from_core(reply)
                 })
             }
+
+            fn glide_graph_admin<'a>(
+                &'a self,
+                request: crate::commands::graph::GraphAdminRequest,
+                route: Option<crate::routes::Route>,
+            ) -> ValkeyFuture<'a, ValkeyValue> {
+                let mut client = self.inner.clone();
+                let command = request.into_command();
+                // glide-core sets a multi-node route's reply policy from the command.
+                let routing = route.map(|r| r.to_routing_info(None));
+                Box::pin(async move {
+                    let value = client
+                        .send_graph_admin_command(&command, routing)
+                        .await
+                        .map_err(GlideError::from_redis_error)?;
+                    ValkeyValue::from_redis(value)
+                })
+            }
         }
     };
 }

@@ -273,6 +273,18 @@ macro_rules! impl_sync_graph_dispatch {
                     request,
                 ))
             }
+
+            fn glide_graph_admin(
+                &self,
+                request: crate::commands::graph::GraphAdminRequest,
+                route: Option<crate::routes::Route>,
+            ) -> ValkeyResult<crate::value::ValkeyValue> {
+                runtime().block_on(crate::commands::graph::GraphDispatch::glide_graph_admin(
+                    &self.inner,
+                    request,
+                    route,
+                ))
+            }
         }
     };
 }
