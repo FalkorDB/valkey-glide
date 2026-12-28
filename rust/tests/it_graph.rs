@@ -20,9 +20,11 @@ use glide::{
     GlideClusterClientConfiguration, GlideError, ProtocolVersion, ValkeyValue,
 };
 use glide::{
-    Edge, GraphCommands, GraphParam, GraphParams, GraphQueryOptions, GraphValue, Node, Path, params,
+    Edge, GraphCommands, GraphParam, GraphParams, GraphQueryOptions, GraphSchemaCacheMetrics,
+    GraphValue, Node, Path, params,
 };
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -40,19 +42,39 @@ fn endpoints(variable: &str) -> Vec<(String, u16)> {
 }
 
 async fn standalone(protocol: ProtocolVersion) -> GlideClient {
+    standalone_with(protocol, |config| config).await
+}
+
+/// A standalone client whose configuration `configure` changes.
+async fn standalone_with(
+    protocol: ProtocolVersion,
+    configure: impl FnOnce(GlideClientConfiguration) -> GlideClientConfiguration,
+) -> GlideClient {
     let (host, port) = endpoints("GRAPH_STANDALONE_ENDPOINTS").remove(0);
     let config = GlideClientConfiguration::with_address(&host, port)
         .protocol(protocol)
         .request_timeout(Duration::from_secs(5));
-    GlideClient::connect(config).await.expect("connect")
+    GlideClient::connect(configure(config))
+        .await
+        .expect("connect")
 }
 
 async fn cluster(protocol: ProtocolVersion) -> GlideClusterClient {
+    cluster_with(protocol, |config| config).await
+}
+
+/// A cluster client whose configuration `configure` changes.
+async fn cluster_with(
+    protocol: ProtocolVersion,
+    configure: impl FnOnce(GlideClusterClientConfiguration) -> GlideClusterClientConfiguration,
+) -> GlideClusterClient {
     let (host, port) = endpoints("GRAPH_CLUSTER_ENDPOINTS").remove(0);
     let config = GlideClusterClientConfiguration::with_address(&host, port)
         .protocol(protocol)
         .request_timeout(Duration::from_secs(5));
-    GlideClusterClient::connect(config).await.expect("connect")
+    GlideClusterClient::connect(configure(config))
+        .await
+        .expect("connect")
 }
 
 /// A graph name no other test uses: the tests of one behaviour run in
@@ -91,36 +113,41 @@ async fn two_nodes<C: GraphCommands>(client: &C, graph: &str) {
 /// One test per behaviour, run on standalone and cluster with RESP2 and
 /// RESP3, as `common::matrix_test!` does. That macro can't be reused: it
 /// starts ephemeral Valkey servers, and these tests need FalkorDB's.
+/// `$client = |config| …` builds the client from a changed configuration;
+/// the closure is written once and applies to both configuration types.
 macro_rules! graph_test {
     ($name:ident, $client:ident, $body:block) => {
+        graph_test!($name, $client = |config| config, $body);
+    };
+    ($name:ident, $client:ident = |$config:ident| $configure:expr, $body:block) => {
         mod $name {
             use super::*;
 
             #[tokio::test]
             #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
             async fn standalone_resp2() {
-                let $client = standalone(ProtocolVersion::RESP2).await;
+                let $client = standalone_with(ProtocolVersion::RESP2, |$config| $configure).await;
                 $body
             }
 
             #[tokio::test]
             #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
             async fn standalone_resp3() {
-                let $client = standalone(ProtocolVersion::RESP3).await;
+                let $client = standalone_with(ProtocolVersion::RESP3, |$config| $configure).await;
                 $body
             }
 
             #[tokio::test]
             #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
             async fn cluster_resp2() {
-                let $client = cluster(ProtocolVersion::RESP2).await;
+                let $client = cluster_with(ProtocolVersion::RESP2, |$config| $configure).await;
                 $body
             }
 
             #[tokio::test]
             #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
             async fn cluster_resp3() {
-                let $client = cluster(ProtocolVersion::RESP3).await;
+                let $client = cluster_with(ProtocolVersion::RESP3, |$config| $configure).await;
                 $body
             }
         }
@@ -435,6 +462,62 @@ graph_test!(
             )
             .await;
         assert!(matches!(zero, Err(GlideError::Request(_))), "{zero:?}");
+    }
+);
+
+/// The schema cache counts as `(hits, misses, replacements, evictions,
+/// entries)`, so one assertion pins every accessor.
+fn counts(m: GraphSchemaCacheMetrics) -> (u64, u64, u64, u64, u64) {
+    (
+        m.hits(),
+        m.misses(),
+        m.replacements(),
+        m.evictions(),
+        m.entries(),
+    )
+}
+
+graph_test!(
+    the_first_query_on_a_graph_misses_and_the_next_ones_hit,
+    client,
+    {
+        let graph = graph_name("schema-hits");
+        // A raw command doesn't use the cache, so the typed reads below are the
+        // only ones counted.
+        client
+            .custom_command(&["GRAPH.QUERY", graph.as_str(), "CREATE (:A)"])
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            client
+                .graph_ro_query(&graph, "MATCH (a:A) RETURN a", GraphQueryOptions::default())
+                .await
+                .unwrap();
+        }
+        assert_eq!(counts(client.graph_schema_cache_metrics()), (2, 1, 0, 0, 1));
+        delete(&client, &graph).await;
+    }
+);
+
+graph_test!(
+    a_schema_cache_of_one_graph_evicts_the_others,
+    client = |config| config.graph_schema_cache_size(NonZeroU32::MIN),
+    {
+        let graphs = [
+            graph_name("evict-a"),
+            graph_name("evict-b"),
+            graph_name("evict-c"),
+        ];
+        for graph in &graphs {
+            client
+                .graph_query(graph, "CREATE (:A)", GraphQueryOptions::default())
+                .await
+                .unwrap();
+        }
+        assert_eq!(counts(client.graph_schema_cache_metrics()), (0, 3, 0, 2, 1));
+        for graph in &graphs {
+            delete(&client, graph).await;
+        }
     }
 );
 

@@ -8,6 +8,7 @@ use super::common::{
     split_connection_addr, to_redis_connection_info,
 };
 use glide_core::client::ConnectionRequest;
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 /// Configuration for a **standalone** (non-cluster) GLIDE client.
@@ -54,6 +55,11 @@ pub struct GlideClientConfiguration {
     /// [`Self::client_identity`]. Only meaningful together with
     /// [`TlsConfig::SecureTls`].
     pub client_identity: Option<ClientIdentity>,
+    /// How many graphs the typed graph commands keep label, relationship
+    /// type and property key names for. Set with
+    /// [`Self::graph_schema_cache_size`]; `None` keeps 256. The cache grows
+    /// as graphs arrive, so a large size costs nothing until it is used.
+    pub graph_schema_cache_size: Option<NonZeroU32>,
 }
 
 impl_common_config_builders!(GlideClientConfiguration);
@@ -79,6 +85,7 @@ impl GlideClientConfiguration {
             force_pubsub_channel: false,
             root_certs: Vec::new(),
             client_identity: None,
+            graph_schema_cache_size: None,
         }
     }
 

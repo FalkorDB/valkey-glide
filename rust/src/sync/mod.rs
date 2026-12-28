@@ -280,6 +280,32 @@ macro_rules! impl_sync_graph_dispatch {
 impl_sync_graph_dispatch!(SyncGlideClient);
 impl_sync_graph_dispatch!(SyncGlideClusterClient);
 
+macro_rules! impl_sync_graph_schema_cache_metrics {
+    ($ty:ty) => {
+        impl $ty {
+            /// How this client's typed graph queries used its graph schema
+            /// cache, and how many graphs it holds now. Read locally, without
+            /// a request; it never fails. Set the cache's size with
+            /// `graph_schema_cache_size` on the configuration.
+            ///
+            /// ```rust,no_run
+            /// # fn demo(client: glide::sync::SyncGlideClient) {
+            /// let metrics = client.graph_schema_cache_metrics();
+            /// println!("{} graphs cached", metrics.entries());
+            /// # }
+            /// ```
+            pub fn graph_schema_cache_metrics(
+                &self,
+            ) -> crate::commands::graph::GraphSchemaCacheMetrics {
+                self.inner.graph_schema_cache_metrics()
+            }
+        }
+    };
+}
+
+impl_sync_graph_schema_cache_metrics!(SyncGlideClient);
+impl_sync_graph_schema_cache_metrics!(SyncGlideClusterClient);
+
 // ---- Pipeline dispatch ------------------------------------------------------
 
 macro_rules! impl_sync_pipeline_dispatch {
@@ -302,3 +328,26 @@ macro_rules! impl_sync_pipeline_dispatch {
 
 impl_sync_pipeline_dispatch!(SyncGlideClient);
 impl_sync_pipeline_dispatch!(SyncGlideClusterClient);
+
+#[cfg(test)]
+mod graph_schema_cache_tests {
+    use super::*;
+    use crate::client::graph_schema_cache_tests::{counts, dead_port};
+
+    // Plain tests: a blocking client panics inside a Tokio runtime.
+    #[test]
+    fn a_new_blocking_standalone_client_has_an_empty_schema_cache() {
+        let config =
+            GlideClientConfiguration::with_address("127.0.0.1", dead_port()).lazy_connect(true);
+        let client = SyncGlideClient::connect(config).expect("a lazy client");
+        assert_eq!(counts(client.graph_schema_cache_metrics()), (0, 0, 0, 0, 0));
+    }
+
+    #[test]
+    fn a_new_blocking_cluster_client_has_an_empty_schema_cache() {
+        let config = GlideClusterClientConfiguration::with_address("127.0.0.1", dead_port())
+            .lazy_connect(true);
+        let client = SyncGlideClusterClient::connect(config).expect("a lazy client");
+        assert_eq!(counts(client.graph_schema_cache_metrics()), (0, 0, 0, 0, 0));
+    }
+}
