@@ -109,6 +109,7 @@ from .commands.server_modules.ft_options.ft_search_options import (
     ShardScope,
 )
 from .commands.server_modules.graph import (
+    GraphConstraint,
     GraphIndex,
     GraphResult,
     GraphStatistics,
@@ -365,6 +366,7 @@ __all__ = [
     "GraphResult",
     "GraphStatistics",
     "GraphIndex",
+    "GraphConstraint",
     # Json
     "json_batch",
     "JsonGetOptions",

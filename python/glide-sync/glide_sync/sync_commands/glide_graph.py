@@ -58,21 +58,35 @@ with `glide_graph.RangeIndex(glide_graph.node("Person"), ["name", "age"])` or
 `glide_graph.edge("KNOWS")`; the index types live in this module.
 Full-text, vector and CCH indexes come in a later version; `list_indices`
 shows full-text and vector indexes as `UnsupportedIndex` entries.
+
+`create_constraint`, `drop_constraint` and `list_constraints` manage unique
+and mandatory constraints, built with
+`glide_graph.Constraint.unique(glide_graph.node("Person"), ["email"])` or
+`glide_graph.Constraint.mandatory(...)`; the constraint types live in this
+module too. A unique constraint needs a range index on the same properties
+first.
 """
 
 from typing import Any, List, Mapping, Optional, cast
 
 from glide_shared.commands.server_modules.graph import (
+    Constraint,
+    ConstraintStatus,
     Entity,
+    GraphConstraint,
     GraphIndex,
     GraphResult,
     IndexState,
     IndexStatus,
     RangeIndex,
+    TConstraint,
     TIndex,
+    UnsupportedConstraint,
     UnsupportedIndex,
+    _created_constraint_status,
     _decode_query_reply,
     _GraphRequest,
+    _list_constraints_reply,
     _list_indices_reply,
     edge,
     node,
@@ -87,6 +101,9 @@ __all__ = [
     "create_index",
     "drop_index",
     "list_indices",
+    "create_constraint",
+    "drop_constraint",
+    "list_constraints",
     # Index types and builders, here rather than at the package root.
     "Entity",
     "GraphIndex",
@@ -97,6 +114,12 @@ __all__ = [
     "UnsupportedIndex",
     "edge",
     "node",
+    # Constraint types, here rather than at the package root.
+    "Constraint",
+    "ConstraintStatus",
+    "GraphConstraint",
+    "TConstraint",
+    "UnsupportedConstraint",
 ]
 
 
@@ -278,3 +301,109 @@ def list_indices(client: TGlideClient, graph: TEncodable) -> List[GraphIndex]:
     """
     request = _GraphRequest.list_indices(graph)
     return _list_indices_reply(client._graph_command(request))
+
+
+def create_constraint(
+    client: TGlideClient, graph: TEncodable, constraint: TConstraint
+) -> ConstraintStatus:
+    """
+    Creates a unique or mandatory constraint on `graph`
+    (`GRAPH.CONSTRAINT CREATE`), creating the graph if it doesn't exist.
+    It returns `ConstraintStatus.PENDING` at once, even for a constraint the
+    existing data will fail, or the re-create of a failed one (which stays
+    `FAILED`): FalkorDB checks the data afterwards, and `list_constraints`
+    shows `UNDER_CONSTRUCTION`, then `OPERATIONAL` or `FAILED`.
+
+    A unique constraint needs a range index on the same properties first
+    (`create_index`); while the constraint stands, FalkorDB refuses to drop
+    that index. FalkorDB's errors pass through as `RequestError` and may
+    quote the label, type or property name: a missing index, a constraint
+    that exists, a name that isn't an ASCII identifier (FalkorDB 6.4 accepts
+    only letters, digits and `_`, not starting with a digit, here, though
+    indexes take any name).
+
+    Args:
+        client (TGlideClient): The client to execute the command.
+        graph (TEncodable): The graph name, a key.
+        constraint (TConstraint): A `Constraint`, or a listed
+            `GraphConstraint`.
+
+        A value of another type raises `TypeError` before sending.
+        glide-core refuses before sending, with a `RequestError` that gives
+        positions and never names: no properties or one given twice, an empty
+        name or one with a backtick or a NUL byte, an
+        `UnsupportedConstraint`, or a graph name with a NUL byte.
+
+    Returns:
+        ConstraintStatus: `PENDING`, or `UNKNOWN` for a status this client
+        doesn't know.
+
+    Examples:
+        >>> person_email = (glide_graph.node("Person"), ["email"])
+        >>> glide_graph.create_index(
+        ...     client, "social", glide_graph.RangeIndex(*person_email)
+        ... )
+            'OK'
+        >>> glide_graph.create_constraint(
+        ...     client, "social", glide_graph.Constraint.unique(*person_email)
+        ... )
+            <ConstraintStatus.PENDING: 'PENDING'>
+    """
+    request = _GraphRequest.create_constraint(graph, constraint)
+    return _created_constraint_status(client._graph_command(request))
+
+
+def drop_constraint(
+    client: TGlideClient, graph: TEncodable, constraint: TConstraint
+) -> TOK:
+    """
+    Drops a constraint from `graph` (`GRAPH.CONSTRAINT DROP`). A listed
+    `GraphConstraint` drops as is, whatever its status. One that doesn't
+    exist raises FalkorDB's `RequestError`; on a graph that doesn't exist the
+    call raises and creates nothing.
+
+    Args:
+        client (TGlideClient): The client to execute the command.
+        graph (TEncodable): The graph name, a key.
+        constraint (TConstraint): A `Constraint`, or a listed
+            `GraphConstraint`. A listed `UnsupportedConstraint` raises
+            glide-core's `RequestError` before sending.
+
+        Refused before sending as `create_constraint` refuses.
+
+    Returns:
+        TOK: "OK".
+
+    Examples:
+        >>> for listed in glide_graph.list_constraints(client, "social"):
+        ...     if listed.status == glide_graph.ConstraintStatus.FAILED:
+        ...         glide_graph.drop_constraint(client, "social", listed)
+    """
+    request = _GraphRequest.drop_constraint(graph, constraint)
+    return cast(TOK, client._graph_command(request))
+
+
+def list_constraints(client: TGlideClient, graph: TEncodable) -> List[GraphConstraint]:
+    """
+    Lists `graph`'s constraints (`CALL db.constraints()` through
+    `GRAPH.RO_QUERY`), with their status. A constraint of a kind, or on an
+    entity type, this client doesn't know is an `UnsupportedConstraint`. A
+    graph that doesn't exist raises FalkorDB's `RequestError`, and isn't
+    created. It follows the client's read-from setting, so a replica may not
+    list a constraint just created.
+
+    Args:
+        client (TGlideClient): The client to execute the command.
+        graph (TEncodable): The graph name, a key. Another type raises
+            `TypeError` before sending.
+
+    Returns:
+        List[GraphConstraint]: The constraints. A reply this client can't
+        read raises `RequestError`, which never quotes a name.
+
+    Examples:
+        >>> glide_graph.list_constraints(client, "social")
+            [GraphConstraint(constraint=Constraint(kind='UNIQUE', on=Entity(kind='NODE', name='Person'), properties=('email',)), status=<ConstraintStatus.OPERATIONAL: 'OPERATIONAL'>)]
+    """
+    request = _GraphRequest.list_constraints(graph)
+    return _list_constraints_reply(client._graph_command(request))

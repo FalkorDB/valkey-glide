@@ -13,15 +13,21 @@ from typing import Any
 
 import pytest
 from glide_shared.commands.server_modules.graph import (
+    Constraint,
+    ConstraintStatus,
     Entity,
+    GraphConstraint,
     GraphIndex,
     GraphResult,
     IndexState,
     IndexStatus,
     RangeIndex,
+    UnsupportedConstraint,
     UnsupportedIndex,
+    _created_constraint_status,
     _decode_query_reply,
     _GraphRequest,
+    _list_constraints_reply,
     _list_indices_reply,
     edge,
     node,
@@ -622,6 +628,207 @@ INDEX_VALUES = [
 
 @pytest.mark.parametrize("value", INDEX_VALUES, ids=lambda v: type(v).__name__)
 def test_graph_index_types_are_frozen_slotted_and_copy(value):
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        setattr(value, dataclasses.fields(value)[0].name, None)
+    assert not hasattr(value, "__dict__")
+    for clone in (
+        copy.copy(value),
+        copy.deepcopy(value),
+        pickle.loads(pickle.dumps(value)),
+    ):
+        assert clone == value
+
+
+# ---- Constraints -----------------------------------------------------------
+
+
+# A listed unique constraint on a node and an unsupported one, in glide-core's
+# listing form: `[1, [constraint…]]`.
+LISTED_UNIQUE = [b"UNIQUE", b"NODE", b"P", [b"a", b"b"], b"OPERATIONAL"]
+LISTED_UNKNOWN_KIND = [b"EXISTS", b"EDGE", b"R", [b"t"], b"FAILED"]
+
+
+@pytest.mark.parametrize(
+    "build, args, sent",
+    [
+        (_GraphRequest.create_constraint, ("g", Constraint.unique(node("P"), ["a", "b"])),
+         ["g", "UNIQUE", "NODE", b"P", b"a", b"b"]),
+        (_GraphRequest.drop_constraint, (b"g", Constraint.mandatory(edge("T"), ("w",))),
+         [b"g", "MANDATORY", "EDGE", b"T", b"w"]),
+        (_GraphRequest.drop_constraint, ("g", UnsupportedConstraint("EXISTS", "EDGE", "R", ["t"])),
+         ["g", b"EXISTS", b"EDGE", b"R", b"t"]),
+        (_GraphRequest.list_constraints, (memoryview(b"g"),), [memoryview(b"g")]),
+    ],
+    ids=["create_unique_node", "drop_mandatory_edge_tuple", "drop_unsupported", "list"],
+)  # fmt: skip
+def test_graph_constraint_requests_write_core_tokens(build, args, sent):
+    assert build(*args).args == sent
+
+
+@pytest.mark.parametrize(
+    "request_, request_type",
+    [
+        (_GraphRequest.create_constraint("g", Constraint.unique(node("L"), ["p"])), RequestType.GraphCreateConstraint),
+        (_GraphRequest.drop_constraint("g", Constraint.unique(node("L"), ["p"])), RequestType.GraphDropConstraint),
+        (_GraphRequest.list_constraints("g"), RequestType.GraphListConstraints),
+    ],
+    ids=["create", "drop", "list"],
+)  # fmt: skip
+def test_graph_constraint_request_has_its_request_type(request_, request_type):
+    assert request_.request_type == request_type
+
+
+@pytest.mark.parametrize(
+    "build, args, message",
+    [
+        (_GraphRequest.list_constraints, (1,), "^graph must be a str"),
+        (_GraphRequest.create_constraint, (1, Constraint.unique(node("L"), ["p"])), "^graph must be a str"),
+        (_GraphRequest.drop_constraint, (1, Constraint.unique(node("L"), ["p"])), "^graph must be a str"),
+        (_GraphRequest.create_constraint, ("g", "secret"),
+         "^constraint must be a Constraint or a listed GraphConstraint, not str$"),
+        (_GraphRequest.create_constraint, ("g", Constraint.unique("secret", ["p"])), "^on must be an Entity"),  # type: ignore[arg-type]
+        (_GraphRequest.drop_constraint, ("g", Constraint.mandatory(node("L"), "secret")),  # type: ignore[arg-type]
+         "^properties must be a list or tuple of str, not str$"),
+        (_GraphRequest.drop_constraint, ("g", UnsupportedConstraint(None, "NODE", "L", ["p"])), "^kind must be a str"),  # type: ignore[arg-type]
+    ],
+    ids=["list_graph", "create_graph", "drop_graph", "constraint", "on", "properties", "unsupported_kind"],
+)  # fmt: skip
+def test_graph_constraint_requests_refuse_arguments_of_the_wrong_type(
+    build, args, message
+):
+    with pytest.raises(TypeError, match=message) as info:
+        build(*args)
+    assert "secret" not in str(info.value)
+
+
+@pytest.mark.parametrize("kind", ["secret", "unique", b"UNIQUE", None])
+def test_graph_constraint_of_another_kind_is_refused_when_built(kind):
+    with pytest.raises(
+        TypeError, match="""^a Constraint's kind must be "UNIQUE" or "MANDATORY"$"""
+    ):
+        Constraint(kind, node("L"), ["p"])
+
+
+@pytest.mark.parametrize(
+    "build",
+    [_GraphRequest.create_constraint, _GraphRequest.drop_constraint],
+    ids=["create", "drop"],
+)
+@pytest.mark.parametrize("kind", ["UNIQUE", "MANDATORY"])
+@pytest.mark.parametrize("entity", ["NODE", "EDGE"])
+def test_graph_hand_built_unsupported_constraint_is_refused_before_sending(
+    build, kind, entity
+):
+    with pytest.raises(
+        TypeError,
+        match="^an UnsupportedConstraint comes only from list_constraints$",
+    ):
+        build("g", UnsupportedConstraint(kind, entity, "L", ["p"]))
+
+
+@pytest.mark.parametrize(
+    "reply, status",
+    [(b"PENDING", ConstraintStatus.PENDING), (b"UNKNOWN", ConstraintStatus.UNKNOWN)],
+    ids=["pending", "unknown"],
+)
+def test_graph_constraint_create_reply_is_its_status(reply, status):
+    assert _created_constraint_status(reply) is status
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [b"secret", "PENDING", None, [b"PENDING"]],
+    ids=["word", "str", "none", "list"],
+)
+def test_graph_constraint_create_reply_of_another_shape_names_no_value(reply):
+    with pytest.raises(RequestError) as info:
+        _created_constraint_status(reply)
+    assert str(info.value) == "malformed graph constraint status"
+    assert info.value.__context__ is None
+
+
+def test_graph_constraint_listing_becomes_graph_constraints():
+    mandatory = [b"MANDATORY", b"EDGE", b"R", [b"w"], b"UNDER_CONSTRUCTION"]
+    unknown_entity = [b"UNIQUE", b"HYPEREDGE", b"H", [b"v"], b"UNKNOWN"]
+    listed = _list_constraints_reply(
+        [1, [LISTED_UNIQUE, mandatory, LISTED_UNKNOWN_KIND, unknown_entity]]
+    )
+    assert listed == [
+        GraphConstraint(Constraint.unique(node("P"), ["a", "b"]), ConstraintStatus.OPERATIONAL),
+        GraphConstraint(Constraint.mandatory(edge("R"), ["w"]), ConstraintStatus.UNDER_CONSTRUCTION),
+        GraphConstraint(UnsupportedConstraint("EXISTS", "EDGE", "R", ["t"]), ConstraintStatus.FAILED),
+        GraphConstraint(UnsupportedConstraint("UNIQUE", "HYPEREDGE", "H", ["v"]), ConstraintStatus.UNKNOWN),
+    ]  # fmt: skip
+
+
+def test_graph_empty_constraint_listing_is_empty():
+    assert _list_constraints_reply([1, []]) == []
+
+
+@pytest.mark.parametrize(
+    "entry", [LISTED_UNIQUE, LISTED_UNKNOWN_KIND], ids=["unique", "unsupported"]
+)
+def test_a_listed_graph_constraint_drops_as_is(entry):
+    (listed,) = _list_constraints_reply([1, [entry]])
+    sent = _GraphRequest.drop_constraint("g", listed).args
+    assert [t.encode() if isinstance(t, str) else t for t in sent[1:4]] == entry[:3]
+    assert sent[4:] == entry[3]
+
+
+def test_graph_constraint_keeps_its_properties_as_a_tuple():
+    from_list = Constraint.unique(node("P"), ["a", "b"])
+    from_tuple = Constraint.unique(node("P"), ("a", "b"))
+    (listed,) = _list_constraints_reply([1, [LISTED_UNIQUE]])
+    assert from_list.properties == ("a", "b")
+    assert from_list == from_tuple == listed.constraint
+    assert hash(from_list) == hash(from_tuple)
+
+
+def test_graph_unsupported_constraint_keeps_its_properties_as_a_tuple():
+    from_list = UnsupportedConstraint("EXISTS", "NODE", "P", ["a", "b"])
+    from_tuple = UnsupportedConstraint("EXISTS", "NODE", "P", ("a", "b"))
+    assert from_list.properties == ("a", "b")
+    assert from_list == from_tuple
+    assert hash(from_list) == hash(from_tuple)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {b"secret": 1},
+        [True, []],
+        [1, [LISTED_UNIQUE[:4]]],
+        [1, [_with(LISTED_UNIQUE, 4, b"secret")]],
+        [1, [_with(LISTED_UNIQUE, 2, "secret")]],
+        [1, [_with(LISTED_UNIQUE, 2, b"secret\xff")]],
+        [1, [_with(LISTED_UNIQUE, 3, [b"secret\xff"])]],
+    ],
+    ids=["not_list", "version_bool", "short_entry", "unknown_status",
+         "name_not_bytes", "name_not_utf8", "property_not_utf8"],
+)  # fmt: skip
+def test_graph_constraint_listing_of_another_shape_names_no_value(reply):
+    with pytest.raises(RequestError) as info:
+        _list_constraints_reply(reply)
+    assert str(info.value) == "malformed graph constraint listing"
+    assert info.value.__cause__ is None and info.value.__context__ is None
+
+
+def test_graph_constraint_listing_of_another_format_version_names_it():
+    with pytest.raises(
+        RequestError, match="^graph reply format 2; this client supports 1$"
+    ):
+        _list_constraints_reply([2, []])
+
+
+CONSTRAINT_VALUES = [
+    Constraint.unique(node("P"), ["a"]),
+    UnsupportedConstraint("EXISTS", "NODE", "D", ["e"]),
+    GraphConstraint(Constraint.mandatory(edge("T"), ["w"]), ConstraintStatus.FAILED),
+]
+
+
+@pytest.mark.parametrize("value", CONSTRAINT_VALUES, ids=lambda v: type(v).__name__)
+def test_graph_constraint_types_are_frozen_slotted_and_copy(value):
     with pytest.raises(dataclasses.FrozenInstanceError):
         setattr(value, dataclasses.fields(value)[0].name, None)
     assert not hasattr(value, "__dict__")

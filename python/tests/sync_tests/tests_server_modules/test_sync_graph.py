@@ -14,6 +14,7 @@ import time
 
 import pytest
 from glide_shared.config import ProtocolVersion
+from glide_shared.constants import TEncodable
 from glide_shared.exceptions import RequestError, TimeoutError
 from glide_sync import glide_graph
 from glide_sync.glide_client import TGlideClient
@@ -34,18 +35,34 @@ def require_graph_module(client: TGlideClient) -> None:
     pytest.skip("the server doesn't load the FalkorDB graph module")
 
 
-def settled_indices(client: TGlideClient, graph: str) -> list:
-    """The index listing once no index is under construction: FalkorDB builds
-    an index after the create returns, even on an empty graph. Gives up after
-    about 2 s."""
+def settled(client: TGlideClient, graph: TEncodable, listing, building) -> list:
+    """`listing(client, graph)` once no entry is `building`: FalkorDB builds an
+    index, and checks a constraint, after the create returns, even on an
+    empty graph. Gives up after about 2 s."""
     for _ in range(100):
-        listed = glide_graph.list_indices(client, graph)
-        if all(
-            i.status.state != glide_graph.IndexState.UNDER_CONSTRUCTION for i in listed
-        ):
+        listed = listing(client, graph)
+        if not any(building(entry) for entry in listed):
             return listed
         time.sleep(0.02)
-    raise AssertionError("indexes still building after 2 s")
+    raise AssertionError(f"still building after 2 s: {listed!r}")
+
+
+def settled_indices(client: TGlideClient, graph: TEncodable) -> list:
+    return settled(
+        client,
+        graph,
+        glide_graph.list_indices,
+        lambda i: i.status.state == glide_graph.IndexState.UNDER_CONSTRUCTION,
+    )
+
+
+def settled_constraints(client: TGlideClient, graph: TEncodable) -> list:
+    return settled(
+        client,
+        graph,
+        glide_graph.list_constraints,
+        lambda c: c.status == glide_graph.ConstraintStatus.UNDER_CONSTRUCTION,
+    )
 
 
 # Quotes, a backslash, a NUL and Cypher-looking text: sent as data, not query text.
@@ -387,3 +404,142 @@ class TestSyncGraph:
             glide_graph.drop_index(glide_sync_client, graph, listed[0])
         assert "Doc" not in str(info.value)
         assert glide_graph.list_indices(glide_sync_client, graph) == listed
+
+    # ---- Constraints ---------------------------------------------------------
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    def test_sync_graph_create_constraint_returns_pending(
+        self, glide_sync_client: TGlideClient
+    ):
+        require_graph_module(glide_sync_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        constraint = glide_graph.Constraint.mandatory(glide_graph.node("P"), ["a"])
+        assert (
+            glide_graph.create_constraint(glide_sync_client, graph, constraint)
+            == glide_graph.ConstraintStatus.PENDING
+        )
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    @pytest.mark.parametrize(
+        "constraint",
+        [
+            glide_graph.Constraint.unique(glide_graph.node("Person"), ["email", "id"]),
+            glide_graph.Constraint.mandatory(glide_graph.edge("KNOWS"), ["since"]),
+        ],
+        ids=["unique_node", "mandatory_edge"],
+    )
+    def test_sync_graph_created_constraints_are_listed_operational(
+        self, glide_sync_client: TGlideClient, constraint
+    ):
+        require_graph_module(glide_sync_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        if constraint.kind == "UNIQUE":
+            # A unique constraint needs its range index first.
+            index = glide_graph.RangeIndex(constraint.on, constraint.properties)
+            glide_graph.create_index(glide_sync_client, graph, index)
+        glide_graph.create_constraint(glide_sync_client, graph, constraint)
+        assert settled_constraints(glide_sync_client, graph) == [
+            glide_graph.GraphConstraint(
+                constraint, glide_graph.ConstraintStatus.OPERATIONAL
+            )
+        ]
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    def test_sync_graph_drop_constraint_removes_it(
+        self, glide_sync_client: TGlideClient
+    ):
+        require_graph_module(glide_sync_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        constraint = glide_graph.Constraint.mandatory(glide_graph.node("P"), ["a"])
+        glide_graph.create_constraint(glide_sync_client, graph, constraint)
+        settled_constraints(glide_sync_client, graph)
+        assert glide_graph.drop_constraint(glide_sync_client, graph, constraint) == "OK"
+        assert glide_graph.list_constraints(glide_sync_client, graph) == []
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    def test_sync_graph_a_listed_constraint_drops_as_is(
+        self, glide_sync_client: TGlideClient
+    ):
+        require_graph_module(glide_sync_client)
+        graph = f"py-graph-{get_random_string(8)}".encode()
+        constraint = glide_graph.Constraint.mandatory(glide_graph.node("P"), ["a"])
+        glide_graph.create_constraint(glide_sync_client, graph, constraint)
+        (listed,) = settled_constraints(glide_sync_client, graph)
+        assert glide_graph.drop_constraint(glide_sync_client, graph, listed) == "OK"
+        assert glide_graph.list_constraints(glide_sync_client, graph) == []
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    def test_sync_graph_constraint_the_data_breaks_is_pending_then_listed_failed(
+        self, glide_sync_client: TGlideClient
+    ):
+        require_graph_module(glide_sync_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        glide_graph.query(glide_sync_client, graph, "CREATE (:P {a: 1})")
+        constraint = glide_graph.Constraint.mandatory(glide_graph.node("P"), ["b"])
+        # Pending all the same: FalkorDB checks the data afterwards.
+        assert (
+            glide_graph.create_constraint(glide_sync_client, graph, constraint)
+            == glide_graph.ConstraintStatus.PENDING
+        )
+        assert settled_constraints(glide_sync_client, graph) == [
+            glide_graph.GraphConstraint(constraint, glide_graph.ConstraintStatus.FAILED)
+        ]
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    def test_sync_graph_unique_constraint_without_its_index_is_falkordbs_error(
+        self, glide_sync_client: TGlideClient
+    ):
+        require_graph_module(glide_sync_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        glide_graph.query(glide_sync_client, graph, "CREATE (:P {a: 1})")
+        constraint = glide_graph.Constraint.unique(glide_graph.node("P"), ["a"])
+        with pytest.raises(RequestError, match="supporting exact-match index"):
+            glide_graph.create_constraint(glide_sync_client, graph, constraint)
+        assert glide_graph.list_constraints(glide_sync_client, graph) == []
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    def test_sync_graph_drop_of_a_missing_constraint_is_falkordbs_error(
+        self, glide_sync_client: TGlideClient
+    ):
+        require_graph_module(glide_sync_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        glide_graph.query(glide_sync_client, graph, "CREATE (:P {a: 1})")
+        constraint = glide_graph.Constraint.mandatory(glide_graph.node("P"), ["a"])
+        with pytest.raises(RequestError, match="no such constraint"):
+            glide_graph.drop_constraint(glide_sync_client, graph, constraint)
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    def test_sync_graph_constraint_listing_of_a_missing_graph_fails_and_creates_nothing(
+        self, glide_sync_client: TGlideClient
+    ):
+        require_graph_module(glide_sync_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        with pytest.raises(RequestError):
+            glide_graph.list_constraints(glide_sync_client, graph)
+        assert glide_sync_client.exists([graph]) == 0
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    def test_sync_graph_constraint_with_a_repeated_property_is_refused_before_sending(
+        self, glide_sync_client: TGlideClient
+    ):
+        require_graph_module(glide_sync_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        constraint = glide_graph.Constraint.unique(
+            glide_graph.node("P"), [SECRET, SECRET]
+        )
+        with pytest.raises(
+            RequestError, match="properties 1 and 2 are the same"
+        ) as info:
+            glide_graph.create_constraint(glide_sync_client, graph, constraint)
+        assert SECRET not in str(info.value)
+        # Nothing sent: a create would have created the graph.
+        assert glide_sync_client.exists([graph]) == 0
