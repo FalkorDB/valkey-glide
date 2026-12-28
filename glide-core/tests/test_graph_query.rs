@@ -2615,7 +2615,7 @@ mod graph_query {
     #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
     #[serial_test::serial]
     #[timeout(TEST_TIMEOUT)]
-    fn test_a_constraint_on_a_non_ascii_name_is_the_servers_error(
+    fn test_a_constraint_on_a_name_that_is_not_an_identifier_is_the_servers_error(
         #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
         #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
     ) {
