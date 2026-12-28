@@ -1,8 +1,9 @@
 // Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 
-//! Graph indexes: the index model, the Cypher that creates and drops an
-//! index, and the split of `CALL db.indexes()` rows into one [`GraphIndex`]
-//! per index.
+//! Graph indexes and constraints: the index model, the Cypher that creates
+//! and drops an index, and the split of `CALL db.indexes()` rows into one
+//! [`GraphIndex`] per index; the constraint model and its `GRAPH.CONSTRAINT`
+//! commands (see [Constraints](#constraints)).
 //!
 //! Index commands go through the query path: core writes the Cypher, with
 //! every label, relationship type and property key in backticks (the
@@ -41,6 +42,33 @@
 //!
 //! A listed range index's first four fields are its create and drop tokens.
 //! The form is internal between the graph modules and core.
+//!
+//! # Constraints
+//!
+//! A [`Constraint`] is unique or mandatory, on one or more properties of a
+//! label or relationship type. It goes out as `GRAPH.CONSTRAINT`, with the
+//! names as plain arguments rather than Cypher. FalkorDB 6.4 accepts only
+//! ASCII identifiers there (letters, digits and `_`, not starting with a
+//! digit), though indexes accept any name; it refuses other names with its
+//! own error. FalkorDB's errors pass through unchanged and may quote the
+//! label, type or property name.
+//!
+//! A unique constraint needs a range index on the same properties: create it
+//! first, or FalkorDB refuses the constraint (`missing supporting exact-match
+//! index`). While the constraint stands, FalkorDB refuses to drop that index.
+//! A create returns at once with [`ConstraintStatus::Pending`], and FalkorDB
+//! then checks the existing data. A create on a missing graph creates the
+//! graph; a drop there fails and creates nothing.
+//!
+//! After the graph name, `GraphCreateConstraint` and `GraphDropConstraint`
+//! carry
+//!
+//! ```text
+//! UNIQUE|MANDATORY NODE|EDGE <label or relationship type> <property>…
+//! ```
+//!
+//! with at least one property. A create returns its status word, `PENDING`,
+//! or `UNKNOWN` for a status this client doesn't know; a drop returns `OK`.
 
 use redis::cluster_routing::RoutingInfo;
 use redis::{Cmd, RedisResult, Value, cmd};
@@ -119,18 +147,7 @@ pub struct RangeIndex {
 
 impl RangeIndex {
     fn checked(on: Entity, properties: Vec<PropKey>) -> GraphResult<Self> {
-        if properties.is_empty() {
-            return Err(argument_error("a range index needs at least one property"));
-        }
-        for (i, key) in properties.iter().enumerate() {
-            if let Some(j) = properties[..i].iter().position(|other| other == key) {
-                return Err(argument_error(format!(
-                    "properties {} and {} are the same",
-                    j + 1,
-                    i + 1
-                )));
-            }
-        }
+        check_properties("a range index", &properties)?;
         Ok(RangeIndex { on, properties })
     }
 
@@ -143,6 +160,25 @@ impl RangeIndex {
     pub fn properties(&self) -> &[PropKey] {
         &self.properties
     }
+}
+
+/// Refuses no properties, or one given twice (by position).
+fn check_properties(what: &str, properties: &[PropKey]) -> GraphResult<()> {
+    if properties.is_empty() {
+        return Err(argument_error(format!(
+            "{what} needs at least one property"
+        )));
+    }
+    for (i, key) in properties.iter().enumerate() {
+        if let Some(j) = properties[..i].iter().position(|other| other == key) {
+            return Err(argument_error(format!(
+                "properties {} and {} are the same",
+                j + 1,
+                i + 1
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A listed index this client can't create or drop yet, as FalkorDB lists
@@ -210,8 +246,10 @@ impl Index {
     /// index of every property, all or none: if one is missing, it drops none
     /// and returns its error. A listed range index holds every range index on
     /// its label or type, so dropping it drops them all, or none (as when a
-    /// replica's listing is out of date). On a graph that doesn't exist it
-    /// fails, and FalkorDB 6.4 still creates the graph, empty.
+    /// replica's listing is out of date). While a unique constraint uses one
+    /// of these indexes, FalkorDB drops none and returns `Index supports
+    /// constraint`; drop the constraint first. On a graph that doesn't exist
+    /// it fails, and FalkorDB 6.4 still creates the graph, empty.
     ///
     /// # Errors
     ///
@@ -531,12 +569,14 @@ impl IndexCall {
     }
 }
 
-/// Parses `RANGE NODE|EDGE <name> <property>…`, the tokens after the graph
-/// name (arguments 2 on). Errors give positions; only a known kind is quoted
-/// back, so a misplaced name never shows.
-fn parse_index(tokens: &[&[u8]]) -> GraphResult<Index> {
-    const FIRST: usize = 2;
-    let at = |i: usize, detail: &str| argument_error(format!("argument {}: {detail}", FIRST + i));
+/// The refusal of token `i` after the graph name, which is argument `i + 2`.
+fn at(i: usize, detail: &str) -> GraphError {
+    argument_error(format!("argument {}: {detail}", i + 2))
+}
+
+/// Parses `NODE|EDGE <name> <property>…`, the tokens after the kind token.
+/// `tokens` holds every token after the graph name, the kind token first.
+fn parse_entity_tokens(tokens: &[&[u8]]) -> GraphResult<(Entity, Vec<PropKey>)> {
     let text = |i: usize| -> GraphResult<String> {
         let token = tokens.get(i).ok_or_else(|| at(i, "missing"))?;
         String::from_utf8(token.to_vec()).map_err(|_| at(i, "not valid UTF-8"))
@@ -545,6 +585,22 @@ fn parse_index(tokens: &[&[u8]]) -> GraphResult<Index> {
         GraphError::Invalid(detail) => at(i, &detail),
         other => other,
     };
+    let name = text(2)?;
+    let on = match tokens.get(1).copied() {
+        Some(b"NODE") => Entity::Node(Label::checked(name).map_err(|e| named(2, e))?),
+        Some(b"EDGE") => Entity::Edge(RelType::checked(name).map_err(|e| named(2, e))?),
+        _ => return Err(at(1, "expected NODE or EDGE")),
+    };
+    let properties = (3..tokens.len().max(4))
+        .map(|i| PropKey::checked(text(i)?).map_err(|e| named(i, e)))
+        .collect::<GraphResult<Vec<_>>>()?;
+    Ok((on, properties))
+}
+
+/// Parses `RANGE NODE|EDGE <name> <property>…`, the tokens after the graph
+/// name (arguments 2 on). Errors give positions; only a known kind is quoted
+/// back, so a misplaced name never shows.
+fn parse_index(tokens: &[&[u8]]) -> GraphResult<Index> {
     let kind = tokens.first().copied().unwrap_or_default();
     if kind != RANGE.as_bytes() {
         if let Some(later) = LATER_KINDS.iter().find(|k| k.as_bytes() == kind) {
@@ -559,15 +615,7 @@ fn parse_index(tokens: &[&[u8]]) -> GraphResult<Index> {
         }
         return Err(at(0, "unknown index kind"));
     }
-    let name = text(2)?;
-    let on = match tokens.get(1).copied() {
-        Some(b"NODE") => Entity::Node(Label::checked(name).map_err(|e| named(2, e))?),
-        Some(b"EDGE") => Entity::Edge(RelType::checked(name).map_err(|e| named(2, e))?),
-        _ => return Err(at(1, "expected NODE or EDGE")),
-    };
-    let properties = (3..tokens.len().max(4))
-        .map(|i| PropKey::checked(text(i)?).map_err(|e| named(i, e)))
-        .collect::<GraphResult<Vec<_>>>()?;
+    let (on, properties) = parse_entity_tokens(tokens)?;
     RangeIndex::checked(on, properties).map(Index::Range)
 }
 
@@ -614,6 +662,272 @@ impl GraphIndex {
             self.info.into_value(),
         ])
     }
+}
+
+/// A graph constraint, built with [`Constraint::unique`] or
+/// [`Constraint::mandatory`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Constraint {
+    /// No two nodes with the label, or relationships of the type, have the
+    /// same values for all of the properties. FalkorDB requires a range index
+    /// on the same properties first.
+    Unique(EntityConstraint),
+    /// Every node with the label, or relationship of the type, has all of the
+    /// properties.
+    Mandatory(EntityConstraint),
+}
+
+/// What a unique or mandatory constraint covers: one or more properties of
+/// a label or relationship type. Its fields are private and checked when
+/// built.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntityConstraint {
+    on: Entity,
+    properties: Vec<PropKey>,
+}
+
+impl EntityConstraint {
+    fn checked(on: Entity, properties: impl IntoIterator<Item = PropKey>) -> GraphResult<Self> {
+        let properties: Vec<PropKey> = properties.into_iter().collect();
+        check_properties("a constraint", &properties)?;
+        Ok(EntityConstraint { on, properties })
+    }
+
+    /// The label or relationship type.
+    pub fn on(&self) -> &Entity {
+        &self.on
+    }
+
+    /// The properties, in the order given.
+    pub fn properties(&self) -> &[PropKey] {
+        &self.properties
+    }
+}
+
+const UNIQUE: &str = "UNIQUE";
+const MANDATORY: &str = "MANDATORY";
+
+impl Constraint {
+    /// A unique constraint on `properties` of `on`, in this order.
+    ///
+    /// # Errors
+    ///
+    /// `ClientError` for no properties, or one given twice (by position).
+    /// FalkorDB refuses more than 255 properties, with its own error.
+    pub fn unique(
+        on: Entity,
+        properties: impl IntoIterator<Item = PropKey>,
+    ) -> RedisResult<Constraint> {
+        Ok(Constraint::Unique(EntityConstraint::checked(
+            on, properties,
+        )?))
+    }
+
+    /// A mandatory constraint on `properties` of `on`, in this order.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::unique`].
+    pub fn mandatory(
+        on: Entity,
+        properties: impl IntoIterator<Item = PropKey>,
+    ) -> RedisResult<Constraint> {
+        Ok(Constraint::Mandatory(EntityConstraint::checked(
+            on, properties,
+        )?))
+    }
+
+    /// `GRAPH.CONSTRAINT CREATE <graph> …`, for
+    /// `Client::send_graph_create_constraint`.
+    pub(crate) fn create_cmd(&self, graph: &[u8]) -> GraphResult<Cmd> {
+        self.command("CREATE", graph)
+    }
+
+    /// `GRAPH.CONSTRAINT DROP <graph> …`, for
+    /// `Client::send_graph_drop_constraint`.
+    pub(crate) fn drop_cmd(&self, graph: &[u8]) -> GraphResult<Cmd> {
+        self.command("DROP", graph)
+    }
+
+    /// `GRAPH.CONSTRAINT <verb> <graph> UNIQUE|MANDATORY NODE|RELATIONSHIP
+    /// <name> PROPERTIES <count> <property>…`, the names as plain arguments.
+    fn command(&self, verb: &str, graph: &[u8]) -> GraphResult<Cmd> {
+        let (kind, covered) = match self {
+            Constraint::Unique(covered) => (UNIQUE, covered),
+            Constraint::Mandatory(covered) => (MANDATORY, covered),
+        };
+        check_text(graph, b"")?;
+        let entity_type = match covered.on {
+            Entity::Node(_) => "NODE",
+            Entity::Edge(_) => "RELATIONSHIP",
+        };
+        let mut cmd = cmd("GRAPH.CONSTRAINT");
+        cmd.arg(verb)
+            .arg(graph)
+            .arg(kind)
+            .arg(entity_type)
+            .arg(covered.on.name())
+            .arg("PROPERTIES")
+            .arg(covered.properties.len());
+        for key in &covered.properties {
+            cmd.arg(key.as_str());
+        }
+        Ok(cmd)
+    }
+}
+
+/// A constraint's status, as a create returns it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ConstraintStatus {
+    /// What every create returns, even one the existing data will fail.
+    Pending,
+    /// A status this client doesn't know, as FalkorDB sent it.
+    Unknown(String),
+}
+
+impl ConstraintStatus {
+    fn parse(status: String) -> Self {
+        match status.as_str() {
+            "PENDING" => ConstraintStatus::Pending,
+            _ => ConstraintStatus::Unknown(status),
+        }
+    }
+
+    /// The bindings' word for the status.
+    fn token(&self) -> &'static str {
+        match self {
+            ConstraintStatus::Pending => "PENDING",
+            ConstraintStatus::Unknown(_) => "UNKNOWN",
+        }
+    }
+}
+
+/// Reads a create's reply, FalkorDB's status (`PENDING`).
+pub(crate) fn created_status(reply: Value) -> GraphResult<ConstraintStatus> {
+    let status = match reply {
+        Value::SimpleString(status) => status,
+        Value::BulkString(bytes) => String::from_utf8(bytes.to_vec()).map_err(|_| {
+            GraphError::Undecodable("a constraint create returned a status that isn't UTF-8".into())
+        })?,
+        _ => {
+            return Err(GraphError::Undecodable(
+                "a constraint create returned no status".into(),
+            ));
+        }
+    };
+    Ok(ConstraintStatus::parse(status))
+}
+
+/// Checks a drop's reply, `OK`.
+pub(crate) fn check_dropped(reply: Value) -> GraphResult<()> {
+    match reply {
+        Value::Okay => Ok(()),
+        _ => Err(GraphError::Undecodable(
+            "a constraint drop returned a reply other than OK".into(),
+        )),
+    }
+}
+
+/// A typed constraint call from the bindings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConstraintCall {
+    Create,
+    Drop,
+}
+
+impl ConstraintCall {
+    const ALL: [ConstraintCall; 2] = [ConstraintCall::Create, ConstraintCall::Drop];
+
+    /// The marked command's name, never sent: the graph hook replaces the
+    /// command with a `GRAPH.CONSTRAINT`. It names the bindings'
+    /// OpenTelemetry span, as an index call's does.
+    fn marker(self) -> &'static str {
+        match self {
+            ConstraintCall::Create => "GRAPH.CREATE_CONSTRAINT",
+            ConstraintCall::Drop => "GRAPH.DROP_CONSTRAINT",
+        }
+    }
+
+    /// The constraint call a marked command makes, if it is one.
+    pub(crate) fn of(cmd: &Cmd) -> Option<Self> {
+        if !cmd.is_typed_graph_call() {
+            return None;
+        }
+        let name = cmd.arg_idx(0)?;
+        Self::ALL
+            .into_iter()
+            .find(|call| call.marker().as_bytes() == name)
+    }
+
+    /// The command `RequestType::get_command` builds for this call.
+    pub(crate) fn typed_command(self) -> Cmd {
+        let mut cmd = cmd(self.marker());
+        cmd.set_typed_graph_call(true);
+        cmd
+    }
+
+    /// Checks a binding's marked command and replaces its arguments with the
+    /// server command, keeping its span and flags. A refused command is left
+    /// as given.
+    pub(crate) fn prepare(self, cmd: &mut Cmd, routing: Option<&RoutingInfo>) -> GraphResult<()> {
+        check_single_node(routing)?;
+        let graph = cmd
+            .arg_idx(1)
+            .ok_or_else(|| argument_error("a constraint call takes a graph name"))?;
+        let tokens: Vec<&[u8]> = (2..cmd.args_iter().len())
+            .filter_map(|i| cmd.arg_idx(i))
+            .collect();
+        let constraint = parse_constraint(&tokens)?;
+        let server = match self {
+            ConstraintCall::Create => constraint.create_cmd(graph)?,
+            ConstraintCall::Drop => constraint.drop_cmd(graph)?,
+        };
+        cmd.replace_args(server);
+        Ok(())
+    }
+
+    /// What the bindings get for a create: its status word.
+    pub(crate) fn shape_created(reply: Value) -> GraphResult<Value> {
+        Ok(bulk(created_status(reply)?.token()))
+    }
+
+    /// What the bindings get for a drop: `OK`.
+    pub(crate) fn shape_dropped(reply: Value) -> GraphResult<Value> {
+        check_dropped(reply)?;
+        Ok(Value::Okay)
+    }
+}
+
+fn bulk(s: &str) -> Value {
+    Value::BulkString(s.as_bytes().to_vec().into())
+}
+
+/// Parses `UNIQUE|MANDATORY NODE|EDGE <name> <property>…`, the tokens after
+/// the graph name, as [`parse_index`] parses an index's.
+fn parse_constraint(tokens: &[&[u8]]) -> GraphResult<Constraint> {
+    let kind = tokens.first().copied().unwrap_or_default();
+    let unique = match kind {
+        b"UNIQUE" => true,
+        b"MANDATORY" => false,
+        _ => {
+            let known = |k: &str| k.as_bytes().eq_ignore_ascii_case(kind);
+            let detail = if known(UNIQUE) || known(MANDATORY) {
+                "constraint kinds are uppercase"
+            } else {
+                "unknown constraint kind"
+            };
+            return Err(at(0, detail));
+        }
+    };
+    let (on, properties) = parse_entity_tokens(tokens)?;
+    let covered = EntityConstraint::checked(on, properties)?;
+    Ok(if unique {
+        Constraint::Unique(covered)
+    } else {
+        Constraint::Mandatory(covered)
+    })
 }
 
 #[cfg(test)]
@@ -1291,5 +1605,239 @@ mod tests {
         let err = RedisError::from(IndexCall::List.prepare(&mut cmd, None).unwrap_err());
         assert_client_error(err, "takes only a graph name", "secret");
         assert_eq!(args(&cmd).len(), 3, "left as given");
+    }
+
+    fn unique(on: Entity, names: &[&str]) -> Constraint {
+        Constraint::unique(on, keys(names)).unwrap()
+    }
+
+    fn mandatory(on: Entity, names: &[&str]) -> Constraint {
+        Constraint::mandatory(on, keys(names)).unwrap()
+    }
+
+    fn strings(cmd: &Cmd) -> Vec<String> {
+        args(cmd)
+            .into_iter()
+            .map(|a| String::from_utf8(a).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_constraint_is_sent_as_graph_constraint_with_plain_names() {
+        let constraint = unique(node("Person"), &["email", "tenant"]);
+        assert_eq!(
+            strings(&constraint.create_cmd(b"social").unwrap()),
+            [
+                "GRAPH.CONSTRAINT",
+                "CREATE",
+                "social",
+                "UNIQUE",
+                "NODE",
+                "Person",
+                "PROPERTIES",
+                "2",
+                "email",
+                "tenant"
+            ]
+        );
+        let dropped = strings(&mandatory(node("P"), &["a"]).drop_cmd(b"g").unwrap());
+        assert_eq!(dropped[..4], ["GRAPH.CONSTRAINT", "DROP", "g", "MANDATORY"]);
+    }
+
+    #[test]
+    fn a_constraint_on_a_relationship_type_is_sent_as_relationship() {
+        let constraint = mandatory(edge("KNOWS"), &["since"]);
+        assert_eq!(
+            strings(&constraint.create_cmd(b"g").unwrap())[4..6],
+            ["RELATIONSHIP", "KNOWS"]
+        );
+    }
+
+    #[test]
+    fn a_constraint_refuses_no_property_or_a_repeated_one_by_position() {
+        let err = Constraint::mandatory(node("L"), []).unwrap_err();
+        assert_client_error(err, "a constraint needs at least one property", "");
+        let err = Constraint::unique(node("L"), keys(&["a", "secret", "secret"])).unwrap_err();
+        assert_client_error(err, "properties 2 and 3 are the same", "secret");
+    }
+
+    #[test]
+    fn a_constraint_keeps_its_entity_and_properties() {
+        let Constraint::Mandatory(covered) = mandatory(edge("T"), &["b", "a"]) else {
+            panic!("a mandatory constraint");
+        };
+        assert_eq!(covered.on(), &edge("T"));
+        assert_eq!(covered.properties(), keys(&["b", "a"]));
+    }
+
+    #[test]
+    fn a_constraint_on_a_graph_name_with_a_nul_byte_is_refused() {
+        let constraint = mandatory(node("L"), &["a"]);
+        for err in [
+            constraint.create_cmd(b"g\0x").unwrap_err(),
+            constraint.drop_cmd(b"g\0x").unwrap_err(),
+        ] {
+            assert_client_error(err.into(), "a graph name can't contain a NUL", "");
+        }
+    }
+
+    fn marked_constraint(call: ConstraintCall, tokens: &[&[u8]]) -> Cmd {
+        let mut cmd = call.typed_command();
+        for t in tokens {
+            cmd.arg(*t);
+        }
+        cmd
+    }
+
+    #[test]
+    fn the_bindings_constraint_tokens_build_the_rust_paths_command_and_keep_the_marks() {
+        let cases: [(ConstraintCall, &[&[u8]], Cmd); 2] = [
+            (
+                ConstraintCall::Create,
+                &[b"g", b"UNIQUE", b"NODE", b"Person", b"email", b"tenant"],
+                unique(node("Person"), &["email", "tenant"])
+                    .create_cmd(b"g")
+                    .unwrap(),
+            ),
+            (
+                ConstraintCall::Drop,
+                &[b"g", b"MANDATORY", b"EDGE", b"T", b"p"],
+                mandatory(edge("T"), &["p"]).drop_cmd(b"g").unwrap(),
+            ),
+        ];
+        for (call, tokens, server) in cases {
+            let mut cmd = marked_constraint(call, tokens);
+            cmd.set_is_blocking(true);
+            assert_eq!(ConstraintCall::of(&cmd), Some(call));
+            call.prepare(&mut cmd, None).unwrap();
+            assert_eq!(args(&cmd), args(&server), "{call:?}");
+            assert!(cmd.is_typed_graph_call() && cmd.is_blocking(), "marks kept");
+        }
+    }
+
+    #[test]
+    fn only_a_marked_command_with_a_marker_name_is_a_constraint_call() {
+        assert_eq!(ConstraintCall::of(&cmd("GRAPH.CREATE_CONSTRAINT")), None);
+        let mut lower = cmd("graph.drop_constraint");
+        lower.set_typed_graph_call(true);
+        assert_eq!(ConstraintCall::of(&lower), None);
+        assert_eq!(ConstraintCall::of(&IndexCall::List.typed_command()), None);
+    }
+
+    #[test]
+    fn the_bindings_constraint_tokens_are_checked_by_position() {
+        let cases: [(ConstraintCall, &[&[u8]], &str); 9] = [
+            (ConstraintCall::Create, &[], "takes a graph name"),
+            (
+                ConstraintCall::Create,
+                &[b"g"],
+                "argument 2: unknown constraint kind",
+            ),
+            (
+                ConstraintCall::Create,
+                &[b"g", b"unique", b"NODE", b"L", b"p"],
+                "argument 2: constraint kinds are uppercase",
+            ),
+            (
+                ConstraintCall::Drop,
+                &[b"g", b"secret", b"NODE", b"L", b"p"],
+                "argument 2: unknown constraint kind",
+            ),
+            (
+                ConstraintCall::Create,
+                &[b"g", b"MANDATORY", b"RELATIONSHIP", b"L", b"p"],
+                "argument 3: expected NODE or EDGE",
+            ),
+            (
+                ConstraintCall::Create,
+                &[b"g", b"UNIQUE", b"NODE", b"se`cret", b"p"],
+                "argument 4: label: a name can't contain a backtick",
+            ),
+            (
+                ConstraintCall::Create,
+                &[b"g", b"UNIQUE", b"NODE", b"L"],
+                "argument 5: missing",
+            ),
+            (
+                ConstraintCall::Drop,
+                &[b"g", b"MANDATORY", b"EDGE", b"T", b"p", b"\xff"],
+                "argument 6: not valid UTF-8",
+            ),
+            (
+                ConstraintCall::Drop,
+                &[b"g", b"MANDATORY", b"NODE", b"L", b"secret", b"secret"],
+                "properties 1 and 2 are the same",
+            ),
+        ];
+        for (call, tokens, detail) in cases {
+            let mut cmd = marked_constraint(call, tokens);
+            let err = RedisError::from(call.prepare(&mut cmd, None).unwrap_err());
+            assert_client_error(err, detail, "secret");
+            assert_eq!(args(&cmd).len(), tokens.len() + 1, "left as given");
+        }
+    }
+
+    #[test]
+    fn the_bindings_constraint_graph_name_with_a_nul_byte_is_refused() {
+        let mut cmd = marked_constraint(
+            ConstraintCall::Create,
+            &[b"g\0x", b"MANDATORY", b"NODE", b"L", b"p"],
+        );
+        let err = RedisError::from(ConstraintCall::Create.prepare(&mut cmd, None).unwrap_err());
+        assert_client_error(err, "a graph name can't contain a NUL", "");
+    }
+
+    #[test]
+    fn a_create_reply_is_read_as_a_status() {
+        let pending = created_status(Value::SimpleString("PENDING".into())).unwrap();
+        assert_eq!(pending, ConstraintStatus::Pending);
+        assert_eq!(
+            created_status(bulk("PENDING")).unwrap(),
+            ConstraintStatus::Pending
+        );
+        assert_eq!(
+            created_status(Value::SimpleString("LATER".into())).unwrap(),
+            ConstraintStatus::Unknown("LATER".into())
+        );
+    }
+
+    #[test]
+    fn a_create_reply_without_a_status_fails() {
+        for bad in [
+            Value::Int(1),
+            Value::Okay,
+            Value::BulkString(vec![0xff].into()),
+        ] {
+            let err = RedisError::from(created_status(bad).unwrap_err());
+            assert_eq!(err.kind(), ErrorKind::TypeError, "{err}");
+        }
+    }
+
+    #[test]
+    fn a_drop_reply_must_be_ok() {
+        assert!(check_dropped(Value::Okay).is_ok());
+        let err =
+            RedisError::from(check_dropped(Value::SimpleString("PENDING".into())).unwrap_err());
+        assert_eq!(err.kind(), ErrorKind::TypeError, "{err}");
+    }
+
+    #[test]
+    fn the_bindings_get_a_creates_status_word() {
+        assert_eq!(
+            ConstraintCall::shape_created(Value::SimpleString("PENDING".into())).unwrap(),
+            bulk("PENDING")
+        );
+        assert_eq!(
+            ConstraintCall::shape_created(Value::SimpleString("LATER".into())).unwrap(),
+            bulk("UNKNOWN")
+        );
+    }
+
+    #[test]
+    fn the_bindings_get_ok_for_a_drop() {
+        assert_eq!(
+            ConstraintCall::shape_dropped(Value::Okay).unwrap(),
+            Value::Okay
+        );
     }
 }

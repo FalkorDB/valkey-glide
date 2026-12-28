@@ -505,6 +505,8 @@ enum RequestType {
     GraphCreateIndex               = 2210;
     GraphDropIndex                 = 2211;
     GraphListIndices               = 2212;
+    GraphCreateConstraint          = 2213;
+    GraphDropConstraint            = 2214;
 }
 
 message Command {
