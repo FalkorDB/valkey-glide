@@ -9,6 +9,7 @@ the ones `utils/start-falkordb-docker.sh` starts do:
         --cluster-endpoints=$GRAPH_CLUSTER_ENDPOINTS
 """
 
+import asyncio
 import os
 
 import pytest
@@ -31,6 +32,20 @@ async def require_graph_module(client: TGlideClient) -> None:
         "GRAPH_STANDALONE_ENDPOINTS"
     ), "the FalkorDB servers don't load the graph module"
     pytest.skip("the server doesn't load the FalkorDB graph module")
+
+
+async def settled_indices(client: TGlideClient, graph: str) -> list:
+    """The index listing once no index is under construction: FalkorDB builds
+    an index after the create returns, even on an empty graph. Gives up after
+    about 2 s."""
+    for _ in range(100):
+        listed = await glide_graph.list_indices(client, graph)
+        if all(
+            i.status.state != glide_graph.IndexState.UNDER_CONSTRUCTION for i in listed
+        ):
+            return listed
+        await asyncio.sleep(0.02)
+    raise AssertionError("indexes still building after 2 s")
 
 
 # Quotes, a backslash, a NUL and Cypher-looking text: sent as data, not query text.
@@ -297,8 +312,8 @@ class TestGraph:
         on_edge = glide_graph.RangeIndex(glide_graph.edge("KNOWS"), ["since"])
         assert await glide_graph.create_index(glide_client, graph, on_node) == "OK"
         assert await glide_graph.create_index(glide_client, graph, on_edge) == "OK"
-        listed = await glide_graph.list_indices(glide_client, graph)
-        # An index on an empty graph is built at once.
+        listed = await settled_indices(glide_client, graph)
+        # Built once FalkorDB finishes, which can be after the create returns.
         operational = glide_graph.IndexStatus(
             glide_graph.IndexState.OPERATIONAL, None, None
         )
