@@ -98,6 +98,7 @@ from glide_shared import (
     GraphResult,
     GraphSchemaCacheMetrics,
     GraphStatistics,
+    GraphUdfLibrary,
     HashFieldConditionalChange,
     HybridFilterPolicy,
     IamAuthConfig,
@@ -383,6 +384,7 @@ __all__ = [
     "Path",
     "GraphStatistics",
     "GraphSchemaCacheMetrics",
+    "GraphUdfLibrary",
     # Json
     "glide_json",
     "json_batch",

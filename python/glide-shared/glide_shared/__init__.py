@@ -113,6 +113,7 @@ from .commands.server_modules.graph import (
     GraphResult,
     GraphSchemaCacheMetrics,
     GraphStatistics,
+    GraphUdfLibrary,
     Node,
     Path,
     TConfigValue,
@@ -373,6 +374,7 @@ __all__ = [
     "Path",
     "GraphStatistics",
     "GraphSchemaCacheMetrics",
+    "GraphUdfLibrary",
     # Json
     "json_batch",
     "JsonGetOptions",

@@ -393,6 +393,23 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_udf_load_shows_no_library_or_script() {
+        use crate::request_type::RequestType;
+        let mut typed = RequestType::GraphUdfLoad.get_command().unwrap();
+        typed
+            .arg("REPLACE")
+            .arg("secret_lib")
+            .arg("secret_script()");
+        let text = serialize_query_text(&typed).unwrap();
+        assert!(!text.contains("secret"), "{text}");
+        let direct =
+            crate::graph::GraphAdminCommand::udf_load("secret_lib", "secret_script()", true)
+                .unwrap()
+                .to_cmd();
+        assert_eq!(serialize_query_text(&direct).unwrap(), text);
+    }
+
+    #[test]
     fn test_serialize_query_text() {
         for (cmd_name, args, expected) in QUERY_TEXT_CASES {
             let cmd = make_cmd(cmd_name, args);
