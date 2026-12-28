@@ -184,22 +184,22 @@ graph_test!(ro_query_passes_the_server_error_for_a_write, client, {
     delete(&client, &graph).await;
 });
 
-graph_test!(a_node_fails_with_its_cell_position, client, {
-    // A node can't be decoded yet: core's error gives the cell's position
+graph_test!(a_point_fails_with_its_cell_position, client, {
+    // A point can't be decoded yet: core's error gives the cell's position
     // and says that the query ran.
-    let graph = graph_name("node");
+    let graph = graph_name("point");
     two_nodes(&client, &graph).await;
     let err = client
         .graph_ro_query(
             graph.as_str(),
-            "MATCH (p:P) RETURN p LIMIT 1",
+            "RETURN point({latitude: 1, longitude: 2})",
             GraphQueryOptions::default(),
         )
         .await
         .unwrap_err();
     assert!(
         matches!(&err, GlideError::Request(m)
-            if m.contains("ran on the server") && m.contains("row 1, column 1") && m.contains("node")),
+            if m.contains("ran on the server") && m.contains("row 1, column 1") && m.contains("point")),
         "{err:?}"
     );
     delete(&client, &graph).await;

@@ -88,8 +88,8 @@ class TestSyncGraph:
             pytest.param(
                 False,
                 "",
-                "CREATE (n:N) RETURN n",
-                "row 1, column 1.*node",
+                "CREATE (n:N {p: point({latitude: 1, longitude: 2})}) RETURN n.p",
+                "row 1, column 1.*point",
                 id="undecodable",
             ),
         ],

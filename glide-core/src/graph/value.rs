@@ -42,11 +42,26 @@
 //! | 4 | boolean | boolean |
 //! | 5 | double | double; may be infinite or NaN (of either sign) |
 //! | 6 | list | array of cells |
+//! | 7 | edge | array `[id, type, source, destination, properties]` |
+//! | 8 | node | array `[id, labels, properties]` |
+//! | 9 | path | array `[nodes, edges]` |
 //! | 10 | map | map of bulk-string keys (valid UTF-8, unique) to cells, in the server's key order |
 //!
-//! Tags 7–9 and 11–16 are reserved for the types later versions add (edge,
-//! node, path, point, vector, temporal values); a binding fails a reply with a
-//! tag it doesn't know.
+//! In a node, an edge and a path:
+//!
+//! - `id`, `source`, `destination`: integers, the server's entity IDs. An ID
+//!   names an entity only until it is deleted: the server reuses it.
+//! - `labels`: an array of bulk strings (valid UTF-8), the node's labels.
+//! - `type`: a bulk string (valid UTF-8), the edge's relationship type.
+//! - `properties`: a map of bulk-string keys (valid UTF-8, unique) to cells,
+//!   in the graph's property-key order: the order in which each key first
+//!   appeared anywhere in the graph, not the order the query wrote them.
+//! - `nodes`: an array of node cells (tag 8); `edges`: an array of edge cells
+//!   (tag 7), one fewer than the nodes. Edge `i` joins nodes `i` and `i + 1`,
+//!   in either direction.
+//!
+//! Tags 11–16 are reserved for the types later versions add (point, vector,
+//! temporal values); a binding fails a reply with a tag it doesn't know.
 //!
 //! A binding checks the format version and fails an unknown tag; it relies
 //! on everything else this section guarantees (the layout, each payload's
@@ -118,6 +133,12 @@ pub enum GraphValue {
     List(Vec<GraphValue>),
     /// A map; a decoded one keeps the order the server sent its keys in.
     Map(GraphMap),
+    /// A node.
+    Node(GraphNode),
+    /// An edge (a relationship).
+    Edge(GraphEdge),
+    /// A path: nodes joined by edges.
+    Path(GraphPath),
 }
 
 /// A graph string: UTF-8, checked once when it is built, over the [`Bytes`]
@@ -237,6 +258,172 @@ fn has_duplicate_key(entries: &[(String, GraphValue)]) -> bool {
     }
     let mut seen = std::collections::HashSet::with_capacity(entries.len());
     !entries.iter().all(|(key, _)| seen.insert(key.as_str()))
+}
+
+/// A node, as a reply returned it. Only the decoder builds one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphNode {
+    id: i64,
+    labels: Vec<String>,
+    properties: GraphMap,
+}
+
+impl GraphNode {
+    pub(crate) fn new(id: i64, labels: Vec<String>, properties: GraphMap) -> Self {
+        GraphNode {
+            id,
+            labels,
+            properties,
+        }
+    }
+    /// The node's ID. The server reuses the ID of a deleted node.
+    pub fn id(&self) -> i64 {
+        self.id
+    }
+    /// The node's labels.
+    pub fn labels(&self) -> &[String] {
+        &self.labels
+    }
+    /// The node's properties, in the graph's property-key order.
+    pub fn properties(&self) -> &GraphMap {
+        &self.properties
+    }
+    /// The ID, labels and properties, moved out.
+    pub fn into_parts(self) -> (i64, Vec<String>, GraphMap) {
+        (self.id, self.labels, self.properties)
+    }
+
+    fn into_value(self) -> Value {
+        Value::Array(vec![
+            Value::Int(self.id),
+            Value::Array(self.labels.into_iter().map(owned_bulk).collect()),
+            map_value(self.properties),
+        ])
+    }
+}
+
+/// An edge, as a reply returned it. Only the decoder builds one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphEdge {
+    id: i64,
+    relationship_type: String,
+    source: i64,
+    destination: i64,
+    properties: GraphMap,
+}
+
+impl GraphEdge {
+    pub(crate) fn new(
+        id: i64,
+        relationship_type: String,
+        source: i64,
+        destination: i64,
+        properties: GraphMap,
+    ) -> Self {
+        GraphEdge {
+            id,
+            relationship_type,
+            source,
+            destination,
+            properties,
+        }
+    }
+    /// The edge's ID. The server reuses the ID of a deleted edge.
+    pub fn id(&self) -> i64 {
+        self.id
+    }
+    /// The edge's relationship type.
+    pub fn relationship_type(&self) -> &str {
+        &self.relationship_type
+    }
+    /// The ID of the node the edge starts at.
+    pub fn source(&self) -> i64 {
+        self.source
+    }
+    /// The ID of the node the edge ends at.
+    pub fn destination(&self) -> i64 {
+        self.destination
+    }
+    /// The edge's properties, in the graph's property-key order.
+    pub fn properties(&self) -> &GraphMap {
+        &self.properties
+    }
+    /// The ID, relationship type, source, destination and properties, moved
+    /// out.
+    pub fn into_parts(self) -> (i64, String, i64, i64, GraphMap) {
+        (
+            self.id,
+            self.relationship_type,
+            self.source,
+            self.destination,
+            self.properties,
+        )
+    }
+
+    fn into_value(self) -> Value {
+        Value::Array(vec![
+            Value::Int(self.id),
+            owned_bulk(self.relationship_type),
+            Value::Int(self.source),
+            Value::Int(self.destination),
+            map_value(self.properties),
+        ])
+    }
+}
+
+/// A path: its nodes in order, and the edges between them, one fewer. Edge
+/// `i` joins nodes `i` and `i + 1`, in either direction. Only the decoder
+/// builds one, and checks those counts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphPath {
+    nodes: Vec<GraphNode>,
+    edges: Vec<GraphEdge>,
+}
+
+impl GraphPath {
+    pub(crate) fn new(nodes: Vec<GraphNode>, edges: Vec<GraphEdge>) -> Self {
+        debug_assert_eq!(nodes.len(), edges.len() + 1);
+        GraphPath { nodes, edges }
+    }
+    /// The nodes, from the path's start to its end.
+    pub fn nodes(&self) -> &[GraphNode] {
+        &self.nodes
+    }
+    /// The edges, one fewer than the nodes.
+    pub fn edges(&self) -> &[GraphEdge] {
+        &self.edges
+    }
+    /// The nodes and the edges, moved out.
+    pub fn into_parts(self) -> (Vec<GraphNode>, Vec<GraphEdge>) {
+        (self.nodes, self.edges)
+    }
+
+    fn into_value(self) -> Value {
+        let cell = |tag: i64, payload: Value| Value::Array(vec![Value::Int(tag), payload]);
+        Value::Array(vec![
+            Value::Array(
+                self.nodes
+                    .into_iter()
+                    .map(|n| cell(tag::NODE, n.into_value()))
+                    .collect(),
+            ),
+            Value::Array(
+                self.edges
+                    .into_iter()
+                    .map(|e| cell(tag::EDGE, e.into_value()))
+                    .collect(),
+            ),
+        ])
+    }
+}
+
+fn map_value(map: GraphMap) -> Value {
+    Value::Map(
+        map.into_entries()
+            .into_iter()
+            .map(|(k, v)| (owned_bulk(k), v.into_value()))
+            .collect(),
+    )
 }
 
 /// A decoded query reply: the column names, the rows and the statistics.
@@ -391,15 +578,10 @@ impl GraphValue {
                 tag::LIST,
                 Value::Array(items.into_iter().map(GraphValue::into_value).collect()),
             ),
-            GraphValue::Map(map) => (
-                tag::MAP,
-                Value::Map(
-                    map.into_entries()
-                        .into_iter()
-                        .map(|(k, v)| (owned_bulk(k), v.into_value()))
-                        .collect(),
-                ),
-            ),
+            GraphValue::Map(map) => (tag::MAP, map_value(map)),
+            GraphValue::Node(node) => (tag::NODE, node.into_value()),
+            GraphValue::Edge(edge) => (tag::EDGE, edge.into_value()),
+            GraphValue::Path(path) => (tag::PATH, path.into_value()),
         };
         Value::Array(vec![Value::Int(tag), payload])
     }
@@ -579,6 +761,74 @@ mod tests {
             assert_eq!(err.kind(), ErrorKind::ClientError, "{len}");
             assert!(!err.to_string().contains("key0"), "{err}");
         }
+    }
+
+    #[test]
+    fn tagged_form_of_nodes_edges_and_paths() {
+        let props = || GraphMap::new(vec![("x".to_string(), GraphValue::Integer(1))]).unwrap();
+        let node = |id| GraphNode::new(id, vec!["A".into(), "B".into()], props());
+        let edge = GraphEdge::new(5, "R".into(), 0, 1, props());
+        let pair = |t: i64, p: Value| Value::Array(vec![Value::Int(t), p]);
+        let b = |s: &str| Value::BulkString(s.as_bytes().to_vec().into());
+        let props_value = || Value::Map(vec![(b("x"), pair(3, Value::Int(1)))]);
+        let node_value = |id| {
+            Value::Array(vec![
+                Value::Int(id),
+                Value::Array(vec![b("A"), b("B")]),
+                props_value(),
+            ])
+        };
+        let edge_value = || {
+            Value::Array(vec![
+                Value::Int(5),
+                b("R"),
+                Value::Int(0),
+                Value::Int(1),
+                props_value(),
+            ])
+        };
+        assert_eq!(
+            GraphValue::Node(node(0)).into_value(),
+            pair(8, node_value(0))
+        );
+        assert_eq!(
+            GraphValue::Edge(edge.clone()).into_value(),
+            pair(7, edge_value())
+        );
+        assert_eq!(
+            GraphValue::Path(GraphPath::new(vec![node(0), node(1)], vec![edge])).into_value(),
+            pair(
+                9,
+                Value::Array(vec![
+                    Value::Array(vec![pair(8, node_value(0)), pair(8, node_value(1))]),
+                    Value::Array(vec![pair(7, edge_value())]),
+                ])
+            )
+        );
+    }
+
+    #[test]
+    fn entities_give_back_their_parts() {
+        let node = GraphNode::new(2, vec!["A".into()], GraphMap::default());
+        assert_eq!((node.id(), node.labels()), (2, &["A".to_string()][..]));
+        assert_eq!(
+            node.clone().into_parts(),
+            (2, vec!["A".to_string()], GraphMap::default())
+        );
+        let edge = GraphEdge::new(3, "R".into(), 4, 5, GraphMap::default());
+        assert_eq!(
+            (
+                edge.id(),
+                edge.relationship_type(),
+                edge.source(),
+                edge.destination()
+            ),
+            (3, "R", 4, 5)
+        );
+        assert!(edge.properties().entries().is_empty());
+        let path = GraphPath::new(vec![node.clone(), node.clone()], vec![edge.clone()]);
+        assert_eq!((path.nodes().len(), path.edges().len()), (2, 1));
+        assert_eq!(path.into_parts(), (vec![node.clone(), node], vec![edge]));
     }
 
     #[test]
