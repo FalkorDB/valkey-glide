@@ -71,11 +71,11 @@ macro_rules! schema_name {
 
             /// glide-core's name, checked again: a listed name may be one
             /// core refuses.
-            fn to_core(&self) -> redis::RedisResult<core_graph::$core> {
+            pub(super) fn to_core(&self) -> redis::RedisResult<core_graph::$core> {
                 core_graph::$core::new(self.as_str())
             }
 
-            fn from_core(name: &core_graph::$core) -> Self {
+            pub(super) fn from_core(name: &core_graph::$core) -> Self {
                 $name(Cow::Owned(name.as_str().to_owned()))
             }
         }
@@ -126,14 +126,14 @@ impl Entity {
         Entity::Edge(relationship_type)
     }
 
-    fn to_core(&self) -> redis::RedisResult<core_graph::Entity> {
+    pub(super) fn to_core(&self) -> redis::RedisResult<core_graph::Entity> {
         Ok(match self {
             Entity::Node(label) => core_graph::Entity::Node(label.to_core()?),
             Entity::Edge(rel_type) => core_graph::Entity::Edge(rel_type.to_core()?),
         })
     }
 
-    fn from_core(entity: &core_graph::Entity) -> Entity {
+    pub(super) fn from_core(entity: &core_graph::Entity) -> Entity {
         match entity {
             core_graph::Entity::Node(label) => Entity::Node(Label::from_core(label)),
             core_graph::Entity::Edge(rel_type) => Entity::Edge(RelType::from_core(rel_type)),
@@ -221,15 +221,24 @@ impl RangeIndex {
     }
 
     fn to_core(&self) -> ValkeyResult<core_graph::Index> {
-        let on = self.on.to_core().map_err(GlideError::from_redis_error)?;
-        let properties = self
-            .properties
-            .iter()
-            .enumerate()
-            .map(|(i, key)| key.to_core().map_err(|err| at_property(i + 1, err)))
-            .collect::<ValkeyResult<Vec<_>>>()?;
+        let (on, properties) = core_parts(&self.on, &self.properties)?;
         core_graph::Index::range(on, properties).map_err(GlideError::from_redis_error)
     }
+}
+
+/// glide-core's entity and property keys, each name checked again (a listed
+/// name may be one core refuses); a property's refusal gives its position.
+pub(super) fn core_parts(
+    on: &Entity,
+    properties: &[PropKey],
+) -> ValkeyResult<(core_graph::Entity, Vec<core_graph::PropKey>)> {
+    let on = on.to_core().map_err(GlideError::from_redis_error)?;
+    let properties = properties
+        .iter()
+        .enumerate()
+        .map(|(i, key)| key.to_core().map_err(|err| at_property(i + 1, err)))
+        .collect::<ValkeyResult<Vec<_>>>()?;
+    Ok((on, properties))
 }
 
 /// Core's refusal of a property name, with the property's position, as core
