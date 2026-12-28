@@ -17,7 +17,9 @@
 //! of a graph that is gone until the cache evicts it. The database is the one
 //! selected when the delete was sent; a `SELECT` on another clone at that
 //! moment can leave the entry in place, which the server's hash check still
-//! covers.
+//! covers. So can a query on another clone whose reply was in flight when the
+//! delete ran: its names may come back into the cache afterwards. The client
+//! doesn't track that, since a stale entry costs at most one reply with names.
 //!
 //! A copy carries the source's data, indexes and constraints to a new graph,
 //! and leaves the cache alone: the copy gets no entry. Seeding one from the

@@ -2051,8 +2051,9 @@ impl Client {
     /// Sends a delete or a copy as given, once its arguments pass the check.
     /// A delete drops the graph's cached names for the database selected when
     /// it was sent, only after the server's `OK`. A `SELECT` on another clone
-    /// at the same moment can leave the entry in place; the server's hash
-    /// check still covers it.
+    /// at the same moment can leave the entry in place, and a query reply in
+    /// flight on another clone can put the names back; the server's hash check
+    /// covers both.
     async fn send_lifecycle_call(
         &mut self,
         call: crate::graph::LifecycleCall,
