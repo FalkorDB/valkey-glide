@@ -171,6 +171,7 @@ from glide_shared import (
     TagField,
     TBatch,
     TClusterResponse,
+    TConfigValue,
     TEncodable,
     TextField,
     TFunctionListResponse,
@@ -375,6 +376,7 @@ __all__ = [
     # Graph
     "glide_graph",
     "GraphResult",
+    "TConfigValue",
     "Edge",
     "Node",
     "Path",

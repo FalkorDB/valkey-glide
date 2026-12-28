@@ -2215,6 +2215,24 @@ fn geosearch_has_reply_options(cmd: &Cmd) -> bool {
     false
 }
 
+/// `CONFIG GET`: a map of a node's fields, or with a multi-node route a map of
+/// those per node. `GRAPH.CONFIG GET` replies have the same shape.
+fn config_get_expected_type() -> ExpectedReturnType<'static> {
+    ExpectedReturnType::SingleOrMultiNode(
+        &Some(ExpectedReturnType::Map {
+            key_type: &None,
+            value_type: &None,
+        }),
+        Some(&is_array),
+    )
+}
+
+/// Converts a `CONFIG GET`-shaped reply as GLIDE converts `CONFIG GET`'s, for
+/// the typed `GRAPH.CONFIG GET`, which `expected_type_for_cmd` leaves raw.
+pub(crate) fn convert_config_get_reply(value: Value) -> RedisResult<Value> {
+    convert_to_expected_type(value, Some(config_get_expected_type()))
+}
+
 pub(crate) fn expected_type_for_cmd(cmd: &Cmd) -> Option<ExpectedReturnType<'_>> {
     let command = cmd.command()?;
     expected_type_for_cmd_name(cmd, &command)
@@ -2238,13 +2256,7 @@ pub(crate) fn expected_type_for_cmd_name<'a>(
                 value_type: &None,
             })
         }
-        b"CONFIG GET" => Some(ExpectedReturnType::SingleOrMultiNode(
-            &Some(ExpectedReturnType::Map {
-                key_type: &None,
-                value_type: &None,
-            }),
-            Some(&is_array),
-        )),
+        b"CONFIG GET" => Some(config_get_expected_type()),
         b"XCLAIM" => {
             if xclaim_has_justid(cmd) {
                 Some(ExpectedReturnType::ArrayOfStrings)

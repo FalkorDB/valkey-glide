@@ -122,18 +122,51 @@
 //!
 //! Graph queries can't be added to a pipeline yet; send raw `GRAPH.*`
 //! commands there.
+//!
+//! Server-wide calls take no graph name: [`GraphCommands::graph_list`] lists
+//! the graphs (from every primary of a cluster), and the `graph_config_*`
+//! methods read and change FalkorDB's settings. A cluster client reads a
+//! setting from a random node and changes it on every node, replicas
+//! included, since FalkorDB doesn't replicate it. The `_with_route` variants
+//! pick the nodes; a routed read returns a [`ClusterValue`](crate::ClusterValue).
+//!
+//! ```rust,no_run
+//! use glide::{ClusterValue, GraphCommands, Route};
+//! # async fn demo(client: glide::GlideClusterClient) -> glide::ValkeyResult<()> {
+//! let graphs: Vec<String> = client.graph_list().await?;
+//! let timeout: i64 = client.graph_config_get("TIMEOUT_DEFAULT").await?;
+//! client.graph_config_set("TIMEOUT_DEFAULT", 1_000).await?;
+//! if let ClusterValue::PerNode(by_node) = client
+//!     .graph_config_get_with_route::<i64>("TIMEOUT_DEFAULT", Route::AllNodes)
+//!     .await?
+//! {
+//!     for (address, value) in by_node {
+//!         println!("{address}: {value}");
+//!     }
+//! }
+//! # let _ = (graphs, timeout);
+//! # Ok(()) }
+//! ```
 
 use crate::ValkeyFuture;
 use crate::ValkeyResult;
 use crate::error::GlideError;
+use crate::routes::Route;
+use crate::types::ClusterValue;
+use crate::value::{FromValkeyValue, ValkeyValue};
 use crate::write::ToSingleValkeyArg;
 use async_trait::async_trait;
+use bytes::Bytes;
 use glide_core::graph::{GraphQuery, GraphQueryKind};
 use std::collections::HashMap;
 use std::time::Duration;
 
+mod admin;
 mod entities;
 mod params;
+#[doc(hidden)]
+pub use admin::GraphAdminRequest;
+pub use admin::GraphConfigValue;
 pub use entities::{Edge, EdgeId, Node, NodeId, Path, Properties};
 #[doc(hidden)]
 pub use params::check_param_name;
@@ -146,6 +179,14 @@ pub use params::{GraphParam, GraphParams};
 #[sealed::sealed(pub(crate))]
 pub trait GraphDispatch {
     fn glide_graph_command<'a>(&'a self, request: GraphRequest) -> ValkeyFuture<'a, GraphResult>;
+
+    /// Sends a server-wide request to glide-core's
+    /// `Client::send_graph_admin_command`, with the route given.
+    fn glide_graph_admin<'a>(
+        &'a self,
+        request: GraphAdminRequest,
+        route: Option<Route>,
+    ) -> ValkeyFuture<'a, ValkeyValue>;
 }
 
 /// A typed graph request: glide-core's `GraphQuery`, already checked (no NUL
@@ -283,6 +324,107 @@ pub trait GraphCommands: GraphDispatch + Sync {
         )?)
         .await
     }
+
+    /// Lists the graphs (`GRAPH.LIST`). A cluster client asks every primary
+    /// and merges their lists. A name that isn't UTF-8 fails the call with
+    /// [`GlideError::Request`]: use [`GraphCommands::graph_list_binary`] for
+    /// those.
+    async fn graph_list(&self) -> ValkeyResult<Vec<String>> {
+        let reply = self
+            .glide_graph_admin(GraphAdminRequest::list(), None)
+            .await?;
+        Vec::<String>::from_owned_valkey_value(reply)
+    }
+
+    /// [`GraphCommands::graph_list`], with the names as bytes.
+    async fn graph_list_binary(&self) -> ValkeyResult<Vec<Bytes>> {
+        let reply = self
+            .glide_graph_admin(GraphAdminRequest::list(), None)
+            .await?;
+        Vec::<Bytes>::from_owned_valkey_value(reply)
+    }
+
+    /// Reads one FalkorDB setting (`GRAPH.CONFIG GET`), from a random node
+    /// on a cluster client, converted as [`FromValkeyValue`] converts any
+    /// reply: an integer setting reads as `i64`, a text one as `String`. An
+    /// unknown name fails with FalkorDB's error; `*` fails here, use
+    /// [`GraphCommands::graph_config_get_all`].
+    async fn graph_config_get<T: FromValkeyValue>(&self, name: &str) -> ValkeyResult<T> {
+        let reply = self
+            .glide_graph_admin(GraphAdminRequest::config_get(name), None)
+            .await?;
+        admin::config_value(reply)
+    }
+
+    /// [`GraphCommands::graph_config_get`] on the nodes `route` names:
+    /// [`ClusterValue::PerNode`] for a multi-node route, keyed by address,
+    /// [`ClusterValue::Single`] for a single-node one. A standalone client
+    /// ignores the route.
+    async fn graph_config_get_with_route<T: FromValkeyValue>(
+        &self,
+        name: &str,
+        route: Route,
+    ) -> ValkeyResult<ClusterValue<T>> {
+        let reply = self
+            .glide_graph_admin(GraphAdminRequest::config_get(name), Some(route))
+            .await?;
+        admin::routed_config_value(reply, admin::config_value)
+    }
+
+    /// Every FalkorDB setting (`GRAPH.CONFIG GET *`) by name, from a random
+    /// node on a cluster client: integers as [`ValkeyValue::Int`], text as
+    /// [`ValkeyValue::BulkString`].
+    async fn graph_config_get_all(&self) -> ValkeyResult<HashMap<String, ValkeyValue>> {
+        let reply = self
+            .glide_graph_admin(GraphAdminRequest::config_get("*"), None)
+            .await?;
+        admin::config_map(reply)
+    }
+
+    /// [`GraphCommands::graph_config_get_all`] on the nodes `route` names:
+    /// [`ClusterValue::PerNode`] for a multi-node route, keyed by address,
+    /// [`ClusterValue::Single`] for a single-node one. A standalone client
+    /// ignores the route.
+    async fn graph_config_get_all_with_route(
+        &self,
+        route: Route,
+    ) -> ValkeyResult<ClusterValue<HashMap<String, ValkeyValue>>> {
+        let reply = self
+            .glide_graph_admin(GraphAdminRequest::config_get("*"), Some(route))
+            .await?;
+        admin::routed_config_value(reply, admin::config_map)
+    }
+
+    /// Changes a FalkorDB setting (`GRAPH.CONFIG SET`) on every node,
+    /// replicas included, because FalkorDB doesn't replicate it (a standalone
+    /// client: the primary and the replicas it knows). If any node refuses,
+    /// the call fails, but the nodes that accepted keep the new value. A
+    /// restarted node goes back to its module arguments. The value is an
+    /// integer or text ([`GraphConfigValue`]). A setting that can't change at
+    /// run time, or a value FalkorDB can't parse, fails with FalkorDB's error.
+    async fn graph_config_set<V: GraphConfigValue + Send>(
+        &self,
+        name: &str,
+        value: V,
+    ) -> ValkeyResult<()> {
+        let request = GraphAdminRequest::config_set(name, value);
+        let reply = self.glide_graph_admin(request, None).await?;
+        <()>::from_owned_valkey_value(reply)
+    }
+
+    /// [`GraphCommands::graph_config_set`] on the nodes `route` names. If any
+    /// of them refuses, the call fails, but the others keep the new value. A
+    /// standalone client ignores the route.
+    async fn graph_config_set_with_route<V: GraphConfigValue + Send>(
+        &self,
+        name: &str,
+        value: V,
+        route: Route,
+    ) -> ValkeyResult<()> {
+        let request = GraphAdminRequest::config_set(name, value);
+        let reply = self.glide_graph_admin(request, Some(route)).await?;
+        <()>::from_owned_valkey_value(reply)
+    }
 }
 
 impl<T: GraphDispatch + Sync + ?Sized> GraphCommands for T {}
@@ -294,6 +436,12 @@ impl<T: GraphDispatch + Sync + ?Sized> GraphCommands for T {}
 #[sealed::sealed(pub(crate))]
 pub trait GraphDispatchSync {
     fn glide_graph_command(&self, request: GraphRequest) -> ValkeyResult<GraphResult>;
+
+    fn glide_graph_admin(
+        &self,
+        request: GraphAdminRequest,
+        route: Option<Route>,
+    ) -> ValkeyResult<ValkeyValue>;
 }
 
 /// FalkorDB graph commands on the blocking clients: [`GraphCommands`]
@@ -329,6 +477,66 @@ pub trait GraphCommandsSync: GraphDispatchSync {
             query,
             options,
         )?)
+    }
+
+    /// Blocking [`GraphCommands::graph_list`].
+    fn graph_list(&self) -> ValkeyResult<Vec<String>> {
+        let reply = self.glide_graph_admin(GraphAdminRequest::list(), None)?;
+        Vec::<String>::from_owned_valkey_value(reply)
+    }
+
+    /// Blocking [`GraphCommands::graph_list_binary`].
+    fn graph_list_binary(&self) -> ValkeyResult<Vec<Bytes>> {
+        let reply = self.glide_graph_admin(GraphAdminRequest::list(), None)?;
+        Vec::<Bytes>::from_owned_valkey_value(reply)
+    }
+
+    /// Blocking [`GraphCommands::graph_config_get`].
+    fn graph_config_get<T: FromValkeyValue>(&self, name: &str) -> ValkeyResult<T> {
+        let reply = self.glide_graph_admin(GraphAdminRequest::config_get(name), None)?;
+        admin::config_value(reply)
+    }
+
+    /// Blocking [`GraphCommands::graph_config_get_with_route`].
+    fn graph_config_get_with_route<T: FromValkeyValue>(
+        &self,
+        name: &str,
+        route: Route,
+    ) -> ValkeyResult<ClusterValue<T>> {
+        let reply = self.glide_graph_admin(GraphAdminRequest::config_get(name), Some(route))?;
+        admin::routed_config_value(reply, admin::config_value)
+    }
+
+    /// Blocking [`GraphCommands::graph_config_get_all`].
+    fn graph_config_get_all(&self) -> ValkeyResult<HashMap<String, ValkeyValue>> {
+        let reply = self.glide_graph_admin(GraphAdminRequest::config_get("*"), None)?;
+        admin::config_map(reply)
+    }
+
+    /// Blocking [`GraphCommands::graph_config_get_all_with_route`].
+    fn graph_config_get_all_with_route(
+        &self,
+        route: Route,
+    ) -> ValkeyResult<ClusterValue<HashMap<String, ValkeyValue>>> {
+        let reply = self.glide_graph_admin(GraphAdminRequest::config_get("*"), Some(route))?;
+        admin::routed_config_value(reply, admin::config_map)
+    }
+
+    /// Blocking [`GraphCommands::graph_config_set`].
+    fn graph_config_set<V: GraphConfigValue>(&self, name: &str, value: V) -> ValkeyResult<()> {
+        let request = GraphAdminRequest::config_set(name, value);
+        <()>::from_owned_valkey_value(self.glide_graph_admin(request, None)?)
+    }
+
+    /// Blocking [`GraphCommands::graph_config_set_with_route`].
+    fn graph_config_set_with_route<V: GraphConfigValue>(
+        &self,
+        name: &str,
+        value: V,
+        route: Route,
+    ) -> ValkeyResult<()> {
+        let request = GraphAdminRequest::config_set(name, value);
+        <()>::from_owned_valkey_value(self.glide_graph_admin(request, Some(route))?)
     }
 }
 

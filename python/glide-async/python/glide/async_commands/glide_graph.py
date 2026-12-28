@@ -63,16 +63,25 @@ the `MULTI` and the server queued the query, the call fails all the same, and
 `EXEC` runs the query.
 
 Graph queries can't be added to a batch yet; use raw `GRAPH.*` commands there.
+
+Server-wide calls take no graph name: `list` lists the graphs (from every
+primary of a cluster), and `config_get`, `config_get_all` and `config_set`
+read and change FalkorDB's settings. A cluster client reads a setting from a
+random node and changes it on every node, replicas included, since FalkorDB
+doesn't replicate it; the config calls take `route=` to pick the nodes.
 """
 
-from typing import Any, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional, Union, cast
 
 from glide_shared.commands.server_modules.graph import (
     GraphResult,
+    TConfigValue,
+    _config_get_reply,
     _decode_query_reply,
     _GraphRequest,
 )
-from glide_shared.constants import TEncodable
+from glide_shared.constants import TOK, TClusterResponse, TEncodable
+from glide_shared.routes import Route
 
 from ..glide_client import TGlideClient
 
@@ -169,3 +178,114 @@ async def ro_query(
         _GraphRequest.ro_query(graph, query, params, server_timeout)
     )
     return _decode_query_reply(reply)
+
+
+async def list(client: TGlideClient) -> List[bytes]:
+    """
+    Lists the graphs (`GRAPH.LIST`). A cluster client asks every primary and
+    merges their lists.
+
+    Args:
+        client (TGlideClient): The client to execute the command.
+
+    Returns:
+        List[bytes]: The graph names.
+
+    Examples:
+        >>> await glide_graph.list(client)
+            [b'social']
+    """
+    return cast(List[bytes], await client._graph_command(_GraphRequest.list_graphs()))
+
+
+async def config_get(
+    client: TGlideClient,
+    name: TEncodable,
+    *,
+    route: Optional[Route] = None,
+) -> TClusterResponse[TConfigValue]:
+    """
+    Reads one FalkorDB setting (`GRAPH.CONFIG GET`), from a random node on a
+    cluster client unless `route` is given.
+
+    Args:
+        client (TGlideClient): The client to execute the command.
+        name (TEncodable): The setting, such as `TIMEOUT_DEFAULT`, in any
+            case. `*` raises `RequestError`: use `config_get_all`.
+        route (Optional[Route]): The nodes to read on a cluster client; a
+            standalone client ignores it.
+
+    Returns:
+        TClusterResponse[TConfigValue]: The value, an int or bytes for a text
+        setting. Under a multi-node route, a dict from each node's address
+        (bytes) to its value.
+
+    Examples:
+        >>> await glide_graph.config_get(client, "TIMEOUT_DEFAULT")
+            0
+        >>> await glide_graph.config_get(client, "TIMEOUT_DEFAULT", route=AllNodes())
+            {b'127.0.0.1:7000': 0, b'127.0.0.1:7001': 0, ...}
+    """
+    reply = await client._graph_command(_GraphRequest.config_get(name), route)
+    return _config_get_reply(reply)
+
+
+async def config_get_all(
+    client: TGlideClient,
+    *,
+    route: Optional[Route] = None,
+) -> TClusterResponse[Dict[bytes, TConfigValue]]:
+    """
+    Reads every FalkorDB setting (`GRAPH.CONFIG GET *`), from a random node on
+    a cluster client unless `route` is given.
+
+    Args:
+        client (TGlideClient): The client to execute the command.
+        route (Optional[Route]): The nodes to read on a cluster client; a
+            standalone client ignores it.
+
+    Returns:
+        TClusterResponse[Dict[bytes, TConfigValue]]: Each setting's value by
+        name. Under a multi-node route, a dict from each node's address
+        (bytes) to that dict.
+
+    Examples:
+        >>> (await glide_graph.config_get_all(client))[b"CACHE_SIZE"]
+            25
+    """
+    reply = await client._graph_command(_GraphRequest.config_get("*"), route)
+    return cast(TClusterResponse[Dict[bytes, TConfigValue]], reply)
+
+
+async def config_set(
+    client: TGlideClient,
+    name: TEncodable,
+    value: Union[int, TEncodable],
+    *,
+    route: Optional[Route] = None,
+) -> TOK:
+    """
+    Changes a FalkorDB setting (`GRAPH.CONFIG SET`) on every node, replicas
+    included, unless `route` is given, because FalkorDB doesn't replicate it
+    (a standalone client: the primary and the replicas it knows). If any node
+    refuses, the call raises, but the nodes that accepted keep the new value.
+    A restarted node goes back to its module arguments.
+
+    Args:
+        client (TGlideClient): The client to execute the command.
+        name (TEncodable): The setting, such as `TIMEOUT_DEFAULT`.
+        value (Union[int, TEncodable]): The new value. A bool or another type
+            raises `TypeError`. A setting that can't change at run time, or a
+            value FalkorDB can't parse, raises `RequestError`.
+        route (Optional[Route]): The nodes to change on a cluster client; a
+            standalone client ignores it.
+
+    Returns:
+        TOK: "OK".
+
+    Examples:
+        >>> await glide_graph.config_set(client, "TIMEOUT_DEFAULT", 1000)
+            'OK'
+    """
+    request = _GraphRequest.config_set(name, value)
+    return cast(TOK, await client._graph_command(request, route))

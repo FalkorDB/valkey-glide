@@ -19,6 +19,7 @@ from glide_shared.commands.server_modules.graph import (
 )
 from glide_shared.commands.server_modules.graph import Path as GraphPath
 from glide_shared.commands.server_modules.graph import (
+    _config_get_reply,
     _decode_query_reply,
     _GraphRequest,
 )
@@ -346,6 +347,76 @@ def test_graph_request_is_built_only_for_graph_queries():
         query.request_type = RequestType.FlushAll  # type: ignore[misc]
     with pytest.raises(dataclasses.FrozenInstanceError):
         query.args = ["g", "RETURN 2"]  # type: ignore[misc]
+
+
+def test_graph_list_and_config_get_requests_carry_their_arguments():
+    listing = _GraphRequest.list_graphs()
+    assert (listing.request_type, listing.args) == (RequestType.GraphList, [])
+    get = _GraphRequest.config_get("TIMEOUT_DEFAULT")
+    assert (get.request_type, get.args) == (
+        RequestType.GraphConfigGet,
+        ["TIMEOUT_DEFAULT"],
+    )
+
+
+class _Labelled(int):
+    """An int that prints as a label, as an IntEnum does before Python 3.11."""
+
+    def __str__(self) -> str:
+        return "Level.HIGH"
+
+
+@pytest.mark.parametrize(
+    "value, sent",
+    [
+        (1000, "1000"),
+        (-1, "-1"),
+        (_Labelled(7), "7"),
+        ("yes", "yes"),
+        (b"x", b"x"),
+        (bytearray(b"x"), bytearray(b"x")),
+    ],
+    ids=["int", "negative", "int_subclass", "str", "bytes", "bytearray"],
+)
+def test_graph_config_set_sends_an_int_as_its_text(value, sent):
+    request = _GraphRequest.config_set(b"N", value)
+    assert (request.request_type, request.args) == (
+        RequestType.GraphConfigSet,
+        [b"N", sent],
+    )
+
+
+@pytest.mark.parametrize(
+    "value", [True, 1.5, None, [1]], ids=["bool", "float", "none", "list"]
+)
+def test_graph_config_set_refuses_a_value_that_is_not_int_or_text(value):
+    with pytest.raises(TypeError, match="must be an int or a str"):
+        _GraphRequest.config_set("N", value)
+
+
+def test_graph_config_get_reply_from_one_node_is_its_value():
+    assert _config_get_reply({b"CACHE_SIZE": 25}) == 25
+    assert _config_get_reply({b"IMPORT_FOLDER": b"/x/"}) == b"/x/"
+
+
+def test_graph_config_get_reply_from_several_nodes_is_one_per_node():
+    per_node = {b"h:1": {b"CACHE_SIZE": 25}, b"h:2": {b"CACHE_SIZE": 30}}
+    assert _config_get_reply(per_node) == {b"h:1": 25, b"h:2": 30}
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [{b"A": 1, b"B": 2}, {}, {b"h:1": {b"A": 1, b"B": 2}}],
+    ids=["several_fields", "empty", "a_node_with_several_fields"],
+)
+def test_graph_config_get_reply_with_other_than_one_field_points_to_get_all(reply):
+    with pytest.raises(RequestError, match="use config_get_all"):
+        _config_get_reply(reply)
+
+
+def test_graph_config_get_reply_that_is_not_a_dict_names_its_type_only():
+    with pytest.raises(RequestError, match="^unexpected GRAPH.CONFIG GET reply: list$"):
+        _config_get_reply([b"secret", 25])
 
 
 def test_graph_format_version_must_be_the_integer_one():

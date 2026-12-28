@@ -16,8 +16,8 @@ use glide::GraphCommandsSync;
 #[cfg(feature = "sync")]
 use glide::sync::{SyncGlideClient, SyncGlideClusterClient};
 use glide::{
-    CustomCommand, GlideClient, GlideClientConfiguration, GlideClusterClient,
-    GlideClusterClientConfiguration, GlideError, ProtocolVersion, ValkeyValue,
+    ClusterValue, CustomCommand, GlideClient, GlideClientConfiguration, GlideClusterClient,
+    GlideClusterClientConfiguration, GlideError, ProtocolVersion, Route, ValkeyResult, ValkeyValue,
 };
 use glide::{
     Edge, GraphCommands, GraphParam, GraphParams, GraphQueryOptions, GraphValue, Node, Path, params,
@@ -292,6 +292,8 @@ graph_test!(a_raw_custom_command_keeps_the_raw_reply, client, {
 });
 
 graph_test!(binary_and_hash_tagged_graph_names_are_keys, client, {
+    // Holds UTF8_NAMES: the binary name would fail `graph_list` meanwhile.
+    let _names = UTF8_NAMES.write().await;
     // Graph names are keys: a binary name and a hash-tagged name work, and an
     // empty result keeps its columns. No NUL byte: FalkorDB cuts a graph name
     // at its first NUL, so the graph would be stored under a shorter key.
@@ -614,3 +616,370 @@ blocking_test!(blocking_refusals_are_request_errors, client, {
     );
     assert!(matches!(zero, Err(GlideError::Request(_))), "{zero:?}");
 });
+
+// ---- Server-wide commands: GRAPH.LIST and GRAPH.CONFIG ----------------------
+
+/// `graph_list` fails while any graph name on the server isn't UTF-8. A test
+/// that creates such a name holds this for writing; one that reads names as
+/// `String` holds it for reading.
+static UTF8_NAMES: std::sync::LazyLock<tokio::sync::RwLock<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::RwLock::new(()));
+
+/// Serializes the tests that change `FIELD`: every node shares it.
+static CONFIG: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// `MAX_INFO_QUERIES` only bounds GRAPH.INFO's query log. FalkorDB caps it at
+/// 1000, its default, and answers OK to a higher value without applying it,
+/// so the tests lower it, and undo the change before asserting anything.
+const FIELD: &str = "MAX_INFO_QUERIES";
+const FIELD_DEFAULT: i64 = 1000;
+
+/// A setting's value as a raw `GRAPH.CONFIG GET` reads it: `[name, value]`.
+async fn raw_setting<C: CustomCommand>(client: &C, name: &str) -> ValkeyValue {
+    let reply = client
+        .custom_command(&["GRAPH.CONFIG", "GET", name])
+        .await
+        .unwrap();
+    match reply {
+        ValkeyValue::Array(mut pair) if pair.len() == 2 => pair.pop().unwrap(),
+        other => panic!("unexpected raw reply {other:?}"),
+    }
+}
+
+/// One cluster test per behaviour, with RESP2 and RESP3.
+macro_rules! cluster_test {
+    ($name:ident, $client:ident, $body:block) => {
+        mod $name {
+            use super::*;
+
+            #[tokio::test]
+            #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+            async fn cluster_resp2() {
+                let $client = cluster(ProtocolVersion::RESP2).await;
+                $body
+            }
+
+            #[tokio::test]
+            #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+            async fn cluster_resp3() {
+                let $client = cluster(ProtocolVersion::RESP3).await;
+                $body
+            }
+        }
+    };
+}
+
+graph_test!(graph_list_binary_includes_every_graph, client, {
+    // One graph per hash tag: {b}, {c} and {a} hash to slots on the three
+    // primaries, so a cluster list must merge every primary's.
+    let graphs: Vec<String> = ["b", "c", "a"]
+        .iter()
+        .map(|tag| format!("{{{tag}}}{}", graph_name("list-binary")))
+        .collect();
+    for graph in &graphs {
+        client
+            .graph_query(graph.as_str(), "RETURN 1", GraphQueryOptions::default())
+            .await
+            .unwrap();
+    }
+    let names = client.graph_list_binary().await.unwrap();
+    for graph in &graphs {
+        delete(&client, graph).await;
+    }
+    for graph in &graphs {
+        assert!(
+            names.iter().any(|name| name.as_ref() == graph.as_bytes()),
+            "{graph} in {names:?}"
+        );
+    }
+});
+
+graph_test!(graph_list_returns_utf8_names_as_strings, client, {
+    let _names = UTF8_NAMES.read().await;
+    let graph = graph_name("list");
+    client
+        .graph_query(graph.as_str(), "RETURN 1", GraphQueryOptions::default())
+        .await
+        .unwrap();
+    let names = client.graph_list().await;
+    delete(&client, &graph).await;
+    let names = names.unwrap();
+    assert!(names.contains(&graph), "{graph} in {names:?}");
+});
+
+graph_test!(graph_list_fails_on_a_name_that_is_not_utf8, client, {
+    let _names = UTF8_NAMES.write().await;
+    let mut graph = graph_name("list-bin-").into_bytes();
+    graph.push(0xff);
+    client
+        .graph_query(graph.as_slice(), "RETURN 1", GraphQueryOptions::default())
+        .await
+        .unwrap();
+    let names = client.graph_list().await;
+    delete(&client, &graph).await;
+    assert!(
+        matches!(&names, Err(GlideError::Request(m)) if m.contains("UTF-8")),
+        "{names:?}"
+    );
+});
+
+graph_test!(graph_config_get_reads_an_integer_setting, client, {
+    let cache: i64 = client.graph_config_get("cache_size").await.unwrap();
+    assert_eq!(
+        ValkeyValue::Int(cache),
+        raw_setting(&client, "CACHE_SIZE").await
+    );
+});
+
+graph_test!(graph_config_get_reads_a_text_setting, client, {
+    let folder: String = client.graph_config_get("IMPORT_FOLDER").await.unwrap();
+    assert_eq!(
+        ValkeyValue::BulkString(folder.into_bytes().into()),
+        raw_setting(&client, "IMPORT_FOLDER").await
+    );
+});
+
+graph_test!(graph_config_get_all_reads_every_setting, client, {
+    let all = client.graph_config_get_all().await.unwrap();
+    assert_eq!(
+        all.get("CACHE_SIZE"),
+        Some(&raw_setting(&client, "CACHE_SIZE").await)
+    );
+    assert_eq!(
+        all.get("IMPORT_FOLDER"),
+        Some(&raw_setting(&client, "IMPORT_FOLDER").await)
+    );
+});
+
+graph_test!(graph_config_get_refuses_star, client, {
+    let star = client.graph_config_get::<i64>("*").await;
+    assert!(
+        matches!(&star, Err(GlideError::Request(m)) if m.contains("graph_config_get_all")),
+        "{star:?}"
+    );
+});
+
+graph_test!(
+    graph_config_get_of_an_unknown_setting_is_falkordbs_error,
+    client,
+    {
+        let unknown = client.graph_config_get::<i64>("NO_SUCH_FIELD").await;
+        assert!(
+            matches!(&unknown, Err(GlideError::Request(m)) if m.contains("configuration field")),
+            "{unknown:?}"
+        );
+    }
+);
+
+graph_test!(
+    graph_config_set_of_an_unknown_setting_is_falkordbs_error,
+    client,
+    {
+        let unknown = client.graph_config_set("NO_SUCH_FIELD", 1).await;
+        assert!(
+            matches!(&unknown, Err(GlideError::Request(m)) if m.contains("configuration field")),
+            "{unknown:?}"
+        );
+    }
+);
+
+cluster_test!(
+    routed_config_get_is_per_node_for_a_multi_node_route,
+    client,
+    {
+        let per_node = client
+            .graph_config_get_with_route::<i64>("CACHE_SIZE", Route::AllNodes)
+            .await
+            .unwrap()
+            .per_node()
+            .expect("a value per node");
+        let mut addresses: Vec<String> = per_node.into_keys().collect();
+        addresses.sort();
+        let mut expected: Vec<String> = endpoints("GRAPH_CLUSTER_ENDPOINTS")
+            .iter()
+            .map(|(host, port)| format!("{host}:{port}"))
+            .collect();
+        expected.sort();
+        assert_eq!(addresses, expected);
+    }
+);
+
+cluster_test!(routed_config_get_is_single_for_a_one_node_route, client, {
+    let one = client
+        .graph_config_get_with_route::<i64>("CACHE_SIZE", Route::RandomNode)
+        .await
+        .unwrap();
+    assert!(matches!(one, ClusterValue::Single(_)), "{one:?}");
+});
+
+cluster_test!(routed_config_get_all_is_each_nodes_settings, client, {
+    let per_node = client
+        .graph_config_get_all_with_route(Route::AllPrimaries)
+        .await
+        .unwrap()
+        .per_node()
+        .expect("settings per node");
+    assert_eq!(per_node.len(), 3, "{per_node:?}");
+    assert!(per_node.values().all(|all| all.contains_key("CACHE_SIZE")));
+});
+
+#[tokio::test]
+#[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+async fn a_standalone_client_ignores_the_route() {
+    let client = standalone(ProtocolVersion::RESP3).await;
+    let value = client
+        .graph_config_get_with_route::<i64>("CACHE_SIZE", Route::AllNodes)
+        .await
+        .unwrap();
+    assert!(matches!(value, ClusterValue::Single(_)), "{value:?}");
+}
+
+#[tokio::test]
+#[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+async fn graph_config_set_changes_a_standalone_server() {
+    let _config = CONFIG.lock().await;
+    let client = standalone(ProtocolVersion::RESP3).await;
+    let set = client.graph_config_set(FIELD, FIELD_DEFAULT - 1).await;
+    let read = client.graph_config_get::<i64>(FIELD).await;
+    client.graph_config_set(FIELD, FIELD_DEFAULT).await.unwrap();
+    set.unwrap();
+    assert_eq!(read.unwrap(), FIELD_DEFAULT - 1);
+}
+
+/// Every node's value of `FIELD`, by address.
+async fn field_per_node(client: &GlideClusterClient) -> ValkeyResult<Option<HashMap<String, i64>>> {
+    client
+        .graph_config_get_with_route::<i64>(FIELD, Route::AllNodes)
+        .await
+        .map(ClusterValue::per_node)
+}
+
+#[tokio::test]
+#[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+async fn graph_config_set_changes_every_cluster_node() {
+    let _config = CONFIG.lock().await;
+    let client = cluster(ProtocolVersion::RESP3).await;
+    let set = client.graph_config_set(FIELD, FIELD_DEFAULT - 1).await;
+    let seen = field_per_node(&client).await;
+    client.graph_config_set(FIELD, FIELD_DEFAULT).await.unwrap();
+    set.unwrap();
+    let seen = seen.unwrap().expect("a value per node");
+    assert_eq!(seen.len(), 6, "{seen:?}");
+    assert!(seen.values().all(|&v| v == FIELD_DEFAULT - 1), "{seen:?}");
+}
+
+#[tokio::test]
+#[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+async fn graph_config_set_with_route_changes_only_those_nodes() {
+    let _config = CONFIG.lock().await;
+    let client = cluster(ProtocolVersion::RESP3).await;
+    let set = client
+        .graph_config_set_with_route(FIELD, FIELD_DEFAULT - 2, Route::AllPrimaries)
+        .await;
+    let seen = field_per_node(&client).await;
+    client.graph_config_set(FIELD, FIELD_DEFAULT).await.unwrap();
+    set.unwrap();
+    let mut values: Vec<i64> = seen
+        .unwrap()
+        .expect("a value per node")
+        .into_values()
+        .collect();
+    values.sort();
+    assert_eq!(
+        values,
+        [
+            FIELD_DEFAULT - 2,
+            FIELD_DEFAULT - 2,
+            FIELD_DEFAULT - 2,
+            FIELD_DEFAULT,
+            FIELD_DEFAULT,
+            FIELD_DEFAULT
+        ]
+    );
+}
+
+#[cfg(feature = "sync")]
+blocking_test!(blocking_graph_list_includes_a_graph, client, {
+    let _names = UTF8_NAMES.blocking_read();
+    let graph = graph_name("sync-list");
+    client
+        .graph_query(&graph, "RETURN 1", GraphQueryOptions::default())
+        .unwrap();
+    let names = client.graph_list();
+    let binary = client.graph_list_binary();
+    client
+        .custom_command(&["GRAPH.DELETE", graph.as_str()])
+        .unwrap();
+    assert!(names.unwrap().contains(&graph));
+    assert!(
+        binary
+            .unwrap()
+            .iter()
+            .any(|n| n.as_ref() == graph.as_bytes())
+    );
+});
+
+#[cfg(feature = "sync")]
+blocking_test!(blocking_graph_config_get_reads_a_setting, client, {
+    let cache: i64 = client.graph_config_get("CACHE_SIZE").unwrap();
+    let all = client.graph_config_get_all().unwrap();
+    assert_eq!(all.get("CACHE_SIZE"), Some(&ValkeyValue::Int(cache)));
+});
+
+#[cfg(feature = "sync")]
+fn blocking_cluster() -> SyncGlideClusterClient {
+    let (host, port) = endpoints("GRAPH_CLUSTER_ENDPOINTS").remove(0);
+    SyncGlideClusterClient::connect(
+        GlideClusterClientConfiguration::with_address(&host, port)
+            .request_timeout(Duration::from_secs(5)),
+    )
+    .expect("connect")
+}
+
+#[cfg(feature = "sync")]
+#[test]
+#[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+fn blocking_routed_config_get_is_per_node() {
+    let client = blocking_cluster();
+    let per_node = client
+        .graph_config_get_with_route::<i64>("CACHE_SIZE", Route::AllNodes)
+        .unwrap()
+        .per_node()
+        .expect("a value per node");
+    assert_eq!(per_node.len(), 6, "{per_node:?}");
+    let all = client
+        .graph_config_get_all_with_route(Route::AllPrimaries)
+        .unwrap()
+        .per_node()
+        .expect("settings per node");
+    assert_eq!(all.len(), 3, "{all:?}");
+}
+
+#[cfg(feature = "sync")]
+#[test]
+#[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+fn blocking_graph_config_set_with_and_without_route() {
+    let _config = CONFIG.blocking_lock();
+    let client = blocking_cluster();
+    let routed = client.graph_config_set_with_route(FIELD, FIELD_DEFAULT - 2, Route::AllPrimaries);
+    let after_routed = client.graph_config_get_with_route::<i64>(FIELD, Route::AllNodes);
+    let everywhere = client.graph_config_set(FIELD, FIELD_DEFAULT);
+    let after_all = client.graph_config_get_with_route::<i64>(FIELD, Route::AllNodes);
+    client.graph_config_set(FIELD, FIELD_DEFAULT).unwrap();
+    routed.unwrap();
+    everywhere.unwrap();
+    let lowered = after_routed.unwrap().per_node().unwrap();
+    assert_eq!(
+        lowered
+            .values()
+            .filter(|&&v| v == FIELD_DEFAULT - 2)
+            .count(),
+        3
+    );
+    let restored = after_all.unwrap().per_node().unwrap();
+    assert!(
+        restored.values().all(|&v| v == FIELD_DEFAULT),
+        "{restored:?}"
+    );
+}
