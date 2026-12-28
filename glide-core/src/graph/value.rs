@@ -567,23 +567,125 @@ fn owned_bulk(s: String) -> Value {
 
 impl GraphValue {
     /// The tagged form: `[tag, payload]`, with the server's tag.
+    ///
+    /// Lists and maps are built with a loop over the open ones, not a call per
+    /// level, as the decoder does: a sync client builds this on the caller's
+    /// thread. A node's or an edge's properties call this again for each
+    /// value; a property holds no node, edge or path (the decoder refuses
+    /// one), so the chain of calls is bounded: at most a path, its node, and
+    /// one property value's loop.
     pub fn into_value(self) -> Value {
+        // The innermost list or map being built, and the ones around it,
+        // outermost first; the vector allocates only if lists and maps nest.
+        let mut top = match self {
+            GraphValue::List(items) => Building::list(items),
+            GraphValue::Map(entries) => Building::map(entries),
+            leaf => return leaf.leaf_value(),
+        };
+        let mut outer: Vec<Building> = Vec::new();
+        loop {
+            match top.next_item() {
+                Some(GraphValue::List(items)) => {
+                    outer.push(std::mem::replace(&mut top, Building::list(items)));
+                }
+                Some(GraphValue::Map(entries)) => {
+                    outer.push(std::mem::replace(&mut top, Building::map(entries)));
+                }
+                Some(leaf) => top.push(leaf.leaf_value()),
+                None => {
+                    let Some(parent) = outer.pop() else {
+                        return top.finish();
+                    };
+                    let finished = std::mem::replace(&mut top, parent).finish();
+                    top.push(finished);
+                }
+            }
+        }
+    }
+
+    /// The tagged form of a value that isn't a list or a map.
+    fn leaf_value(self) -> Value {
         let (tag, payload) = match self {
             GraphValue::Null => (tag::NULL, Value::Nil),
             GraphValue::String(s) => (tag::STRING, Value::BulkString(s.into_bytes())),
             GraphValue::Integer(i) => (tag::INTEGER, Value::Int(i)),
             GraphValue::Boolean(b) => (tag::BOOLEAN, Value::Boolean(b)),
             GraphValue::Double(d) => (tag::DOUBLE, Value::Double(d)),
-            GraphValue::List(items) => (
-                tag::LIST,
-                Value::Array(items.into_iter().map(GraphValue::into_value).collect()),
-            ),
-            GraphValue::Map(map) => (tag::MAP, map_value(map)),
             GraphValue::Node(node) => (tag::NODE, node.into_value()),
             GraphValue::Edge(edge) => (tag::EDGE, edge.into_value()),
             GraphValue::Path(path) => (tag::PATH, path.into_value()),
+            GraphValue::List(_) | GraphValue::Map(_) => {
+                unreachable!("into_value builds lists and maps")
+            }
         };
-        Value::Array(vec![Value::Int(tag), payload])
+        tagged(tag, payload)
+    }
+}
+
+/// `[tag, payload]`.
+fn tagged(tag: i64, payload: Value) -> Value {
+    Value::Array(vec![Value::Int(tag), payload])
+}
+
+/// A list or map being built into the tagged form, with its items still to
+/// build and the values built so far.
+enum Building {
+    List {
+        items: std::vec::IntoIter<GraphValue>,
+        out: Vec<Value>,
+    },
+    Map {
+        entries: std::vec::IntoIter<(String, GraphValue)>,
+        /// The key of the value being built.
+        key: Option<Value>,
+        out: Vec<(Value, Value)>,
+    },
+}
+
+impl Building {
+    fn list(items: Vec<GraphValue>) -> Self {
+        Building::List {
+            out: Vec::with_capacity(items.len()),
+            items: items.into_iter(),
+        }
+    }
+
+    fn map(map: GraphMap) -> Self {
+        let entries = map.into_entries();
+        Building::Map {
+            out: Vec::with_capacity(entries.len()),
+            entries: entries.into_iter(),
+            key: None,
+        }
+    }
+
+    /// The next item to build; a map's key is kept for `push`.
+    fn next_item(&mut self) -> Option<GraphValue> {
+        match self {
+            Building::List { items, .. } => items.next(),
+            Building::Map { entries, key, .. } => {
+                let (k, value) = entries.next()?;
+                *key = Some(owned_bulk(k));
+                Some(value)
+            }
+        }
+    }
+
+    /// Stores the built item `next_item` gave last.
+    fn push(&mut self, value: Value) {
+        match self {
+            Building::List { out, .. } => out.push(value),
+            Building::Map { key, out, .. } => {
+                out.push((key.take().expect("a key before its value"), value));
+            }
+        }
+    }
+
+    fn finish(self) -> Value {
+        match self {
+            Building::List { out, .. } => tagged(tag::LIST, Value::Array(out)),
+            Building::Map { out, .. } => tagged(tag::MAP, Value::Map(out)),
+        }
     }
 }
 
