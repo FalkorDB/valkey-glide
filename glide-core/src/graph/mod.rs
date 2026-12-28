@@ -28,6 +28,13 @@
 //! indexes can be created and dropped so far; full-text, vector and CCH
 //! indexes come later.
 //!
+//! Constraints aren't queries: Rust callers build a [`Constraint`] and call
+//! `Client::send_graph_create_constraint` or
+//! `Client::send_graph_drop_constraint`, which send `GRAPH.CONSTRAINT`, and
+//! list them with [`list_constraints_query`] and [`list_constraints`]; the
+//! bindings send `GraphCreateConstraint`, `GraphDropConstraint` and
+//! `GraphListConstraints` (the `ddl` module).
+//!
 //! # Limits
 //!
 //! - Typed calls can't be batched or sent on a scoped connection yet; raw
@@ -56,14 +63,15 @@ use std::time::Duration;
 use redis::cluster_routing::RoutingInfo;
 use redis::{Cmd, RedisResult, Value, cmd};
 
-pub(crate) use ddl::IndexCall;
+pub(crate) use ddl::{ConstraintCall, IndexCall, check_dropped, created_status};
 pub(crate) use decode::decode_reply;
 pub(crate) use error::{GraphError, GraphResult, UnsupportedPlace};
 pub(crate) use params::hide_parameter_values;
 
 pub use ddl::{
-    Entity, GraphIndex, Index, IndexStatus, RangeIndex, UnsupportedIndex, list_indices,
-    list_indices_query,
+    Constraint, ConstraintStatus, Entity, EntityConstraint, GraphConstraint, GraphIndex, Index,
+    IndexStatus, RangeIndex, UnsupportedConstraint, UnsupportedIndex, list_constraints,
+    list_constraints_query, list_indices, list_indices_query,
 };
 /// Decodes a compact `GRAPH.QUERY` or `GRAPH.RO_QUERY` reply, as the graph
 /// hook does. Public only for the shared fixture tests; not a stable API.
@@ -472,6 +480,9 @@ mod tests {
             "GRAPH.CREATE_INDEX",
             "GRAPH.DROP_INDEX",
             "GRAPH.LIST_INDICES",
+            "GRAPH.CREATE_CONSTRAINT",
+            "GRAPH.DROP_CONSTRAINT",
+            "GRAPH.LIST_CONSTRAINTS",
         ] {
             assert!(RequestType::from_command_name(name).is_none(), "{name}");
         }
@@ -481,6 +492,9 @@ mod tests {
             RequestType::GraphCreateIndex,
             RequestType::GraphDropIndex,
             RequestType::GraphListIndices,
+            RequestType::GraphCreateConstraint,
+            RequestType::GraphDropConstraint,
+            RequestType::GraphListConstraints,
         ] {
             assert!(matches!(
                 request.compression_behavior(),
@@ -502,6 +516,9 @@ mod tests {
             (2210, RequestType::GraphCreateIndex),
             (2211, RequestType::GraphDropIndex),
             (2212, RequestType::GraphListIndices),
+            (2213, RequestType::GraphCreateConstraint),
+            (2214, RequestType::GraphDropConstraint),
+            (2215, RequestType::GraphListConstraints),
         ] {
             assert_eq!(request as u32, number);
             let from_protobuf = RequestType::from(
