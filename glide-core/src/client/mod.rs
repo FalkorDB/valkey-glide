@@ -6489,6 +6489,35 @@ mod tests {
     }
 
     #[test]
+    fn test_get_request_timeout_ignores_a_graph_parameter_named_or_valued_timeout() {
+        // A binding's tokens, as Python sends them: the timeout, then a
+        // parameter whose name and value are both `TIMEOUT`. `prepare` writes
+        // the parameter into the query text before the wait is read, so only
+        // the real `TIMEOUT` follows the query.
+        let mut cmd = crate::graph::typed_command(crate::graph::GraphQueryKind::Query);
+        for arg in [
+            "g",
+            "RETURN $TIMEOUT",
+            "TIMEOUT",
+            "10000",
+            "PARAM",
+            "TIMEOUT",
+            "S",
+            "TIMEOUT",
+        ] {
+            cmd.arg(arg);
+        }
+        crate::graph::prepare(&mut cmd, None).unwrap();
+        assert_eq!(
+            get_request_timeout(&cmd, Duration::from_millis(250)).unwrap(),
+            Some(
+                Duration::from_millis(10_000)
+                    + Duration::from_secs_f64(BLOCKING_CMD_TIMEOUT_EXTENSION)
+            )
+        );
+    }
+
+    #[test]
     fn test_get_request_timeout_waits_for_a_graph_querys_server_timeout() {
         let default = Duration::from_millis(250);
         let wait = |args: &[&str]| {
