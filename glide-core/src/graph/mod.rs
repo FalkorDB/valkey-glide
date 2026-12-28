@@ -26,6 +26,12 @@
 //! returns; the `schema` module keeps those names per client and explains
 //! why a stale entry can't give a wrong name.
 //!
+//! Index calls are typed queries too. Rust callers build an [`Index`] and
+//! send [`Index::create_query`] or [`Index::drop_query`]; the bindings send
+//! `GraphCreateIndex` and `GraphDropIndex` with tokens that core turns into
+//! the same queries (the `ddl` module). Only range indexes so far; full-text,
+//! vector and CCH indexes come later.
+//!
 //! # Limits
 //!
 //! - Typed calls can't be batched or sent on a scoped connection yet; raw
@@ -48,6 +54,7 @@
 //!   conversion could replace it later without changing the tagged form.
 
 mod call;
+mod ddl;
 mod decode;
 mod error;
 mod params;
@@ -61,16 +68,18 @@ use redis::cluster_routing::RoutingInfo;
 use redis::{Cmd, RedisResult, Value, cmd};
 
 pub(crate) use call::TypedGraphCall;
+pub(crate) use ddl::IndexCall;
 pub(crate) use decode::decode_reply;
 pub(crate) use error::{GraphError, GraphResult, UnsupportedPlace};
 pub(crate) use params::hide_parameter_values;
 pub(crate) use schema::SchemaCache;
 
+pub use ddl::{Entity, Index, RangeIndex};
 /// Decodes a compact `GRAPH.QUERY` or `GRAPH.RO_QUERY` reply, as the graph
 /// hook does. Public only for the shared fixture tests; not a stable API.
 #[doc(hidden)]
 pub use decode::decode_query_reply;
-pub use params::{GraphParam, GraphParams};
+pub use params::{GraphParam, GraphParams, Label, PropKey, RelType};
 pub use value::{
     GRAPH_REPLY_FORMAT_VERSION, GraphEdge, GraphMap, GraphNode, GraphPath, GraphReply,
     GraphStatistics, GraphString, GraphValue,
@@ -144,6 +153,17 @@ impl GraphQuery {
             params: GraphParams::default(),
             server_timeout: None,
         })
+    }
+
+    /// A query whose text the caller has checked with `check_text`.
+    fn unchecked(kind: GraphQueryKind, graph: Vec<u8>, query: Vec<u8>) -> Self {
+        GraphQuery {
+            kind,
+            graph,
+            query,
+            params: GraphParams::default(),
+            server_timeout: None,
+        }
     }
 
     /// The query with `params`, sent in FalkorDB's `CYPHER` prefix.
@@ -456,10 +476,21 @@ mod tests {
         // `from_command_name` knows, so graph names must stay out of it.
         use crate::compression::CommandCompressionBehavior;
         use crate::request_type::RequestType;
-        for name in ["GRAPH.QUERY", "GRAPH.RO_QUERY", "graph.query"] {
+        for name in [
+            "GRAPH.QUERY",
+            "GRAPH.RO_QUERY",
+            "graph.query",
+            "GRAPH.CREATE_INDEX",
+            "GRAPH.DROP_INDEX",
+        ] {
             assert!(RequestType::from_command_name(name).is_none(), "{name}");
         }
-        for request in [RequestType::GraphQuery, RequestType::GraphRoQuery] {
+        for request in [
+            RequestType::GraphQuery,
+            RequestType::GraphRoQuery,
+            RequestType::GraphCreateIndex,
+            RequestType::GraphDropIndex,
+        ] {
             assert!(matches!(
                 request.compression_behavior(),
                 CommandCompressionBehavior::NoCompression
@@ -477,6 +508,8 @@ mod tests {
         for (number, request) in [
             (2201, RequestType::GraphQuery),
             (2202, RequestType::GraphRoQuery),
+            (2210, RequestType::GraphCreateIndex),
+            (2211, RequestType::GraphDropIndex),
         ] {
             assert_eq!(request as u32, number);
             let from_protobuf = RequestType::from(

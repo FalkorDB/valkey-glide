@@ -9,7 +9,7 @@
 
 use redis::Cmd;
 
-use super::{GraphQueryKind, GraphResult, argument_error};
+use super::{GraphQueryKind, GraphResult, IndexCall, argument_error};
 
 /// A marked command, by the call it makes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,6 +17,10 @@ pub(crate) enum TypedGraphCall {
     /// `GRAPH.QUERY` or `GRAPH.RO_QUERY`: checked and completed by `prepare`,
     /// its reply decoded into rows.
     Query(GraphQueryKind),
+    /// `GRAPH.CREATE_INDEX` or `GRAPH.DROP_INDEX`: checked and turned into a
+    /// `GRAPH.QUERY` by [`IndexCall::prepare`], its reply shaped by
+    /// [`IndexCall::shape_reply`].
+    Index(IndexCall),
 }
 
 impl TypedGraphCall {
@@ -35,6 +39,9 @@ impl TypedGraphCall {
         if let Some(kind) = GraphQueryKind::from_command_name(name) {
             return Ok(TypedGraphCall::Query(kind));
         }
+        if let Some(call) = IndexCall::of(cmd) {
+            return Ok(TypedGraphCall::Index(call));
+        }
         Err(argument_error("not a typed graph command"))
     }
 
@@ -42,7 +49,7 @@ impl TypedGraphCall {
     /// `SET` shows its key. Otherwise the call is masked like the raw command.
     pub(crate) fn shows_graph_name(self) -> bool {
         match self {
-            TypedGraphCall::Query(_) => true,
+            TypedGraphCall::Query(_) | TypedGraphCall::Index(_) => true,
         }
     }
 }
