@@ -15,6 +15,7 @@ import pytest
 from glide_shared.commands.server_modules.graph import (
     Edge,
     GraphResult,
+    GraphUdfLibrary,
     Node,
 )
 from glide_shared.commands.server_modules.graph import Path as GraphPath
@@ -22,6 +23,7 @@ from glide_shared.commands.server_modules.graph import (
     _config_get_reply,
     _decode_query_reply,
     _GraphRequest,
+    _udf_list_reply,
 )
 from glide_shared.exceptions import RequestError
 from glide_shared.request_type import RequestType
@@ -606,3 +608,127 @@ def test_graph_request_leaves_nesting_to_core_and_stops_runaway_recursion():
     looped.append(looped)
     with pytest.raises(RequestError, match="^parameter 1: .*nested more than 100"):
         _GraphRequest.query("g", "RETURN $p", params={"p": looped})
+
+
+def test_graph_request_repr_shows_no_argument():
+    for request in (
+        _GraphRequest.udf_load("secret_lib", "secret_code", False),
+        _GraphRequest.query("secret_graph", "RETURN $p", params={"p": "secret_param"}),
+    ):
+        assert "secret" not in repr(request)
+
+
+@pytest.mark.parametrize(
+    "build, args, sent",
+    [
+        (_GraphRequest.udf_load, ("lib", "code", False), ["lib", "code"]),
+        (_GraphRequest.udf_load, (b"lib", b"code", True), ["REPLACE", b"lib", b"code"]),
+        (_GraphRequest.udf_load, (bytearray(b"lib"), memoryview(b"code"), False),
+         [bytearray(b"lib"), memoryview(b"code")]),
+        (_GraphRequest.udf_list, (None, False), []),
+        (_GraphRequest.udf_list, ("lib", True), ["LIBRARY", "lib", "WITHCODE"]),
+        (_GraphRequest.udf_list, (memoryview(b"lib"), False), ["LIBRARY", memoryview(b"lib")]),
+        (_GraphRequest.udf_delete, (bytearray(b"lib"),), [bytearray(b"lib")]),
+        (_GraphRequest.udf_flush, (), []),
+    ],
+    ids=["load", "load_replace", "load_bytearray_memoryview", "list", "list_one_with_code",
+         "list_memoryview", "delete_bytearray", "flush"],
+)  # fmt: skip
+def test_graph_udf_requests_write_core_tokens(build, args, sent):
+    assert build(*args).args == sent
+
+
+@pytest.mark.parametrize(
+    "request_, request_type",
+    [
+        (_GraphRequest.udf_load("l", "s", False), RequestType.GraphUdfLoad),
+        (_GraphRequest.udf_list(None, False), RequestType.GraphUdfList),
+        (_GraphRequest.udf_delete("l"), RequestType.GraphUdfDelete),
+        (_GraphRequest.udf_flush(), RequestType.GraphUdfFlush),
+    ],
+    ids=["load", "list", "delete", "flush"],
+)
+def test_graph_udf_request_has_its_request_type(request_, request_type):
+    assert request_.request_type == request_type
+
+
+@pytest.mark.parametrize(
+    "build, args, message",
+    [
+        (_GraphRequest.udf_load, (1, "s", False), "^library must be a str"),
+        (_GraphRequest.udf_load, ("l", None, False), "^script must be a str"),
+        (_GraphRequest.udf_load, ("l", "s", 1), "^replace must be a bool, not int$"),
+        (_GraphRequest.udf_list, (["l"], False), "^library must be a str"),
+        (_GraphRequest.udf_list, (None, "yes"), "^with_code must be a bool"),
+        (_GraphRequest.udf_delete, (None,), "^library must be a str"),
+    ],
+    ids=[
+        "load_library",
+        "load_script",
+        "load_replace",
+        "list_library",
+        "list_with_code",
+        "delete",
+    ],
+)
+def test_graph_udf_requests_refuse_arguments_of_the_wrong_type(build, args, message):
+    with pytest.raises(TypeError, match=message):
+        build(*args)
+
+
+def test_graph_udf_list_reply_becomes_libraries():
+    reply = [
+        {b"library_name": b"lib1", b"functions": [b"f", b"g"]},
+        {"library_name": "lib2", "functions": [], "library_code": "code"},
+    ]
+    assert _udf_list_reply(reply) == [
+        GraphUdfLibrary("lib1", ["f", "g"], None),
+        GraphUdfLibrary("lib2", [], "code"),
+    ]
+
+
+def test_graph_udf_list_reply_without_libraries_is_empty():
+    assert _udf_list_reply([]) == []
+
+
+def test_graph_udf_list_reply_ignores_keys_it_does_not_know_without_decoding_them():
+    entry = {b"library_name": b"l", b"functions": [], b"\xffkey": 1, b"added": 2}
+    assert _udf_list_reply([entry]) == [GraphUdfLibrary("l", [], None)]
+
+
+@pytest.mark.parametrize(
+    "reply, what",
+    [
+        ({b"secret": 1}, "not a list"),
+        ([b"secret"], "a library is not a map"),
+        ([{b"library_name": b"secret"}], "a library has no library_name or functions"),
+        ([{b"library_name": b"l", b"functions": b"secret"}], "a library's functions are not a list"),
+        ([{b"library_name": 7, b"functions": []}], "a library name is not a string"),
+        ([{b"library_name": b"secret\xff", b"functions": []}], "a library name is not UTF-8"),
+        ([{b"library_name": b"l", b"functions": [b"secret\xff"]}], "a function name is not UTF-8"),
+        ([{b"library_name": b"l", b"functions": [], b"library_code": b"secret\xff"}],
+         "a library's code is not UTF-8"),
+    ],
+    ids=["not_list", "not_map", "missing_key", "functions_not_list", "name_not_text",
+         "name_not_utf8", "function_not_utf8", "code_not_utf8"],
+)  # fmt: skip
+def test_graph_udf_list_reply_of_another_shape_names_no_value(reply, what):
+    with pytest.raises(RequestError) as info:
+        _udf_list_reply(reply)
+    assert str(info.value) == f"unexpected GRAPH.UDF LIST reply: {what}"
+    # Nothing chained: a UnicodeDecodeError would hold the bytes.
+    assert info.value.__cause__ is None and info.value.__context__ is None
+
+
+def test_graph_udf_library_is_frozen_and_slotted():
+    library = GraphUdfLibrary("l", ["f"], "code")
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        library.code = None  # type: ignore[misc]
+    assert not hasattr(library, "__dict__")
+
+
+@pytest.mark.parametrize("clone", [copy.copy, copy.deepcopy, pickle.loads])
+def test_graph_udf_library_copies_and_pickles(clone):
+    library = GraphUdfLibrary("l", ["f"], "code")
+    arg = pickle.dumps(library) if clone is pickle.loads else library
+    assert clone(arg) == library

@@ -12,7 +12,14 @@ the ones `utils/start-falkordb-docker.sh` starts do:
 import os
 
 import pytest
-from glide import Edge, GlideClusterClient, Node, Path, glide_graph
+from glide import (
+    Edge,
+    GlideClusterClient,
+    GraphUdfLibrary,
+    Node,
+    Path,
+    glide_graph,
+)
 from glide.glide_client import TGlideClient
 from glide_shared.config import ProtocolVersion
 from glide_shared.exceptions import RequestError, TimeoutError
@@ -61,6 +68,15 @@ FIELD_DEFAULT = 1000
 
 # About 1.2 s on FalkorDB 6.4: longer than the 200 ms request timeout.
 SLOW = "UNWIND range(1, 60000000) AS x RETURN count(x)"
+
+# Scripts that register `f`, and `g`.
+SCRIPT_F = "function f(x){return x;} falkor.register('f', f);"
+SCRIPT_G = "function g(x){return x;} falkor.register('g', g);"
+
+
+async def flush_udfs(client: TGlideClient) -> None:
+    """Removes every UDF library, raw: a cluster sends it to every primary."""
+    await client.custom_command(["GRAPH.UDF", "FLUSH"])
 
 
 async def impatient_client(request, cluster_mode: bool) -> TGlideClient:
@@ -483,3 +499,85 @@ class TestGraph:
         await require_graph_module(glide_client)
         with pytest.raises(RequestError, match="cannot be set at run-time"):
             await glide_graph.config_set(glide_client, "THREAD_COUNT", 2)
+
+    # ---- UDF libraries: GRAPH.UDF --------------------------------------------
+    # Every library is server-wide and each test flushes them all, so the UDF
+    # tests run in one xdist group.
+
+    @pytest.mark.xdist_group("graph_udf")
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_graph_udf_list_filters_by_name_with_the_code(
+        self, glide_client: TGlideClient
+    ):
+        await require_graph_module(glide_client)
+        await flush_udfs(glide_client)
+        try:
+            await glide_graph.udf_load(glide_client, "lib1", SCRIPT_F)
+            await glide_graph.udf_load(glide_client, b"lib2", SCRIPT_G)
+            listed = await glide_graph.udf_list(
+                glide_client, library=b"lib2", with_code=True
+            )
+            assert listed == [GraphUdfLibrary("lib2", ["g"], SCRIPT_G)]
+        finally:
+            await flush_udfs(glide_client)
+
+    @pytest.mark.xdist_group("graph_udf")
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    async def test_graph_udf_delete_removes_one_library(
+        self, glide_client: TGlideClient
+    ):
+        await require_graph_module(glide_client)
+        await flush_udfs(glide_client)
+        try:
+            await glide_graph.udf_load(glide_client, "lib1", SCRIPT_F)
+            await glide_graph.udf_load(glide_client, "lib2", SCRIPT_G)
+            assert await glide_graph.udf_delete(glide_client, "lib1") == "OK"
+            assert await glide_graph.udf_list(glide_client) == [
+                GraphUdfLibrary("lib2", ["g"], None)
+            ]
+        finally:
+            await flush_udfs(glide_client)
+
+    @pytest.mark.xdist_group("graph_udf")
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    async def test_graph_udf_flush_removes_every_library(
+        self, glide_client: TGlideClient
+    ):
+        await require_graph_module(glide_client)
+        await flush_udfs(glide_client)
+        try:
+            await glide_graph.udf_load(glide_client, "lib1", SCRIPT_F)
+            await glide_graph.udf_load(glide_client, "lib2", SCRIPT_G)
+            assert await glide_graph.udf_flush(glide_client) == "OK"
+            assert await glide_graph.udf_list(glide_client) == []
+        finally:
+            await flush_udfs(glide_client)
+
+    @pytest.mark.xdist_group("graph_udf")
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    async def test_graph_loading_an_existing_udf_library_is_falkordbs_error(
+        self, glide_client: TGlideClient
+    ):
+        await require_graph_module(glide_client)
+        await flush_udfs(glide_client)
+        try:
+            await glide_graph.udf_load(glide_client, "lib", SCRIPT_F)
+            with pytest.raises(RequestError, match="already registered"):
+                await glide_graph.udf_load(glide_client, "lib", SCRIPT_G)
+        finally:
+            await flush_udfs(glide_client)
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    async def test_graph_udf_library_name_glide_refuses_is_not_sent(
+        self, glide_client: TGlideClient
+    ):
+        await require_graph_module(glide_client)
+        # Sent, FalkorDB would read the name as its flag and list every
+        # library.
+        with pytest.raises(RequestError, match="can't be listed by name"):
+            await glide_graph.udf_list(glide_client, library="withcode")

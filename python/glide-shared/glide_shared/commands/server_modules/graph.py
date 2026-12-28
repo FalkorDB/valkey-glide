@@ -7,7 +7,7 @@ reply into a versioned tagged form, `[1, columns, rows, statistics]`, with each
 cell a `[tag, payload]` pair. This module turns that into Python values.
 """
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from itertools import islice
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple, Union, cast
 
@@ -50,17 +50,23 @@ _COUNTERS = (
     "indices_deleted",
 )
 _COUNTER_KEYS = tuple((name, name.encode()) for name in _COUNTERS)
+# A `GRAPH.UDF LIST` entry's keys, as str and as bytes.
+_LIBRARY_NAME, _FUNCTIONS, _LIBRARY_CODE = (
+    (name, name.encode()) for name in ("library_name", "functions", "library_code")
+)
 
 
 @dataclass(frozen=True)
 class _GraphRequest:
     """Internal: a typed graph request (`GRAPH.QUERY`, `GRAPH.RO_QUERY`,
-    `GRAPH.LIST`, `GRAPH.CONFIG GET` or `SET`) and nothing else, so a client's
+    `GRAPH.LIST`, `GRAPH.CONFIG GET` or `SET`, `GRAPH.UDF LOAD`, `LIST`,
+    `DELETE` or `FLUSH`) and nothing else, so a client's
     `_graph_command` sends only a graph request. Not part of the public API,
-    and free to change."""
+    and free to change. Its repr shows no argument: queries, parameters,
+    library names and scripts can be private."""
 
     request_type: int
-    args: List[TEncodable]
+    args: List[TEncodable] = field(repr=False)
 
     def __post_init__(self) -> None:
         if self.request_type not in (
@@ -69,6 +75,10 @@ class _GraphRequest:
             RequestType.GraphList,
             RequestType.GraphConfigGet,
             RequestType.GraphConfigSet,
+            RequestType.GraphUdfLoad,
+            RequestType.GraphUdfList,
+            RequestType.GraphUdfDelete,
+            RequestType.GraphUdfFlush,
         ):
             raise ValueError("not a graph request type")
 
@@ -125,6 +135,59 @@ class _GraphRequest:
         # int() first: an int subclass such as an IntEnum may print its name.
         sent = str(int(value)) if isinstance(value, int) else value
         return cls(RequestType.GraphConfigSet, [name, sent])
+
+    @classmethod
+    def udf_load(
+        cls, library: TEncodable, script: TEncodable, replace: bool
+    ) -> "_GraphRequest":
+        """`GRAPH.UDF LOAD [REPLACE] library script`."""
+        _check_text(library, "library")
+        _check_text(script, "script")
+        _check_flag(replace, "replace")
+        args: List[TEncodable] = ["REPLACE"] if replace else []
+        return cls(RequestType.GraphUdfLoad, args + [library, script])
+
+    @classmethod
+    def udf_list(
+        cls, library: Optional[TEncodable], with_code: bool
+    ) -> "_GraphRequest":
+        """glide-core's `GRAPH.UDF LIST [LIBRARY library] [WITHCODE]`: the
+        `LIBRARY` keyword lets core tell a library named `WITHCODE` from the
+        flag."""
+        args: List[TEncodable] = []
+        if library is not None:
+            _check_text(library, "library")
+            args += ["LIBRARY", library]
+        _check_flag(with_code, "with_code")
+        if with_code:
+            args.append("WITHCODE")
+        return cls(RequestType.GraphUdfList, args)
+
+    @classmethod
+    def udf_delete(cls, library: TEncodable) -> "_GraphRequest":
+        """`GRAPH.UDF DELETE library`."""
+        _check_text(library, "library")
+        return cls(RequestType.GraphUdfDelete, [library])
+
+    @classmethod
+    def udf_flush(cls) -> "_GraphRequest":
+        """`GRAPH.UDF FLUSH`."""
+        return cls(RequestType.GraphUdfFlush, [])
+
+
+# The UDF calls check their arguments' types here, so a wrong one fails
+# before sending, and the message names the type, never the value.
+def _check_text(value: Any, what: str) -> None:
+    if not isinstance(value, (str, bytes, bytearray, memoryview)):
+        raise TypeError(
+            f"{what} must be a str, bytes, bytearray or memoryview, "
+            f"not {type(value).__name__}"
+        )
+
+
+def _check_flag(value: Any, what: str) -> None:
+    if not isinstance(value, bool):
+        raise TypeError(f"{what} must be a bool, not {type(value).__name__}")
 
 
 TConfigValue = Union[int, bytes]
@@ -404,6 +467,80 @@ class Path(_FrozenSlots):
         """Each edge with the nodes it joins in the path:
         `(nodes[i], edges[i], nodes[i + 1])`."""
         return zip(self.nodes, self.edges, islice(self.nodes, 1, None))
+
+
+@dataclass(frozen=True)
+class GraphUdfLibrary(_FrozenSlots):
+    """A UDF library, as `glide_graph.udf_list` lists it. Libraries compare by
+    value and aren't hashable (`functions` is a list)."""
+
+    __slots__ = ("name", "functions", "code")
+
+    #: The library's name.
+    name: str
+    #: The names of the functions the library registers, as FalkorDB lists them.
+    functions: List[str]
+    #: The library's script, with `with_code=True` only.
+    code: Optional[str]
+
+
+def _udf_error(what: str) -> RequestError:
+    # Says what was wrong, never a value: names and scripts can be private.
+    return RequestError(f"unexpected GRAPH.UDF LIST reply: {what}")
+
+
+def _decoded(value: bytes) -> Optional[str]:
+    try:
+        return value.decode()
+    except UnicodeDecodeError:
+        return None
+
+
+def _udf_text(value: Any, what: str) -> str:
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, bytes):
+        raise _udf_error(f"{what} is not a string")
+    text = _decoded(value)
+    # Raised outside the `except`, so no UnicodeDecodeError, which holds the
+    # bytes, is chained to it.
+    if text is None:
+        raise _udf_error(f"{what} is not UTF-8")
+    return text
+
+
+_MISSING = object()
+
+
+def _udf_field(entry: Dict[Any, Any], key: Tuple[str, bytes]) -> Any:
+    """The value of `key`, as bytes or str. Looked up, not decoded, so a key
+    that isn't UTF-8 is ignored like any key this client doesn't know."""
+    return entry.get(key[1], entry.get(key[0], _MISSING))
+
+
+def _udf_library(entry: Any) -> GraphUdfLibrary:
+    if not isinstance(entry, dict):
+        raise _udf_error("a library is not a map")
+    name = _udf_field(entry, _LIBRARY_NAME)
+    functions = _udf_field(entry, _FUNCTIONS)
+    if name is _MISSING or functions is _MISSING:
+        raise _udf_error("a library has no library_name or functions")
+    if not isinstance(functions, list):
+        raise _udf_error("a library's functions are not a list")
+    code = _udf_field(entry, _LIBRARY_CODE)
+    return GraphUdfLibrary(
+        _udf_text(name, "a library name"),
+        [_udf_text(f, "a function name") for f in functions],
+        None if code is _MISSING else _udf_text(code, "a library's code"),
+    )
+
+
+def _udf_list_reply(reply: Any) -> List[GraphUdfLibrary]:
+    """glide-core's `GRAPH.UDF LIST` reply: a list with one map per library,
+    keys `library_name`, `functions` and, with `WITHCODE`, `library_code`."""
+    if not isinstance(reply, list):
+        raise _udf_error("not a list")
+    return [_udf_library(entry) for entry in reply]
 
 
 class GraphResult:
