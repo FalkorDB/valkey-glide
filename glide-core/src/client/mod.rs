@@ -6822,6 +6822,7 @@ mod tests {
                 RequestType::GraphDropIndex,
                 &["g", "FULLTEXT", "NODE", "L", "p"],
             ),
+            (RequestType::GraphListIndices, &["g", "extra"]),
         ] {
             let mut cmd = marked_index_call(request, args);
             let err = rt
