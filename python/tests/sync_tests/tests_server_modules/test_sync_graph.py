@@ -285,3 +285,90 @@ class TestSyncGraph:
             assert not isinstance(info.value, TimeoutError)
         finally:
             client.close()
+
+    # ---- Range indexes -------------------------------------------------------
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    def test_sync_graph_create_index_then_list_shows_it(
+        self, glide_sync_client: TGlideClient
+    ):
+        require_graph_module(glide_sync_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        # Names that need quoting, and a property after another.
+        on_node = glide_graph.RangeIndex(glide_graph.node("My Label"), ["名前", "age"])
+        on_edge = glide_graph.RangeIndex(glide_graph.edge("KNOWS"), ["since"])
+        assert glide_graph.create_index(glide_sync_client, graph, on_node) == "OK"
+        assert glide_graph.create_index(glide_sync_client, graph, on_edge) == "OK"
+        listed = glide_graph.list_indices(glide_sync_client, graph)
+        # An index on an empty graph is built at once.
+        operational = glide_graph.IndexStatus(
+            glide_graph.IndexState.OPERATIONAL, None, None
+        )
+        assert [(i.index, i.status) for i in listed] == [
+            (on_node, operational),
+            (on_edge, operational),
+        ]
+        assert isinstance(listed[0].info, dict)
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    def test_sync_graph_drop_index_removes_it(self, glide_sync_client: TGlideClient):
+        require_graph_module(glide_sync_client)
+        graph = f"py-graph-{get_random_string(8)}".encode()
+        index = glide_graph.RangeIndex(glide_graph.node("P"), ["a"])
+        glide_graph.create_index(glide_sync_client, graph, index)
+        assert glide_graph.drop_index(glide_sync_client, graph, index) == "OK"
+        assert glide_graph.list_indices(glide_sync_client, graph) == []
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    def test_sync_graph_a_listed_index_drops_as_is(
+        self, glide_sync_client: TGlideClient
+    ):
+        require_graph_module(glide_sync_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        # Two creates; the listing holds both properties in one index.
+        for key in ("a", "b"):
+            glide_graph.create_index(
+                glide_sync_client,
+                graph,
+                glide_graph.RangeIndex(glide_graph.node("P"), [key]),
+            )
+        (listed,) = glide_graph.list_indices(glide_sync_client, graph)
+        assert listed.index == glide_graph.RangeIndex(glide_graph.node("P"), ["a", "b"])
+        glide_graph.drop_index(glide_sync_client, graph, listed)
+        assert glide_graph.list_indices(glide_sync_client, graph) == []
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    def test_sync_graph_a_duplicate_index_create_is_falkordbs_error(
+        self, glide_sync_client: TGlideClient
+    ):
+        require_graph_module(glide_sync_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        index = glide_graph.RangeIndex(glide_graph.node("P"), ["a"])
+        glide_graph.create_index(glide_sync_client, graph, index)
+        with pytest.raises(RequestError, match="already indexed"):
+            glide_graph.create_index(glide_sync_client, graph, index)
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    def test_sync_graph_a_listed_fulltext_index_is_refused_before_sending(
+        self, glide_sync_client: TGlideClient
+    ):
+        require_graph_module(glide_sync_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        glide_graph.query(
+            glide_sync_client, graph, "CREATE FULLTEXT INDEX FOR (d:Doc) ON (d.text)"
+        )
+        listed = glide_graph.list_indices(glide_sync_client, graph)
+        assert [i.index for i in listed] == [
+            glide_graph.UnsupportedIndex("FULLTEXT", "NODE", "Doc", ["text"])
+        ]
+        with pytest.raises(
+            RequestError, match="a FULLTEXT index can't be created or dropped"
+        ) as info:
+            glide_graph.drop_index(glide_sync_client, graph, listed[0])
+        assert "Doc" not in str(info.value)
+        assert glide_graph.list_indices(glide_sync_client, graph) == listed
