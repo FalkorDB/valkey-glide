@@ -1532,3 +1532,56 @@ def test_search_coordinator_in_protobuf_request(configured, expected):
     )
     request = config._create_a_protobuf_conn_request(cluster_mode=True)
     assert request.search_coordinator is expected
+
+
+# Builds a configuration of each type.
+_CONFIG_TYPES = [
+    pytest.param(
+        lambda **kw: GlideClientConfiguration([NodeAddress("h")], **kw),
+        id="standalone",
+    ),
+    pytest.param(
+        lambda **kw: GlideClusterClientConfiguration([NodeAddress("h")], **kw),
+        id="cluster",
+    ),
+]
+
+
+@pytest.mark.parametrize("make", _CONFIG_TYPES)
+def test_graph_schema_cache_size_is_unset_by_default(make):
+    config = make()
+    request = config._create_a_protobuf_conn_request(
+        cluster_mode=isinstance(config, GlideClusterClientConfiguration)
+    )
+    assert not request.HasField("graph_schema_cache_size")
+
+
+@pytest.mark.parametrize("make", _CONFIG_TYPES)
+@pytest.mark.parametrize("size", [1, 4294967295])
+def test_graph_schema_cache_size_is_written_to_the_request(make, size):
+    config = make(graph_schema_cache_size=size)
+    request = config._create_a_protobuf_conn_request(
+        cluster_mode=isinstance(config, GlideClusterClientConfiguration)
+    )
+    assert request.graph_schema_cache_size == size
+
+
+@pytest.mark.parametrize("make", _CONFIG_TYPES)
+@pytest.mark.parametrize(
+    "size, message",
+    [
+        (0, "from 1 to 4294967295, got 0$"),
+        (-1, "from 1 to 4294967295, got -1$"),
+        (4294967296, "from 1 to 4294967295, got 4294967296$"),
+        (True, "an int from 1 to 4294967295, got bool$"),
+        (1.0, "an int from 1 to 4294967295, got float$"),
+        ("8", "an int from 1 to 4294967295, got str$"),
+    ],
+    ids=["zero", "negative", "too_big", "bool", "float", "str"],
+)
+def test_graph_schema_cache_size_out_of_range_is_refused(make, size, message):
+    with pytest.raises(
+        ConfigurationError, match="graph_schema_cache_size must be"
+    ) as info:
+        make(graph_schema_cache_size=size)
+    assert info.match(message)

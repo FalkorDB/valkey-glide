@@ -247,6 +247,7 @@ def create_sync_client(
     cache: Optional[ClientSideCache] = None,
     lib_name: Optional[str] = None,
     client_info_tag: Optional[str] = None,
+    graph_schema_cache_size: Optional[int] = None,
 ) -> TSyncGlideClient:
     # Create sync client
     config = create_sync_client_config(
@@ -279,6 +280,8 @@ def create_sync_client(
         lib_name=lib_name,
         client_info_tag=client_info_tag,
     )
+    # Set after building: the config helpers don't take it, and tests pass only valid sizes.
+    config.graph_schema_cache_size = graph_schema_cache_size
     if cluster_mode:
         return SyncGlideClusterClient.create(config)
     else:

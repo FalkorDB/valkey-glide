@@ -1088,6 +1088,24 @@ class AdvancedBaseClientConfiguration:
             request.cert_reload.CopyFrom(reload_config)
 
 
+def _check_graph_schema_cache_size(size: Optional[int]) -> None:
+    """Refuse a graph schema cache size the ConnectionRequest can't carry or the core refuses."""
+    # The protobuf field is a uint32, and core refuses 0: fail when the
+    # configuration is built, not at connect.
+    if size is None:
+        return
+    # bool is an int subclass, so it is refused by name.
+    if not isinstance(size, int) or isinstance(size, bool):
+        raise ConfigurationError(
+            f"graph_schema_cache_size must be an int from 1 to {MAX_UINT32}, "
+            f"got {type(size).__name__}"
+        )
+    if not 1 <= size <= MAX_UINT32:
+        raise ConfigurationError(
+            f"graph_schema_cache_size must be from 1 to {MAX_UINT32}, got {size}"
+        )
+
+
 class BaseClientConfiguration:
     """
     Represents the configuration settings for a Glide client.
@@ -1175,6 +1193,13 @@ class BaseClientConfiguration:
               even if the configurations are identical.
             - Clients using different DBs cannot share the same cache.
             - Clients using different ACL users cannot share the same cache.
+        graph_schema_cache_size (Optional[int]): How many graphs the typed graph commands keep label,
+            relationship type and property key names for. When a query names one more graph, the least
+            recently used one is dropped, and its next query fetches the names again. A graph name used in
+            several databases counts once. The cache grows as graphs arrive, so a large size costs nothing
+            until it is used. Must be an ``int`` from 1 to 4294967295 (``MAX_UINT32``); anything else raises
+            ``ConfigurationError``. If not set, 256. Read the cache's counts with
+            ``get_graph_schema_cache_metrics``.
 
         address_resolver (Optional[AddressResolver]): Optional callback for resolving server addresses
             before connection. When provided, this callback will be invoked for each configured address
@@ -1244,7 +1269,10 @@ class BaseClientConfiguration:
         lib_name: Optional[str] = None,
         client_info_tag: Optional[str] = None,
         rdma: Optional[RdmaConfiguration] = None,
+        graph_schema_cache_size: Optional[int] = None,
     ):
+        _check_graph_schema_cache_size(graph_schema_cache_size)
+        self.graph_schema_cache_size = graph_schema_cache_size
         self.addresses = addresses
         self.use_tls = use_tls
         self.credentials = credentials
@@ -1396,6 +1424,13 @@ class BaseClientConfiguration:
         if cache_config.eviction_policy:
             cache_request.eviction_policy = cache_config.eviction_policy.value
 
+    def _set_graph_schema_cache_size_in_request(
+        self, request: ConnectionRequest
+    ) -> None:
+        """Set the graph schema cache size in the protobuf request; unset keeps core's default."""
+        if self.graph_schema_cache_size is not None:
+            request.graph_schema_cache_size = self.graph_schema_cache_size
+
     def _create_a_protobuf_conn_request(
         self, cluster_mode: bool = False
     ) -> ConnectionRequest:
@@ -1425,6 +1460,7 @@ class BaseClientConfiguration:
         self._set_reconnect_strategy_in_request(request)
         self._set_credentials_in_request(request)
         self._set_client_side_cache_in_request(request)
+        self._set_graph_schema_cache_size_in_request(request)
 
         if self.client_name:
             request.client_name = self.client_name
@@ -1569,6 +1605,13 @@ class GlideClientConfiguration(BaseClientConfiguration):
               even if the configurations are identical.
             - Clients using different DBs cannot share the same cache.
             - Clients using different ACL users cannot share the same cache.
+        graph_schema_cache_size (Optional[int]): How many graphs the typed graph commands keep label,
+            relationship type and property key names for. When a query names one more graph, the least
+            recently used one is dropped, and its next query fetches the names again. A graph name used in
+            several databases counts once. The cache grows as graphs arrive, so a large size costs nothing
+            until it is used. Must be an ``int`` from 1 to 4294967295 (``MAX_UINT32``); anything else raises
+            ``ConfigurationError``. If not set, 256. Read the cache's counts with
+            ``get_graph_schema_cache_metrics``.
         node_discovery_mode (NodeDiscoveryMode): Controls how the client discovers node roles
             and topology in standalone mode. If not set, `STANDARD` will be used.
     """
@@ -1637,6 +1680,7 @@ class GlideClientConfiguration(BaseClientConfiguration):
         lib_name: Optional[str] = None,
         client_info_tag: Optional[str] = None,
         rdma: Optional[RdmaConfiguration] = None,
+        graph_schema_cache_size: Optional[int] = None,
     ):
         super().__init__(
             addresses=addresses,
@@ -1659,6 +1703,7 @@ class GlideClientConfiguration(BaseClientConfiguration):
             client_side_cache=client_side_cache,
             address_resolver=address_resolver,
             client_circuit_breaker=client_circuit_breaker,
+            graph_schema_cache_size=graph_schema_cache_size,
         )
         self.pubsub_subscriptions = pubsub_subscriptions
         self.read_only = read_only
@@ -1839,6 +1884,13 @@ class GlideClusterClientConfiguration(BaseClientConfiguration):
               even if the configurations are identical.
             - Clients using different DBs cannot share the same cache.
             - Clients using different ACL users cannot share the same cache.
+        graph_schema_cache_size (Optional[int]): How many graphs the typed graph commands keep label,
+            relationship type and property key names for. When a query names one more graph, the least
+            recently used one is dropped, and its next query fetches the names again. A graph name used in
+            several databases counts once. The cache grows as graphs arrive, so a large size costs nothing
+            until it is used. Must be an ``int`` from 1 to 4294967295 (``MAX_UINT32``); anything else raises
+            ``ConfigurationError``. If not set, 256. Read the cache's counts with
+            ``get_graph_schema_cache_metrics``.
         search_coordinator (Optional[bool]): Opt-in routing mode for the valkey-search commands `FT.SEARCH`,
             `FT.AGGREGATE` and `FT.PROFILE`. Cluster mode only.
 
@@ -1926,6 +1978,7 @@ class GlideClusterClientConfiguration(BaseClientConfiguration):
         client_info_tag: Optional[str] = None,
         rdma: Optional[RdmaConfiguration] = None,
         search_coordinator: Optional[bool] = None,
+        graph_schema_cache_size: Optional[int] = None,
     ):
         super().__init__(
             addresses=addresses,
@@ -1948,6 +2001,7 @@ class GlideClusterClientConfiguration(BaseClientConfiguration):
             client_side_cache=client_side_cache,
             address_resolver=address_resolver,
             client_circuit_breaker=client_circuit_breaker,
+            graph_schema_cache_size=graph_schema_cache_size,
         )
         self.periodic_checks = periodic_checks
         self.pubsub_subscriptions = pubsub_subscriptions

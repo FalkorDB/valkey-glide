@@ -9,7 +9,7 @@ cell a `[tag, payload]` pair. This module turns that into Python values.
 
 from dataclasses import dataclass, fields
 from itertools import islice
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple, cast
 
 from glide_shared.constants import TEncodable
 from glide_shared.exceptions import RequestError
@@ -339,6 +339,63 @@ class Path(_FrozenSlots):
         """Each edge with the nodes it joins in the path:
         `(nodes[i], edges[i], nodes[i + 1])`."""
         return zip(self.nodes, self.edges, islice(self.nodes, 1, None))
+
+
+_SCHEMA_CACHE_COUNTS = ("hits", "misses", "replacements", "evictions", "entries")
+
+
+@dataclass(frozen=True)
+class GraphSchemaCacheMetrics(_FrozenSlots):
+    """A snapshot of a client's graph schema cache, from
+    `get_graph_schema_cache_metrics`.
+
+    Typed graph queries send the hash of the label, relationship type and
+    property key names the client holds for the graph, and the server sends
+    the names only when they changed. The counts are totals since the client
+    was created; each is read on its own, so a snapshot taken while queries
+    run may mix counts from slightly different moments.
+    """
+
+    __slots__ = _SCHEMA_CACHE_COUNTS
+
+    #: Replies decoded with the names the client already held: the server
+    #: sent only the hash the query sent.
+    hits: int
+    #: Replies that brought the names, because the client held none for the
+    #: graph or held stale ones. A graph without any names answers with a hash
+    #: of 0; while the client holds no names for it, every query to it is a
+    #: miss. A reply holding a server error counts as neither a hit nor a miss
+    #: (the connection fails it first), nor does one whose schema element can't
+    #: be read, such as a hash alone that differs from the one sent. A reply
+    #: that fails only because this client can't decode a row still counts.
+    misses: int
+    #: Misses that replaced the names held for their graph.
+    replacements: int
+    #: Graph names dropped because the cache was full, each with its names in
+    #: every database.
+    evictions: int
+    #: The graphs whose names the client holds now; a graph name used in
+    #: several databases counts once.
+    entries: int
+
+
+def _graph_schema_cache_metrics(reply: Any) -> GraphSchemaCacheMetrics:
+    """Reads the map of counts glide-core returns for
+    `CacheMetricsType.GraphSchemaCache`; its keys may arrive as bytes or str."""
+    if isinstance(reply, dict):
+        counts = {
+            (key.decode() if isinstance(key, bytes) else key): value
+            for key, value in reply.items()
+        }
+        # Exact ints, so that `True` isn't taken for a count.
+        values = [counts.get(name) for name in _SCHEMA_CACHE_COUNTS]
+        if all(type(value) is int for value in values):
+            return GraphSchemaCacheMetrics(*cast(List[int], values))
+    raise RequestError(
+        "unexpected graph schema cache metrics reply: expected a map of "
+        + ", ".join(_SCHEMA_CACHE_COUNTS)
+        + " to integers"
+    )
 
 
 class GraphResult:

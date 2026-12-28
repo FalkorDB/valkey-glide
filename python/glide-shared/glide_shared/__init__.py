@@ -111,6 +111,7 @@ from .commands.server_modules.ft_options.ft_search_options import (
 from .commands.server_modules.graph import (
     Edge,
     GraphResult,
+    GraphSchemaCacheMetrics,
     GraphStatistics,
     Node,
     Path,
@@ -369,6 +370,7 @@ __all__ = [
     "Node",
     "Path",
     "GraphStatistics",
+    "GraphSchemaCacheMetrics",
     # Json
     "json_batch",
     "JsonGetOptions",

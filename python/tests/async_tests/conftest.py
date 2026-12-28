@@ -295,6 +295,7 @@ async def create_client(
     cache: Optional[ClientSideCache] = None,
     lib_name: Optional[str] = None,
     client_info_tag: Optional[str] = None,
+    graph_schema_cache_size: Optional[int] = None,
 ) -> Union[GlideClient, GlideClusterClient]:
     config = create_client_config(
         request,
@@ -326,6 +327,8 @@ async def create_client(
         lib_name=lib_name,
         client_info_tag=client_info_tag,
     )
+    # Set after building: the config helpers don't take it, and tests pass only valid sizes.
+    config.graph_schema_cache_size = graph_schema_cache_size
     if cluster_mode:
         return await GlideClusterClient.create(config)
     else:
