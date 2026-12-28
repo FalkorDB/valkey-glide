@@ -431,6 +431,19 @@ mod graph_query {
             .expect("connect to the FalkorDB test servers")
     }
 
+    async fn connect_with_cache_size(
+        servers: Servers,
+        protocol: ProtocolVersion,
+        size: u32,
+    ) -> Client {
+        let mut request =
+            create_connection_request(&addresses(servers), &configuration(servers, protocol));
+        request.graph_schema_cache_size = Some(size);
+        Client::new(request.into(), None)
+            .await
+            .expect("connect to the FalkorDB test servers")
+    }
+
     /// A typed call, built as the bindings build it: the request type's
     /// command plus the graph and the query.
     fn typed(request: RequestType, graph: &str, query: &str) -> Cmd {
@@ -613,6 +626,84 @@ mod graph_query {
             assert_eq!(err.kind(), ErrorKind::TypeError, "{err}");
             assert!(err.to_string().contains("ran on the server"), "{err}");
             delete(&mut client, &graph).await;
+        });
+    }
+
+    /// A client's cache is its own: another client's queries leave it empty.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_a_new_client_starts_with_an_empty_schema_cache(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut first = connect(servers, protocol).await;
+            let graph = graph_name("schema-empty");
+            run(&mut first, RequestType::GraphQuery, &graph, "CREATE (:A)")
+                .await
+                .unwrap();
+            assert_eq!(first.graph_schema_cache_metrics().entries(), 1);
+            let second = connect(servers, protocol).await;
+            let metrics = second.graph_schema_cache_metrics();
+            assert_eq!(
+                (metrics.hits(), metrics.misses(), metrics.entries()),
+                (0, 0, 0)
+            );
+            delete(&mut first, &graph).await;
+        });
+    }
+
+    /// A client's first typed query on a graph is a miss, its second a hit.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_the_schema_cache_counts_a_miss_then_a_hit(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut writer = connect(servers, protocol).await;
+            let graph = graph_name("schema-counts");
+            run(&mut writer, RequestType::GraphQuery, &graph, "CREATE (:A)")
+                .await
+                .unwrap();
+            // A client that hasn't changed the graph, so its first query
+            // finds the names it creates already there.
+            let mut client = connect(servers, protocol).await;
+            for _ in 0..2 {
+                let reply = run(&mut client, RequestType::GraphQuery, &graph, COUNT_A).await;
+                assert_eq!(rows(reply.unwrap()), one_integer(1));
+            }
+            let metrics = client.graph_schema_cache_metrics();
+            assert_eq!((metrics.misses(), metrics.hits()), (1, 1));
+            delete(&mut writer, &graph).await;
+        });
+    }
+
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_a_schema_cache_of_one_graph_evicts_the_other(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect_with_cache_size(servers, protocol, 1).await;
+            let graphs = [graph_name("evict-a"), graph_name("evict-b")];
+            for graph in &graphs {
+                run(&mut client, RequestType::GraphQuery, graph, "CREATE (:A)")
+                    .await
+                    .unwrap();
+            }
+            let metrics = client.graph_schema_cache_metrics();
+            assert_eq!((metrics.evictions(), metrics.entries()), (1, 1));
+            for graph in &graphs {
+                delete(&mut client, graph).await;
+            }
         });
     }
 
@@ -1841,6 +1932,7 @@ mod schema_cache {
     use super::utilities::*;
     use super::*;
     use glide_core::client::Client;
+    use glide_core::graph::GraphSchemaCacheMetrics as Metrics;
     use redis::ErrorKind;
     use std::collections::HashMap;
 
@@ -1866,16 +1958,39 @@ mod schema_cache {
     }
 
     async fn client(mock: &ServerMock) -> Client {
-        let request = create_connection_request(
+        client_with_cache_size(mock, None).await
+    }
+
+    async fn client_with_cache_size(mock: &ServerMock, size: Option<u32>) -> Client {
+        let mut request = create_connection_request(
             &mock.get_addresses(),
             &TestConfiguration {
                 request_timeout: Some(1_000),
                 ..Default::default()
             },
         );
+        request.graph_schema_cache_size = size;
         Client::new(request.into(), None)
             .await
             .expect("connect to the mock")
+    }
+
+    /// The graph schema cache's counts, by name, as the bindings read them.
+    fn metrics(client: &Client) -> HashMap<String, i64> {
+        let Value::Map(pairs) = client.graph_schema_cache_metrics().to_value() else {
+            panic!("a map");
+        };
+        pairs
+            .into_iter()
+            .map(|(key, value)| match (key, value) {
+                (Value::SimpleString(key), Value::Int(n)) => (key, n),
+                other => panic!("a name and an integer, got {other:?}"),
+            })
+            .collect()
+    }
+
+    fn counts(pairs: &[(&str, i64)]) -> HashMap<String, i64> {
+        pairs.iter().map(|(k, n)| (k.to_string(), *n)).collect()
     }
 
     fn bulk(s: &str) -> String {
@@ -2012,6 +2127,47 @@ mod schema_cache {
             let mut clone = client.clone();
             assert_eq!(label_of_the_node(&mut client, "g").await.unwrap(), "A");
             assert_eq!(label_of_the_node(&mut clone, "g").await.unwrap(), "A");
+        });
+    }
+
+    #[test]
+    fn the_metrics_count_hits_misses_and_replacements() {
+        let mock = primary();
+        mock.add_response(&sent("g", 0), node_reply(0, names(11, &["A"])));
+        mock.add_response(&sent("g", 11), node_reply(0, hash_only(11)));
+        mock.add_response(&sent("g", 11), node_reply(0, names(22, &["A"])));
+        block_on_all(async {
+            let mut client = client(&mock).await;
+            for _ in 0..3 {
+                label_of_the_node(&mut client, "g").await.unwrap();
+            }
+            assert_eq!(
+                metrics(&client),
+                counts(&[
+                    (Metrics::HITS, 1),
+                    (Metrics::MISSES, 2),
+                    (Metrics::REPLACEMENTS, 1),
+                    (Metrics::EVICTIONS, 0),
+                    (Metrics::ENTRIES, 1),
+                ])
+            );
+        });
+    }
+
+    #[test]
+    fn the_cache_size_option_bounds_the_graphs_held() {
+        let mock = primary();
+        mock.add_response(&sent("g", 0), node_reply(0, names(11, &["A"])));
+        mock.add_response(&sent("h", 0), node_reply(0, names(33, &["C"])));
+        // `h` evicted `g`, so the query sends 0 again.
+        mock.add_response(&sent("g", 0), node_reply(0, names(11, &["A"])));
+        block_on_all(async {
+            let mut client = client_with_cache_size(&mock, Some(1)).await;
+            for graph in ["g", "h", "g"] {
+                label_of_the_node(&mut client, graph).await.unwrap();
+            }
+            let got = client.graph_schema_cache_metrics();
+            assert_eq!((got.evictions(), got.entries()), (2, 1), "{got:?}");
         });
     }
 

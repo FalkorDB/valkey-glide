@@ -2033,8 +2033,8 @@ impl Client {
         // miss an open transaction; the server's `QUEUED` is the proof.
         crate::graph::refuse_queued(&reply)?;
         let schemas = &self.graph_schemas;
-        crate::graph::decode_reply(reply, true, sent.as_ref(), |names| {
-            schemas.offer(database, graph(cmd), sent_hash, names)
+        crate::graph::decode_reply(reply, true, sent.as_ref(), |outcome| {
+            schemas.record(database, graph(cmd), sent_hash, outcome)
         })
         .map_err(|err| hide(cmd, err.into()))
     }
@@ -2828,6 +2828,13 @@ impl Client {
         Ok(Value::Int(metrics.total_lookups() as i64))
     }
 
+    /// The graph schema cache's counts so far and the graphs it holds now.
+    /// Never an error: every client has the cache. `to_value` gives the map
+    /// the bindings return.
+    pub fn graph_schema_cache_metrics(&self) -> crate::graph::GraphSchemaCacheMetrics {
+        self.graph_schemas.metrics()
+    }
+
     /// Returns the total number of expired entries that were removed from the cache.
     /// Returns an error if caching is not enabled or metrics are disabled.
     pub fn cache_expirations(&self) -> RedisResult<Value> {
@@ -3602,6 +3609,18 @@ pub(crate) fn to_duration(time_in_millis: Option<u32>, default: Duration) -> Dur
         .unwrap_or(default)
 }
 
+/// The graph schema cache's capacity from the `graph_schema_cache_size`
+/// option: the default when unset, an error for 0.
+fn graph_schema_capacity(size: Option<u32>) -> Result<std::num::NonZeroUsize, String> {
+    match size {
+        None => Ok(crate::graph::SCHEMA_CACHE_CAPACITY),
+        Some(size) => usize::try_from(size)
+            .ok()
+            .and_then(std::num::NonZeroUsize::new)
+            .ok_or_else(|| format!("graph_schema_cache_size must be at least 1, got {size}")),
+    }
+}
+
 /// Combine the provided root/CA certificate PEM blobs into a single buffer,
 /// rejecting any empty entry. Returns `Ok(None)` when no root certs are provided.
 ///
@@ -4158,10 +4177,15 @@ fn sanitized_request_string(request: &ConnectionRequest) -> String {
         })
         .unwrap_or_default();
 
+    let graph_schema_cache_size = request
+        .graph_schema_cache_size
+        .map(|size| format!("\nGraph schema cache size: {size}"))
+        .unwrap_or_default();
+
     let rdma = request.rdma.log_summary();
 
     format!(
-        "\nAddresses: {addresses}{tls_mode}{cluster_mode}{request_timeout}{connection_timeout}{rfr_strategy}{connection_retry_strategy}{database_id}{protocol}{client_name}{periodic_checks}{pubsub_subscriptions}{inflight_requests_limit}{recovery_requests_queue_size}{node_discovery_mode}{client_cert_paths}{cert_reload}{rdma}",
+        "\nAddresses: {addresses}{tls_mode}{cluster_mode}{request_timeout}{connection_timeout}{rfr_strategy}{connection_retry_strategy}{database_id}{protocol}{client_name}{periodic_checks}{pubsub_subscriptions}{inflight_requests_limit}{recovery_requests_queue_size}{node_discovery_mode}{client_cert_paths}{cert_reload}{graph_schema_cache_size}{rdma}",
     )
 }
 
@@ -4244,6 +4268,8 @@ impl Client {
             None => RetryStrategy::default(),
         };
         validate_unix_socket_addresses(&request).map_err(ConnectionError::Configuration)?;
+        let graph_schema_capacity = graph_schema_capacity(request.graph_schema_cache_size)
+            .map_err(ConnectionError::Configuration)?;
         // TODO #7683: Reject Pub/Sub subscriptions combined with RESP2 with a configuration error.
         // TODO #7690: Reject sharded subscriptions on a standalone client with a configuration
         // error.
@@ -4388,7 +4414,7 @@ impl Client {
                         ))
                     }),
                     current_database: Arc::new(AtomicU32::new(request.database_id as u32)),
-                    graph_schemas: Default::default(),
+                    graph_schemas: crate::graph::SchemaCache::with_capacity(graph_schema_capacity),
                     db_maybe_dirty: Arc::new(AtomicBool::new(false)),
                     unresettable: Arc::new(AtomicBool::new(false)),
                     multi_seen: Arc::new(AtomicBool::new(false)),
@@ -6182,6 +6208,60 @@ mod tests {
 
         assert!(matches!(error, ConnectionError::Configuration(_)));
         assert!(error.to_string().contains("library version"));
+    }
+
+    #[test]
+    fn test_graph_schema_cache_size_defaults_to_256() {
+        assert_eq!(super::graph_schema_capacity(None).unwrap().get(), 256);
+    }
+
+    #[test]
+    fn test_graph_schema_cache_size_sets_the_capacity() {
+        assert_eq!(super::graph_schema_capacity(Some(3)).unwrap().get(), 3);
+    }
+
+    #[test]
+    fn test_sanitized_request_string_shows_the_graph_schema_cache_size() {
+        let request = ConnectionRequest {
+            graph_schema_cache_size: Some(17),
+            ..Default::default()
+        };
+        let sanitized = sanitized_request_string(&request);
+        assert!(
+            sanitized.contains("\nGraph schema cache size: 17"),
+            "{sanitized}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_new_rejects_a_graph_schema_cache_size_of_0() {
+        for cluster_mode_enabled in [false, true] {
+            let request = ConnectionRequest {
+                addresses: vec![NodeAddress {
+                    host: "127.0.0.1".to_string(),
+                    port: 1,
+                    unix_socket_path: None,
+                }],
+                cluster_mode_enabled,
+                lazy_connect: true,
+                graph_schema_cache_size: Some(0),
+                ..Default::default()
+            };
+            let error = match Client::new(request, None).await {
+                Ok(_) => panic!("size 0 should fail client creation"),
+                Err(error) => error,
+            };
+            assert!(
+                matches!(error, ConnectionError::Configuration(_)),
+                "{error:?}"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains("graph_schema_cache_size must be at least 1, got 0"),
+                "{error}"
+            );
+        }
     }
 
     #[tokio::test]

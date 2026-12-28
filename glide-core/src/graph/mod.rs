@@ -61,7 +61,8 @@ use redis::{Cmd, RedisResult, Value, cmd};
 pub(crate) use decode::decode_reply;
 pub(crate) use error::{GraphError, GraphResult, UnsupportedPlace};
 pub(crate) use params::hide_parameter_values;
-pub(crate) use schema::SchemaCache;
+pub use schema::GraphSchemaCacheMetrics;
+pub(crate) use schema::{SCHEMA_CACHE_CAPACITY, SchemaCache};
 
 /// Decodes a compact `GRAPH.QUERY` or `GRAPH.RO_QUERY` reply, as the graph
 /// hook does. Public only for the shared fixture tests; not a stable API.

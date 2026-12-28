@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use super::error::{GraphError, GraphResult};
-use super::schema::{NameKind, SchemaNames, resolve_names, take_schema_element};
+use super::schema::{NameKind, SchemaNames, SchemaOutcome, resolve_names, take_schema_element};
 use super::value::{
     DUPLICATE_KEY, GraphEdge, GraphMap, GraphNode, GraphPath, GraphReply, GraphStatistics,
     GraphString, GraphValue, tag,
@@ -59,19 +59,24 @@ pub fn decode_query_reply(reply: Value) -> RedisResult<GraphReply> {
 /// [`decode_query_reply`], with the graph module's own error, for a query
 /// that sent `sent`'s hash (none: 0). With `schema_required`, for a query
 /// that sent `SCHEMA_HASH`, a reply without the schema element fails: it
-/// comes from a server older than FalkorDB 6.2.0, which ignores the argument. A reply that confirms that hash decodes
-/// with `sent`'s names. `store` gets the names to cache when the reply
-/// carried them. A reply holding a server error fails and changes nothing, as
-/// the RFC says; a reply that fails only because this client can't decode a
-/// row (a point, say) still stores them, so the cache doesn't keep a stale
-/// hash. The connection fails a reply holding a server error anywhere before
-/// it gets here (`Value::extract_error`), so the decoder meets one only in a
-/// value passed to it directly, and reports the first error it reaches.
+/// comes from a server older than FalkorDB 6.2.0, which ignores the
+/// argument. A reply that confirms that hash decodes with `sent`'s names.
+///
+/// `report` runs after the rows decode, with how the schema element counts
+/// for the cache: a hit, or a miss with the names to store (see
+/// [`resolve_names`]). A schema element that doesn't read or resolve
+/// reports nothing. A reply holding a server error still counts but stores
+/// nothing, as the RFC says; a reply that fails only because this client
+/// can't decode a row (a point, say) still stores its names, so the cache
+/// doesn't keep a stale hash. The connection fails a reply holding a server
+/// error anywhere before it gets here (`Value::extract_error`), so the
+/// decoder meets one only in a value passed to it directly, and reports the
+/// first error it reaches.
 pub(crate) fn decode_reply(
     reply: Value,
     schema_required: bool,
     sent: Option<&Arc<SchemaNames>>,
-    store: impl FnOnce(Arc<SchemaNames>),
+    report: impl FnOnce(SchemaOutcome),
 ) -> GraphResult<GraphReply> {
     let mut parts = array(reply, "the reply")?;
     // A run-time error arrives as the whole reply, so `send_command` has
@@ -84,19 +89,22 @@ pub(crate) fn decode_reply(
     {
         return Err(err.into());
     }
-    let (names, new) = match take_schema_element(&mut parts)? {
+    let (names, outcome) = match take_schema_element(&mut parts)? {
         Some(element) => {
-            let (names, new) = resolve_names(element, sent)?;
-            (Some(names), new)
+            let (names, outcome) = resolve_names(element, sent)?;
+            (Some(names), Some(outcome))
         }
         None if schema_required => return Err(decode_error(NO_SCHEMA_HASH.to_string())),
         None => (None, None),
     };
     let reply = decode_parts(parts, names.as_deref());
-    if let Some(new) = new
-        && !matches!(reply, Err(GraphError::Server(_)))
-    {
-        store(new);
+    if let Some(outcome) = outcome {
+        report(match outcome {
+            SchemaOutcome::Miss { .. } if matches!(reply, Err(GraphError::Server(_))) => {
+                SchemaOutcome::Miss { store: None }
+            }
+            outcome => outcome,
+        });
     }
     reply
 }
@@ -916,14 +924,31 @@ mod tests {
         )
     }
 
+    /// [`decode_reply`] with what it reports, if it reports.
+    fn decode_reporting(
+        reply: Value,
+        sent: Option<&Arc<SchemaNames>>,
+    ) -> (GraphResult<GraphReply>, Option<SchemaOutcome>) {
+        let mut reported = None;
+        let got = decode_reply(reply, true, sent, |outcome| reported = Some(outcome));
+        (got, reported)
+    }
+
+    /// The names an outcome stores.
+    fn stored(outcome: Option<SchemaOutcome>) -> Option<Arc<SchemaNames>> {
+        match outcome {
+            Some(SchemaOutcome::Miss { store }) => store,
+            _ => None,
+        }
+    }
+
     /// [`decode_reply`] with what it stores, ignored on an error.
     fn decode_storing(
         reply: Value,
         sent: Option<&Arc<SchemaNames>>,
     ) -> GraphResult<(GraphReply, Option<Arc<SchemaNames>>)> {
-        let mut stored = None;
-        let got = decode_reply(reply, true, sent, |names| stored = Some(names))?;
-        Ok((got, stored))
+        let (got, reported) = decode_reporting(reply, sent);
+        Ok((got?, stored(reported)))
     }
 
     #[test]
@@ -945,25 +970,54 @@ mod tests {
 
     #[test]
     fn a_reply_stores_its_names_even_when_a_row_fails() {
-        let mut stored = None;
         let point = cell(11, Value::Array(vec![bulk("1"), bulk("2")]));
-        decode_reply(entity_reply(vec![point]), true, None, |names| {
-            stored = Some(names)
-        })
-        .unwrap_err();
-        assert_eq!(stored.map(|names| names.hash()), Some(HASH));
+        let (got, reported) = decode_reporting(entity_reply(vec![point]), None);
+        got.unwrap_err();
+        assert_eq!(stored(reported).map(|names| names.hash()), Some(HASH));
     }
 
     #[test]
     fn a_server_error_in_a_row_leaves_the_cache_alone() {
-        let mut stored = None;
         let failure = redis::parse_redis_value(b"-ERR inner failure\r\n").unwrap();
-        let err = decode_reply(entity_reply(vec![failure]), true, None, |names| {
-            stored = Some(names)
-        })
-        .unwrap_err();
+        let (got, reported) = decode_reporting(entity_reply(vec![failure]), None);
+        let err = got.unwrap_err();
         assert!(matches!(err, GraphError::Server(_)), "{err:?}");
-        assert!(stored.is_none());
+        assert!(stored(reported).is_none());
+    }
+
+    #[test]
+    fn a_server_error_in_a_row_still_counts_its_schema_element() {
+        let failure = redis::parse_redis_value(b"-ERR inner failure\r\n").unwrap();
+        let (got, reported) = decode_reporting(entity_reply(vec![failure]), None);
+        got.unwrap_err();
+        assert!(
+            matches!(reported, Some(SchemaOutcome::Miss { .. })),
+            "{reported:?}"
+        );
+    }
+
+    #[test]
+    fn an_undecodable_schema_element_counts_neither_hit_nor_miss() {
+        // Labels without the other two lists.
+        let element = Value::Array(vec![
+            bulk("hash"),
+            Value::Int(HASH),
+            bulk("labels"),
+            Value::Array(vec![bulk("A")]),
+        ]);
+        let (got, reported) = decode_reporting(with_schema(reply(&["n"], vec![]), element), None);
+        got.unwrap_err();
+        assert!(reported.is_none(), "{reported:?}");
+    }
+
+    #[test]
+    fn a_hash_alone_other_than_the_one_sent_counts_neither_hit_nor_miss() {
+        let sent = Arc::new(SchemaNames::for_tests(7, &["A"], &[], &[]));
+        let element = Value::Array(vec![bulk("hash"), Value::Int(9)]);
+        let (got, reported) =
+            decode_reporting(with_schema(reply(&["n"], vec![]), element), Some(&sent));
+        got.unwrap_err();
+        assert!(reported.is_none(), "{reported:?}");
     }
 
     #[test]

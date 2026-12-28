@@ -169,6 +169,21 @@ impl Client {
     pub fn cache_total_lookups(&self) -> RedisResult<Value> {
         todo!()
     }
+
+    /// Mock graph_schema_cache_metrics method for Miri tests
+    pub fn graph_schema_cache_metrics(&self) -> GraphSchemaCacheMetrics {
+        todo!()
+    }
+}
+
+/// Mirrors glide_core::graph::GraphSchemaCacheMetrics.
+pub struct GraphSchemaCacheMetrics;
+
+impl GraphSchemaCacheMetrics {
+    /// Mock to_value method for Miri tests
+    pub fn to_value(self) -> Value {
+        todo!()
+    }
 }
 
 // ─── MonitorClient stubs for miri-tests ──────────────────────────────────────
