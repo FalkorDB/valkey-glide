@@ -564,18 +564,43 @@ fn indexes(listed: &[GraphIndex]) -> Vec<&Index> {
     listed.iter().map(|l| &l.index).collect()
 }
 
+/// Lists until no entry is still `building`: FalkorDB builds an index, and
+/// checks a constraint's data, after the create returns, even on an empty
+/// graph. Gives up after about 2 s.
+async fn settled<T, Fut>(
+    mut list: impl FnMut() -> Fut,
+    building: impl Fn(&T) -> bool,
+) -> glide::ValkeyResult<Vec<T>>
+where
+    Fut: std::future::Future<Output = glide::ValkeyResult<Vec<T>>>,
+{
+    for _ in 0..100 {
+        let listed = list().await?;
+        if !listed.iter().any(&building) {
+            return Ok(listed);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("still building after 2 s");
+}
+
+/// An index FalkorDB is still building.
+fn index_building(listed: &GraphIndex) -> bool {
+    matches!(listed.status, IndexStatus::UnderConstruction { .. })
+}
+
 graph_test!(graph_create_index_then_list_shows_it, client, {
     let graph = graph_name("index-create");
     // A runtime name that needs quoting, and a property after another.
     let label = Label::new(String::from("Ünï Label")).unwrap();
     let index = Index::range(Entity::node(label), props!["name", "age"]);
     let created = client.graph_create_index(&graph, &index).await;
-    let listed = client.graph_list_indices(&graph).await;
+    let listed = settled(|| client.graph_list_indices(&graph), index_building).await;
     delete(&client, &graph).await;
     created.unwrap();
     let listed = listed.unwrap();
     assert_eq!(indexes(&listed), [&Index::from(index)]);
-    // An index on an empty graph is built at once.
+    // Built once FalkorDB finishes, which can be after the create returns.
     assert_eq!(listed[0].status, IndexStatus::Operational);
     assert!(matches!(listed[0].info, GraphValue::Map(_)), "{listed:?}");
 });
@@ -698,19 +723,16 @@ blocking_test!(blocking_graph_drop_index_removes_it, client, {
 
 // ---- Constraints -------------------------------------------------------------
 
+/// A constraint whose data FalkorDB is still checking.
+fn constraint_building(listed: &GraphConstraint) -> bool {
+    listed.status == ConstraintStatus::UnderConstruction
+}
+
 /// The constraint listing once FalkorDB has checked every constraint's data.
-async fn settled<C: GraphCommands>(client: &C, graph: &str) -> Vec<GraphConstraint> {
-    for _ in 0..100 {
-        let listed = client.graph_list_constraints(graph).await.unwrap();
-        if listed
-            .iter()
-            .all(|c| c.status != ConstraintStatus::UnderConstruction)
-        {
-            return listed;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("constraints still building on {graph}");
+async fn settled_constraints<C: GraphCommands>(client: &C, graph: &str) -> Vec<GraphConstraint> {
+    settled(|| client.graph_list_constraints(graph), constraint_building)
+        .await
+        .unwrap()
 }
 
 /// The listed constraints and their statuses.
@@ -727,7 +749,7 @@ graph_test!(graph_create_constraint_then_lists_operational, client, {
         .unwrap();
     let unique = Constraint::unique(node!("Person"), props!["email"]);
     let created = client.graph_create_constraint(&graph, &unique).await;
-    let listed = settled(&client, &graph).await;
+    let listed = settled_constraints(&client, &graph).await;
     delete(&client, &graph).await;
     created.unwrap();
     assert_eq!(
@@ -743,7 +765,7 @@ graph_test!(graph_a_listed_constraint_drops_as_is, client, {
         .graph_create_constraint(&graph, mandatory)
         .await
         .unwrap();
-    let listed = settled(&client, &graph).await;
+    let listed = settled_constraints(&client, &graph).await;
     assert_eq!(listed.len(), 1, "{listed:?}");
     let dropped = client.graph_drop_constraint(&graph, &listed[0]).await;
     let after = client.graph_list_constraints(&graph).await;
@@ -826,7 +848,7 @@ graph_test!(
             .unwrap();
         let mandatory = Constraint::mandatory(node!("L"), props!["a"]);
         let created = client.graph_create_constraint(&graph, &mandatory).await;
-        let listed = settled(&client, &graph).await;
+        let listed = settled_constraints(&client, &graph).await;
         delete(&client, &graph).await;
         // Pending, though the data fails it.
         assert_eq!(created.unwrap(), ConstraintStatus::Pending);
@@ -855,10 +877,7 @@ graph_test!(
 fn settled_sync<C: GraphCommandsSync>(client: &C, graph: &str) -> Vec<GraphConstraint> {
     for _ in 0..100 {
         let listed = client.graph_list_constraints(graph).unwrap();
-        if listed
-            .iter()
-            .all(|c| c.status != ConstraintStatus::UnderConstruction)
-        {
+        if !listed.iter().any(constraint_building) {
             return listed;
         }
         std::thread::sleep(Duration::from_millis(20));
