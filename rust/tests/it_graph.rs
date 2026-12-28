@@ -1054,6 +1054,23 @@ graph_test!(
     }
 );
 
+graph_test!(graph_udf_load_with_replace_passes_the_flag, client, {
+    let _udfs = UDFS.lock().await;
+    flush_udfs(&client).await;
+    client
+        .graph_udf_load("lib", SCRIPT_F, UdfLoadOptions::default())
+        .await
+        .unwrap();
+    // Without the flag, FalkorDB refuses to load `lib` again.
+    let replace = client
+        .graph_udf_load("lib", SCRIPT_G, UdfLoadOptions::default().replace(true))
+        .await;
+    let listed = client.graph_udf_list(UdfListOptions::default()).await;
+    flush_udfs(&client).await;
+    replace.unwrap();
+    assert_eq!(names_and_functions(&listed.unwrap()), [("lib", vec!["g"])]);
+});
+
 graph_test!(graph_udf_delete_removes_one_library, client, {
     let _udfs = UDFS.lock().await;
     flush_udfs(&client).await;
@@ -1112,6 +1129,26 @@ blocking_test!(
         let listed = listed.unwrap();
         assert_eq!(names_and_functions(&listed), [("lib", vec!["f"])]);
         assert_eq!(listed[0].code.as_deref(), Some(SCRIPT_F));
+    }
+);
+
+#[cfg(feature = "sync")]
+blocking_test!(
+    blocking_graph_udf_load_with_replace_passes_the_flag,
+    client,
+    {
+        let _udfs = UDFS.blocking_lock();
+        client.custom_command(&["GRAPH.UDF", "FLUSH"]).unwrap();
+        client
+            .graph_udf_load("lib", SCRIPT_F, UdfLoadOptions::default())
+            .unwrap();
+        // Without the flag, FalkorDB refuses to load `lib` again.
+        let replace =
+            client.graph_udf_load("lib", SCRIPT_G, UdfLoadOptions::default().replace(true));
+        let listed = client.graph_udf_list(UdfListOptions::default());
+        client.custom_command(&["GRAPH.UDF", "FLUSH"]).unwrap();
+        replace.unwrap();
+        assert_eq!(names_and_functions(&listed.unwrap()), [("lib", vec!["g"])]);
     }
 );
 

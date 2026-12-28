@@ -525,6 +525,24 @@ class TestGraph:
     @pytest.mark.xdist_group("graph_udf")
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    async def test_graph_udf_load_with_replace_passes_the_flag(
+        self, glide_client: TGlideClient
+    ):
+        await require_graph_module(glide_client)
+        await flush_udfs(glide_client)
+        try:
+            await glide_graph.udf_load(glide_client, "lib", SCRIPT_F)
+            # Without the flag, FalkorDB refuses to load `lib` again.
+            await glide_graph.udf_load(glide_client, "lib", SCRIPT_G, replace=True)
+            assert await glide_graph.udf_list(glide_client) == [
+                GraphUdfLibrary("lib", ["g"], None)
+            ]
+        finally:
+            await flush_udfs(glide_client)
+
+    @pytest.mark.xdist_group("graph_udf")
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
     async def test_graph_udf_delete_removes_one_library(
         self, glide_client: TGlideClient
     ):
