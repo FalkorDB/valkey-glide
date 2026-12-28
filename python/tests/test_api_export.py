@@ -157,6 +157,11 @@ excluded_shared_symbols = [
     "TIndex",  # Assignment
     "node",  # FunctionDef
     "edge",  # FunctionDef
+    # ... and the constraint types, through `glide_graph` too
+    "Constraint",  # ClassDef
+    "UnsupportedConstraint",  # ClassDef
+    "ConstraintStatus",  # ClassDef
+    "TConstraint",  # Assignment
 ]
 
 allowed_missing_re_exports_in_async = [

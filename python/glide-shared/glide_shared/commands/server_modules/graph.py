@@ -118,6 +118,35 @@ class _GraphRequest:
         _check_graph(graph)
         return cls(RequestType.GraphListIndices, [graph])
 
+    @classmethod
+    def create_constraint(
+        cls, graph: TEncodable, constraint: "TConstraint"
+    ) -> "_GraphRequest":
+        """glide-core's `graph UNIQUE|MANDATORY NODE|EDGE name property…`."""
+        _check_graph(graph)
+        return cls(
+            RequestType.GraphCreateConstraint,
+            [graph] + _constraint_tokens(constraint),
+        )
+
+    @classmethod
+    def drop_constraint(
+        cls, graph: TEncodable, constraint: "TConstraint"
+    ) -> "_GraphRequest":
+        """As `create_constraint`. A listed unsupported constraint keeps the
+        server's words, which glide-core refuses before sending."""
+        _check_graph(graph)
+        return cls(
+            RequestType.GraphDropConstraint,
+            [graph] + _constraint_tokens(constraint),
+        )
+
+    @classmethod
+    def list_constraints(cls, graph: TEncodable) -> "_GraphRequest":
+        """glide-core's `graph`."""
+        _check_graph(graph)
+        return cls(RequestType.GraphListConstraints, [graph])
+
 
 def _request_args(
     graph: TEncodable,
@@ -690,22 +719,25 @@ def _property_tokens(properties: Any) -> List[bytes]:
     return [_schema_name(key, "a property") for key in properties]
 
 
+def _entity_tokens(on: Any, properties: Any) -> List[TEncodable]:
+    """`NODE|EDGE name property…`, for a range index or a constraint."""
+    if not isinstance(on, Entity):
+        raise TypeError(
+            "on must be an Entity, from node() or edge(), " f"not {type(on).__name__}"
+        )
+    if on.kind not in ("NODE", "EDGE"):
+        raise TypeError('an Entity\'s kind must be "NODE" or "EDGE"')
+    name = _schema_name(on.name, "a label or relationship type")
+    return [on.kind, name, *_property_tokens(properties)]
+
+
 def _index_tokens(index: Any) -> List[TEncodable]:
     """glide-core's tokens for `index`, after the graph name. Types are checked
     here; glide-core checks the names, the properties and the kind."""
     if isinstance(index, GraphIndex):
         index = index.index
     if isinstance(index, RangeIndex):
-        on = index.on
-        if not isinstance(on, Entity):
-            raise TypeError(
-                "on must be an Entity, from node() or edge(), "
-                f"not {type(on).__name__}"
-            )
-        if on.kind not in ("NODE", "EDGE"):
-            raise TypeError('an Entity\'s kind must be "NODE" or "EDGE"')
-        name = _schema_name(on.name, "a label or relationship type")
-        return ["RANGE", on.kind, name, *_property_tokens(index.properties)]
+        return ["RANGE", *_entity_tokens(index.on, index.properties)]
     if isinstance(index, UnsupportedIndex):
         if index.kind == "RANGE" and index.entity_type in ("NODE", "EDGE"):
             raise TypeError("an UnsupportedIndex comes only from list_indices")
@@ -765,3 +797,201 @@ def _list_indices_reply(reply: Any) -> List[GraphIndex]:
     except (_UnknownTag, TypeError, ValueError, AttributeError, KeyError):
         pass
     raise RequestError("malformed graph index listing")
+
+
+# ---- Constraints -----------------------------------------------------------
+
+_CONSTRAINT_KINDS = ("UNIQUE", "MANDATORY")
+_CONSTRAINT_KIND_BYTES = tuple(kind.encode() for kind in _CONSTRAINT_KINDS)
+
+
+@dataclass(frozen=True)
+class Constraint(_FrozenSlots):
+    """A unique or mandatory constraint on one or more `properties` of `on`,
+    in this order: `Constraint.unique(node("Person"), ["email"])` or
+    `Constraint.mandatory(edge("KNOWS"), ["since"])`.
+
+    glide-core checks it when it is created or dropped, before sending: no
+    properties, one given twice, or a name it can't write raises
+    `RequestError`, by position. A `kind` other than `"UNIQUE"` or
+    `"MANDATORY"` raises `TypeError` when the constraint is built.
+    `properties` is kept as a tuple, as in `RangeIndex`, so a constraint
+    compares by value and is hashable."""
+
+    __slots__ = ("kind", "on", "properties")
+
+    #: `"UNIQUE"` or `"MANDATORY"`.
+    kind: str
+    #: The label or relationship type.
+    on: Entity
+    #: The property keys, in order: given as a list or a tuple, kept as a
+    #: tuple.
+    properties: Union[List[str], Tuple[str, ...]]
+
+    def __post_init__(self) -> None:
+        # The value isn't shown: a misplaced name could be private.
+        if self.kind not in _CONSTRAINT_KINDS:
+            raise TypeError('a Constraint\'s kind must be "UNIQUE" or "MANDATORY"')
+        if isinstance(self.properties, list):
+            object.__setattr__(self, "properties", tuple(self.properties))
+
+    @classmethod
+    def unique(
+        cls, on: Entity, properties: Union[List[str], Tuple[str, ...]]
+    ) -> "Constraint":
+        """No two nodes with the label, or relationships of the type, have the
+        same values for all of `properties`. FalkorDB needs a range index on
+        the same properties first, and refuses to drop that index while the
+        constraint stands."""
+        return cls("UNIQUE", on, properties)
+
+    @classmethod
+    def mandatory(
+        cls, on: Entity, properties: Union[List[str], Tuple[str, ...]]
+    ) -> "Constraint":
+        """Every node with the label, or relationship of the type, has all of
+        `properties`."""
+        return cls("MANDATORY", on, properties)
+
+
+@dataclass(frozen=True)
+class UnsupportedConstraint(_FrozenSlots):
+    """A listed constraint this client doesn't know: an unknown kind, or one
+    on an entity type it doesn't know. Only `list_constraints` returns it;
+    dropping it raises glide-core's `RequestError` before sending. A
+    hand-built one with kind `"UNIQUE"` or `"MANDATORY"` on `"NODE"` or
+    `"EDGE"` raises `TypeError` before sending: build a `Constraint` instead.
+    `properties` is kept as a tuple, so a constraint is hashable."""
+
+    __slots__ = ("kind", "entity_type", "name", "properties")
+
+    #: The server's kind name.
+    kind: str
+    #: `"NODE"`, `"EDGE"`, or the server's word for an entity type this
+    #: client doesn't know.
+    entity_type: str
+    #: The label or relationship type.
+    name: str
+    #: The properties, kept as a tuple.
+    properties: Union[List[str], Tuple[str, ...]]
+
+    def __post_init__(self) -> None:
+        if isinstance(self.properties, list):
+            object.__setattr__(self, "properties", tuple(self.properties))
+
+
+class ConstraintStatus(Enum):
+    """A constraint's status. A create returns `PENDING`; the listing shows
+    `UNDER_CONSTRUCTION` while FalkorDB checks the existing data, then
+    `OPERATIONAL` or `FAILED`."""
+
+    #: What every create returns, even one the data will fail or the
+    #: re-create of a failed constraint (which stays `FAILED`). The listing
+    #: doesn't show it.
+    PENDING = "PENDING"
+    #: FalkorDB is checking the existing data.
+    UNDER_CONSTRUCTION = "UNDER_CONSTRUCTION"
+    #: Holds; writes that break it fail.
+    OPERATIONAL = "OPERATIONAL"
+    #: The existing data breaks it. It stays listed until dropped.
+    FAILED = "FAILED"
+    #: A status this client doesn't know. The server's text isn't kept:
+    #: glide-core's bindings form doesn't carry it (the Rust client's does).
+    UNKNOWN = "UNKNOWN"
+
+
+@dataclass(frozen=True)
+class GraphConstraint(_FrozenSlots):
+    """A listed constraint and its status. It passes to `drop_constraint` as
+    is, whatever its status."""
+
+    __slots__ = ("constraint", "status")
+
+    #: The constraint.
+    constraint: Union[Constraint, UnsupportedConstraint]
+    #: Whether it holds yet.
+    status: ConstraintStatus
+
+
+TConstraint = Union[Constraint, UnsupportedConstraint, GraphConstraint]
+"""A constraint `create_constraint` and `drop_constraint` take: a
+`Constraint`, or a listed `GraphConstraint` (or its `UnsupportedConstraint`,
+which glide-core refuses)."""
+
+
+def _constraint_tokens(constraint: Any) -> List[TEncodable]:
+    """glide-core's tokens for `constraint`, after the graph name. Types are
+    checked here; glide-core checks the names, the properties and the kind."""
+    if isinstance(constraint, GraphConstraint):
+        constraint = constraint.constraint
+    if isinstance(constraint, Constraint):
+        # Its kind was checked when it was built.
+        return [constraint.kind, *_entity_tokens(constraint.on, constraint.properties)]
+    if isinstance(constraint, UnsupportedConstraint):
+        if constraint.kind in _CONSTRAINT_KINDS and constraint.entity_type in (
+            "NODE",
+            "EDGE",
+        ):
+            raise TypeError("an UnsupportedConstraint comes only from list_constraints")
+        return [
+            _schema_name(constraint.kind, "kind"),
+            _schema_name(constraint.entity_type, "entity_type"),
+            _schema_name(constraint.name, "name"),
+            *_property_tokens(constraint.properties),
+        ]
+    raise TypeError(
+        "constraint must be a Constraint or a listed GraphConstraint, "
+        f"not {type(constraint).__name__}"
+    )
+
+
+_CONSTRAINT_STATUSES = {status.value.encode(): status for status in ConstraintStatus}
+
+
+def _created_constraint_status(reply: Any) -> ConstraintStatus:
+    """A create's reply, glide-core's status word. A reply core never sends
+    raises a `RequestError` that quotes nothing."""
+    try:
+        return _CONSTRAINT_STATUSES[reply]
+    except (KeyError, TypeError):
+        pass
+    raise RequestError("malformed graph constraint status")
+
+
+def _graph_constraint(entry: Any) -> GraphConstraint:
+    """One listed constraint: `[kind, entity, name, [property…], status]`.
+    Raises TypeError, ValueError, AttributeError or KeyError for a shape core
+    never sends."""
+    kind, entity, name, properties, status = entry
+    # Looked up as bytes, so an unknown status word isn't decoded.
+    state = _CONSTRAINT_STATUSES[status]
+    names = tuple(p.decode() for p in properties)
+    if kind in _CONSTRAINT_KIND_BYTES and entity in (b"NODE", b"EDGE"):
+        listed: Union[Constraint, UnsupportedConstraint] = Constraint(
+            kind.decode(), Entity(entity.decode(), name.decode()), names
+        )
+    else:
+        listed = UnsupportedConstraint(
+            kind.decode(), entity.decode(), name.decode(), names
+        )
+    return GraphConstraint(listed, state)
+
+
+def _list_constraints_reply(reply: Any) -> List[GraphConstraint]:
+    """glide-core's listing: `[format version, [constraint…]]`, as
+    `glide-core/src/graph/ddl.rs` specifies it. A shape core never sends
+    raises one `RequestError` that quotes nothing and chains nothing: names
+    can be private."""
+    try:
+        version, entries = reply
+        if type(version) is not int:
+            raise TypeError
+        if version != _GRAPH_REPLY_FORMAT_VERSION:
+            raise RequestError(
+                f"graph reply format {version}; this client supports "
+                f"{_GRAPH_REPLY_FORMAT_VERSION}"
+            )
+        return [_graph_constraint(entry) for entry in entries]
+    except (TypeError, ValueError, AttributeError, KeyError):
+        pass
+    raise RequestError("malformed graph constraint listing")
