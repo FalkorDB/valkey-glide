@@ -1897,10 +1897,7 @@ impl Client {
             // A typed graph call: core completes the server command and decodes
             // the reply. One flag check; raw `GRAPH.*` commands aren't marked.
             if cmd.is_typed_graph_call() {
-                return self
-                    .send_typed_graph_call(cmd, routing)
-                    .await
-                    .map(crate::graph::GraphReply::into_value);
+                return self.send_typed_graph_call(cmd, routing).await;
             }
             // The uppercased command name, computed once (on the stack) and reused
             // by every name-based check below instead of one `Routable::command()`
@@ -1970,17 +1967,104 @@ impl Client {
             .await
     }
 
-    /// The graph hook for a marked command from the bindings, already
-    /// admitted: checks and completes it, then sends it.
+    /// Deletes `graph` with `GRAPH.DELETE`, then drops the names the client
+    /// holds for it in the selected database. `routing`, when given, names the
+    /// one node to send it to; otherwise the graph's primary.
+    ///
+    /// # Errors
+    ///
+    /// - **Not sent**, `ClientError`: a NUL byte in the name ("Invalid typed
+    ///   graph command"), or a raw `MULTI` is open ("Unsupported typed graph
+    ///   command").
+    /// - **Sent and queued**, `ClientError` "Typed graph command queued in a
+    ///   transaction", as for [`Self::send_graph_command`].
+    /// - **The server's own error**, unchanged: "Invalid graph operation on
+    ///   empty key" for a graph that doesn't exist, "Existing: key has wrong
+    ///   Redis type" (as GLIDE shows it) for a key of another type. The cached
+    ///   names are then kept.
+    ///
+    /// It can also fail as any command does ([`Self::send_command`]).
+    pub async fn send_graph_delete(
+        &mut self,
+        graph: &[u8],
+        routing: Option<SingleNodeRoutingInfo>,
+    ) -> RedisResult<()> {
+        let mut cmd = crate::graph::LifecycleCall::Delete.typed_command();
+        cmd.arg(graph);
+        self.admit(&cmd).await?;
+        self.send_typed_graph_call(&mut cmd, routing.map(RoutingInfo::SingleNode))
+            .await
+            .map(drop)
+    }
+
+    /// Copies graph `source` to a new graph `destination` with `GRAPH.COPY`:
+    /// its nodes, edges, indexes and constraints. `routing` is as for
+    /// [`Self::send_graph_delete`].
+    ///
+    /// In a cluster both names must hash to one slot; give them a shared hash
+    /// tag, such as `{social}` and `{social}backup`. The server rejects other
+    /// names with its `CROSSSLOT` error. The copy takes no server timeout and
+    /// can outlast the client's request timeout on a large graph (about 0.6 s
+    /// for a million nodes on FalkorDB 6.4.1, and longer for larger graphs):
+    /// send it on a client with a larger one. A client that stops waiting doesn't stop the copy.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::send_graph_delete`]. The server also fails a copy onto an
+    /// existing key, the source itself included ("destination: key already
+    /// exists" as GLIDE shows it), a copy from or to a key of another type
+    /// ("Existing: key has wrong Redis type"), and a missing source ("Invalid
+    /// graph operation on empty key").
+    pub async fn send_graph_copy(
+        &mut self,
+        source: &[u8],
+        destination: &[u8],
+        routing: Option<SingleNodeRoutingInfo>,
+    ) -> RedisResult<()> {
+        let mut cmd = crate::graph::LifecycleCall::Copy.typed_command();
+        cmd.arg(source).arg(destination);
+        self.admit(&cmd).await?;
+        self.send_typed_graph_call(&mut cmd, routing.map(RoutingInfo::SingleNode))
+            .await
+            .map(drop)
+    }
+
+    /// The graph hook for a marked command, already admitted: checks and
+    /// completes it, then sends it. Returns what `send_command` returns the
+    /// bindings: a query's tagged form, or `OK` for a delete or a copy.
     async fn send_typed_graph_call(
         &mut self,
         cmd: &mut Cmd,
         routing: Option<RoutingInfo>,
-    ) -> RedisResult<crate::graph::GraphReply> {
+    ) -> RedisResult<Value> {
         // First, so a refused command is left as it was given.
         self.refuse_graph_query_in_multi()?;
+        if let Some(call) = crate::graph::LifecycleCall::of(cmd) {
+            return self.send_lifecycle_call(call, cmd, routing).await;
+        }
         let prefix_len = crate::graph::prepare(cmd, routing.as_ref())?;
-        self.send_graph_query(cmd, routing, prefix_len).await
+        self.send_graph_query(cmd, routing, prefix_len)
+            .await
+            .map(crate::graph::GraphReply::into_value)
+    }
+
+    /// Sends a delete or a copy as given, once its arguments pass the check.
+    /// A delete drops the graph's cached names for the database selected when
+    /// it was sent, only after the server's `OK`. A `SELECT` on another clone
+    /// at the same moment can leave the entry in place; the server's hash
+    /// check still covers it.
+    async fn send_lifecycle_call(
+        &mut self,
+        call: crate::graph::LifecycleCall,
+        cmd: &mut Cmd,
+        routing: Option<RoutingInfo>,
+    ) -> RedisResult<Value> {
+        call.check(cmd, routing.as_ref())?;
+        let database = self.current_database.load(Ordering::Acquire);
+        let cmd_name = CmdName::of(cmd);
+        let reply = self.send_command_ungated(cmd, cmd_name, routing).await?;
+        crate::graph::refuse_queued(&reply)?;
+        Ok(call.finish(reply, cmd, database, &self.graph_schemas)?)
     }
 
     /// Refuses a typed graph call while a raw `MULTI` is open: the server
@@ -6656,38 +6740,34 @@ mod tests {
     /// sites; `graph::tests` pins `refuse_typed` itself.
     #[test]
     fn test_a_typed_graph_call_is_refused_in_either_batch() {
-        let typed = || {
-            let mut cmd = crate::graph::typed_command(crate::graph::GraphQueryKind::Query);
-            cmd.arg("g").arg("RETURN 1");
-            cmd
-        };
-        let mut pipeline = redis::Pipeline::new();
-        pipeline
-            .add_command(redis::cmd("PING"))
-            .add_command(typed());
-        let mut transaction = redis::Pipeline::new();
-        transaction.atomic().add_command(typed());
-
         let mut client = create_test_client();
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let errors = [
-            rt.block_on(client.send_pipeline(
-                &pipeline,
-                None,
-                false,
-                None,
-                redis::PipelineRetryStrategy {
-                    retry_server_error: false,
-                    retry_connection_error: false,
-                },
-            ))
-            .unwrap_err(),
-            rt.block_on(client.send_transaction(&transaction, None, None, false))
+        for typed in [marked_graph_query(), marked_delete(), marked_copy()] {
+            let mut pipeline = redis::Pipeline::new();
+            pipeline
+                .add_command(redis::cmd("PING"))
+                .add_command(typed.clone());
+            let mut transaction = redis::Pipeline::new();
+            transaction.atomic().add_command(typed);
+            let errors = [
+                rt.block_on(client.send_pipeline(
+                    &pipeline,
+                    None,
+                    false,
+                    None,
+                    redis::PipelineRetryStrategy {
+                        retry_server_error: false,
+                        retry_connection_error: false,
+                    },
+                ))
                 .unwrap_err(),
-        ];
-        for err in errors {
-            assert_eq!(err.kind(), redis::ErrorKind::ClientError, "{err}");
-            assert!(err.to_string().contains("in a batch"), "{err}");
+                rt.block_on(client.send_transaction(&transaction, None, None, false))
+                    .unwrap_err(),
+            ];
+            for err in errors {
+                assert_eq!(err.kind(), redis::ErrorKind::ClientError, "{err}");
+                assert!(err.to_string().contains("in a batch"), "{err}");
+            }
         }
         assert!(client.is_lazy(), "nothing was sent");
     }
@@ -6695,6 +6775,22 @@ mod tests {
     fn marked_graph_query() -> Cmd {
         let mut cmd = crate::graph::typed_command(crate::graph::GraphQueryKind::Query);
         cmd.arg("g").arg("RETURN 1");
+        cmd
+    }
+
+    fn marked_delete() -> Cmd {
+        let mut cmd = crate::request_type::RequestType::GraphDelete
+            .get_command()
+            .unwrap();
+        cmd.arg("g");
+        cmd
+    }
+
+    fn marked_copy() -> Cmd {
+        let mut cmd = crate::request_type::RequestType::GraphCopy
+            .get_command()
+            .unwrap();
+        cmd.arg("g").arg("h");
         cmd
     }
 
@@ -6708,11 +6804,18 @@ mod tests {
         client.multi_active.store(true, Ordering::Release);
         let rt = tokio::runtime::Runtime::new().unwrap();
         let query = GraphQuery::new(GraphQueryKind::Query, "g", "RETURN 1").unwrap();
+        let mut delete = marked_delete();
         let mut marked = marked_graph_query();
         let errors = [
             rt.block_on(client.send_graph_command(&query, None))
                 .unwrap_err(),
             rt.block_on(client.send_command(&mut marked, None))
+                .unwrap_err(),
+            rt.block_on(client.send_command(&mut delete, None))
+                .unwrap_err(),
+            rt.block_on(client.send_graph_delete(b"g", None))
+                .unwrap_err(),
+            rt.block_on(client.send_graph_copy(b"g", b"h", None))
                 .unwrap_err(),
         ];
         for err in errors {
@@ -6723,6 +6826,7 @@ mod tests {
             );
         }
         assert_eq!(marked.args_iter().count(), 3, "nothing was appended");
+        assert_eq!(delete.args_iter().count(), 2, "left as given");
         assert!(client.is_lazy(), "nothing was sent");
     }
 
@@ -6734,18 +6838,20 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         use redis::cluster_routing::{MultipleNodeRoutingInfo, RoutingInfo};
         let route = RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllMasters, None));
-        let err = rt
-            .block_on(client.send_command(&mut marked_graph_query(), Some(route)))
-            .unwrap_err();
-        assert_eq!(err.kind(), redis::ErrorKind::ClientError, "{err}");
-        assert!(
-            err.to_string().contains("route it to a single node"),
-            "{err}"
-        );
+        for mut cmd in [marked_graph_query(), marked_delete()] {
+            let err = rt
+                .block_on(client.send_command(&mut cmd, Some(route.clone())))
+                .unwrap_err();
+            assert_eq!(err.kind(), redis::ErrorKind::ClientError, "{err}");
+            assert!(
+                err.to_string().contains("route it to a single node"),
+                "{err}"
+            );
+        }
         assert!(client.is_lazy(), "nothing was sent");
     }
 
-    /// `send_graph_command` calls `admit`, the checks `send_command` runs, before
+    /// The Rust graph methods call `admit`, the checks `send_command` runs, before
     /// its open-MULTI refusal. With `multi_active` set, only `admit` can answer
     /// `ClientClosed`: without it the MULTI refusal answers first, and the
     /// discarded check in `get_or_initialize_client` is never reached.
@@ -6759,10 +6865,17 @@ mod tests {
             .store(true, std::sync::atomic::Ordering::Release);
         let rt = tokio::runtime::Runtime::new().unwrap();
         let query = GraphQuery::new(GraphQueryKind::RoQuery, "g", "RETURN 1").unwrap();
-        let err = rt
-            .block_on(client.send_graph_command(&query, None))
-            .unwrap_err();
-        assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "{err}");
+        let errors = [
+            rt.block_on(client.send_graph_command(&query, None))
+                .unwrap_err(),
+            rt.block_on(client.send_graph_delete(b"g", None))
+                .unwrap_err(),
+            rt.block_on(client.send_graph_copy(b"g", b"h", None))
+                .unwrap_err(),
+        ];
+        for err in errors {
+            assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "{err}");
+        }
     }
 
     #[test]

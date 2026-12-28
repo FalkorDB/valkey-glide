@@ -25,6 +25,12 @@
 //! returns; the `schema` module keeps those names per client and explains
 //! why a stale entry can't give a wrong name.
 //!
+//! Deleting and copying a graph are typed calls too (the `lifecycle` module):
+//! `Client::send_graph_delete` and `send_graph_copy` in Rust, `GraphDelete`
+//! and `GraphCopy` from the bindings. They are sent as given, after their
+//! graph names are checked, and a delete drops the graph's cached names in
+//! the selected database once the server replies `OK`.
+//!
 //! # Limits
 //!
 //! - Typed calls can't be batched or sent on a scoped connection yet; raw
@@ -48,6 +54,7 @@
 
 mod decode;
 mod error;
+mod lifecycle;
 mod params;
 mod schema;
 mod value;
@@ -60,6 +67,7 @@ use redis::{Cmd, RedisResult, Value, cmd};
 
 pub(crate) use decode::decode_reply;
 pub(crate) use error::{GraphError, GraphResult, UnsupportedPlace};
+pub(crate) use lifecycle::LifecycleCall;
 pub(crate) use params::hide_parameter_values;
 pub(crate) use schema::SchemaCache;
 
@@ -283,6 +291,17 @@ fn check_text(graph: &[u8], query: &[u8]) -> GraphResult<()> {
     Ok(())
 }
 
+/// Refuses a multi-node route: a typed call runs on one graph, in one slot,
+/// and merging several nodes' replies would give a form core can't decode.
+fn check_single_node(routing: Option<&RoutingInfo>) -> GraphResult<()> {
+    if matches!(routing, Some(RoutingInfo::MultiNode(_))) {
+        return Err(argument_error(
+            "a typed graph command goes to one node; route it to a single node",
+        ));
+    }
+    Ok(())
+}
+
 /// Checks a marked command from the bindings and turns it into the server
 /// command.
 ///
@@ -303,11 +322,7 @@ pub(crate) fn prepare(cmd: &mut Cmd, routing: Option<&RoutingInfo>) -> GraphResu
         .filter(|_| cmd.is_typed_graph_call())
         .and_then(GraphQueryKind::from_command_name)
         .ok_or_else(|| argument_error("not a typed graph command"))?;
-    if matches!(routing, Some(RoutingInfo::MultiNode(_))) {
-        return Err(argument_error(
-            "a graph query goes to one node; route it to a single node",
-        ));
-    }
+    check_single_node(routing)?;
     let args = cmd.args_iter().len() - 1;
     let (Some(graph), Some(query)) = (cmd.arg_idx(1), cmd.arg_idx(2)) else {
         return Err(argument_error(format!(
@@ -447,10 +462,21 @@ mod tests {
         // `from_command_name` knows, so graph names must stay out of it.
         use crate::compression::CommandCompressionBehavior;
         use crate::request_type::RequestType;
-        for name in ["GRAPH.QUERY", "GRAPH.RO_QUERY", "graph.query"] {
+        for name in [
+            "GRAPH.QUERY",
+            "GRAPH.RO_QUERY",
+            "graph.query",
+            "GRAPH.DELETE",
+            "GRAPH.COPY",
+        ] {
             assert!(RequestType::from_command_name(name).is_none(), "{name}");
         }
-        for request in [RequestType::GraphQuery, RequestType::GraphRoQuery] {
+        for request in [
+            RequestType::GraphQuery,
+            RequestType::GraphRoQuery,
+            RequestType::GraphDelete,
+            RequestType::GraphCopy,
+        ] {
             assert!(matches!(
                 request.compression_behavior(),
                 CommandCompressionBehavior::NoCompression
@@ -468,6 +494,8 @@ mod tests {
         for (number, request) in [
             (2201, RequestType::GraphQuery),
             (2202, RequestType::GraphRoQuery),
+            (2216, RequestType::GraphDelete),
+            (2217, RequestType::GraphCopy),
         ] {
             assert_eq!(request as u32, number);
             let from_protobuf = RequestType::from(

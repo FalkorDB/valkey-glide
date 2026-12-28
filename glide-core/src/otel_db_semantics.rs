@@ -177,16 +177,19 @@ pub fn serialize_query_text(cmd: &Cmd) -> Option<String> {
 }
 
 /// `db.query.text` for a typed graph call: the command and the graph name,
-/// as `SET` shows its key, then one `?` for the query. The query can hold
+/// as `SET` shows its key, then one `?` for the rest, if any: the query, or
+/// a copy's destination, hidden on purpose so a span names only the graph the
+/// call reads. A delete shows no `?`. The query can hold
 /// values written inline, and the binding's arguments after it (the server
 /// timeout and the parameters, in an internal token form) are left out. Raw
 /// `GRAPH.*` commands stay fully masked, the default, since their query can
 /// carry a `CYPHER` prefix with parameter values.
 fn serialize_typed_graph_call(cmd: &Cmd) -> Option<String> {
     let name = String::from_utf8_lossy(cmd.arg_idx(0)?);
-    Some(match cmd.arg_idx(1) {
-        Some(graph) => format!("{name} {} ?", String::from_utf8_lossy(graph)),
-        None => name.into_owned(),
+    Some(match (cmd.arg_idx(1), cmd.arg_idx(2)) {
+        (Some(graph), Some(_)) => format!("{name} {} ?", String::from_utf8_lossy(graph)),
+        (Some(graph), None) => format!("{name} {}", String::from_utf8_lossy(graph)),
+        (None, _) => name.into_owned(),
     })
 }
 
@@ -378,6 +381,21 @@ mod tests {
         assert_eq!(text, "GRAPH.QUERY ? ? ? ? ? ? ? ?");
         let bare = crate::graph::typed_command(crate::graph::GraphQueryKind::Query);
         assert_eq!(serialize_query_text(&bare).unwrap(), "GRAPH.QUERY");
+    }
+
+    /// A delete names no hidden argument; a copy hides its destination.
+    #[test]
+    fn test_a_typed_delete_or_copy_shows_its_graph() {
+        use crate::graph::LifecycleCall;
+        let mut delete = LifecycleCall::Delete.typed_command();
+        delete.arg("social");
+        assert_eq!(
+            serialize_query_text(&delete).unwrap(),
+            "GRAPH.DELETE social"
+        );
+        let mut copy = LifecycleCall::Copy.typed_command();
+        copy.arg("social").arg("backup");
+        assert_eq!(serialize_query_text(&copy).unwrap(), "GRAPH.COPY social ?");
     }
 
     #[test]
