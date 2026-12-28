@@ -457,6 +457,7 @@ pub enum RequestType {
     GraphListIndices = 2212,
     GraphCreateConstraint = 2213,
     GraphDropConstraint = 2214,
+    GraphListConstraints = 2215,
 }
 
 fn get_two_word_command(first: &str, second: &str) -> Cmd {
@@ -600,6 +601,7 @@ impl From<::protobuf::EnumOrUnknown<ProtobufRequestType>> for RequestType {
             ProtobufRequestType::GraphListIndices => RequestType::GraphListIndices,
             ProtobufRequestType::GraphCreateConstraint => RequestType::GraphCreateConstraint,
             ProtobufRequestType::GraphDropConstraint => RequestType::GraphDropConstraint,
+            ProtobufRequestType::GraphListConstraints => RequestType::GraphListConstraints,
             ProtobufRequestType::FunctionDelete => RequestType::FunctionDelete,
             ProtobufRequestType::FunctionDump => RequestType::FunctionDump,
             ProtobufRequestType::FunctionFlush => RequestType::FunctionFlush,
@@ -1217,6 +1219,9 @@ impl RequestType {
             }
             RequestType::GraphDropConstraint => {
                 Some(crate::graph::ConstraintCall::Drop.typed_command())
+            }
+            RequestType::GraphListConstraints => {
+                Some(crate::graph::ConstraintCall::List.typed_command())
             }
             RequestType::FunctionDelete => Some(get_two_word_command("FUNCTION", "DELETE")),
             RequestType::FunctionDump => Some(get_two_word_command("FUNCTION", "DUMP")),

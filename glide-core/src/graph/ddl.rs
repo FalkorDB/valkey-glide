@@ -2,8 +2,8 @@
 
 //! Graph indexes and constraints: the index model, the Cypher that creates
 //! and drops an index, and the split of `CALL db.indexes()` rows into one
-//! [`GraphIndex`] per index; the constraint model and its `GRAPH.CONSTRAINT`
-//! commands (see [Constraints](#constraints)).
+//! [`GraphIndex`] per index; the constraint model, its `GRAPH.CONSTRAINT`
+//! commands and its listing (see [Constraints](#constraints)).
 //!
 //! Index commands go through the query path: core writes the Cypher, with
 //! every label, relationship type and property key in backticks (the
@@ -40,7 +40,8 @@
 //!   null), or `UNDER_CONSTRUCTION`;
 //! - `info` is the server's info map in the tagged form.
 //!
-//! A listed range index's first four fields are its create and drop tokens.
+//! A listed range index's first four fields are its create and drop tokens,
+//! the property list flattened.
 //! The form is internal between the graph modules and core.
 //!
 //! # Constraints
@@ -57,8 +58,12 @@
 //! first, or FalkorDB refuses the constraint (`missing supporting exact-match
 //! index`). While the constraint stands, FalkorDB refuses to drop that index.
 //! A create returns at once with [`ConstraintStatus::Pending`], and FalkorDB
-//! then checks the existing data. A create on a missing graph creates the
-//! graph; a drop there fails and creates nothing.
+//! then checks the existing data; [`list_constraints`] shows the outcome. A
+//! create on a missing graph creates the graph; a drop there fails and
+//! creates nothing.
+//!
+//! The listing is `CALL db.constraints()` through `GRAPH.RO_QUERY`, as for
+//! indexes, so listing a missing graph creates nothing.
 //!
 //! After the graph name, `GraphCreateConstraint` and `GraphDropConstraint`
 //! carry
@@ -69,6 +74,20 @@
 //!
 //! with at least one property. A create returns its status word, `PENDING`,
 //! or `UNKNOWN` for a status this client doesn't know; a drop returns `OK`.
+//! `GraphListConstraints` carries nothing and returns
+//! `[GRAPH_REPLY_FORMAT_VERSION, [constraint…]]`, each constraint
+//! `[kind, entity, name, [property…], status]`:
+//!
+//! - `kind` and `entity` as in the call, or FalkorDB's own words for a kind
+//!   or entity type this client doesn't know (a relationship type is always
+//!   `EDGE`);
+//! - `status` is `PENDING`, `UNDER_CONSTRUCTION`, `OPERATIONAL`, `FAILED`, or
+//!   `UNKNOWN`.
+//!
+//! An unknown status is the bare `UNKNOWN`, as for indexes: a binding can only
+//! wait on it. An unsupported constraint keeps the server's words, which a
+//! binding can show. A listed constraint's first four fields are its drop
+//! tokens, the property list flattened.
 
 use redis::cluster_routing::RoutingInfo;
 use redis::{Cmd, RedisResult, Value, cmd};
@@ -669,7 +688,7 @@ impl GraphIndex {
 }
 
 /// A graph constraint, built with [`Constraint::unique`] or
-/// [`Constraint::mandatory`].
+/// [`Constraint::mandatory`], or listed by [`list_constraints`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Constraint {
@@ -680,6 +699,9 @@ pub enum Constraint {
     /// Every node with the label, or relationship of the type, has all of the
     /// properties.
     Mandatory(EntityConstraint),
+    /// A constraint of a kind, or on an entity type, this client doesn't
+    /// know. Only [`list_constraints`] returns it.
+    Unsupported(UnsupportedConstraint),
 }
 
 /// What a unique or mandatory constraint covers: one or more properties of
@@ -706,6 +728,37 @@ impl EntityConstraint {
 
     /// The properties, in the order given.
     pub fn properties(&self) -> &[PropKey] {
+        &self.properties
+    }
+}
+
+/// A listed constraint this client doesn't know, as FalkorDB lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnsupportedConstraint {
+    kind: String,
+    entity_type: String,
+    name: String,
+    properties: Vec<String>,
+}
+
+impl UnsupportedConstraint {
+    /// The server's kind name.
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+
+    /// The server's entity type: `NODE`, `RELATIONSHIP` or another.
+    pub fn entity_type(&self) -> &str {
+        &self.entity_type
+    }
+
+    /// The label or relationship type.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The properties.
+    pub fn properties(&self) -> &[String] {
         &self.properties
     }
 }
@@ -761,9 +814,12 @@ impl Constraint {
         let (kind, covered) = match self {
             Constraint::Unique(covered) => (UNIQUE, covered),
             Constraint::Mandatory(covered) => (MANDATORY, covered),
+            Constraint::Unsupported(other) => return Err(unsupported_constraint(other)),
         };
-        // Names taken from an index listing are kept as FalkorDB sent them.
+        // A listed constraint, or one built from a listed index, keeps the
+        // names FalkorDB sent.
         check_listed_names(&covered.on, &covered.properties)?;
+        check_properties("a constraint", &covered.properties)?;
         check_text(graph, b"")?;
         let entity_type = match covered.on {
             Entity::Node(_) => "NODE",
@@ -784,12 +840,44 @@ impl Constraint {
     }
 }
 
-/// A constraint's status, as a create returns it.
+fn unsupported_constraint(constraint: &UnsupportedConstraint) -> GraphError {
+    let detail = if [UNIQUE, MANDATORY].contains(&constraint.kind.as_str()) {
+        "a constraint on this entity type can't be created or dropped by this client yet".into()
+    } else {
+        format!(
+            "a {} constraint can't be created or dropped by this client yet",
+            constraint.kind
+        )
+    };
+    argument_error(detail)
+}
+
+/// A listed constraint and its status.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GraphConstraint {
+    /// The constraint, as `Client::send_graph_drop_constraint` takes it.
+    pub constraint: Constraint,
+    /// Whether it holds yet.
+    pub status: ConstraintStatus,
+}
+
+/// A constraint's status. A create returns `Pending`; the listing shows
+/// `UnderConstruction` while FalkorDB checks the existing data, then
+/// `Operational` or `Failed`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ConstraintStatus {
-    /// What every create returns, even one the existing data will fail.
+    /// What every create returns, even one the data will fail or the
+    /// re-create of a failed constraint (which stays `Failed`). The listing
+    /// doesn't show it.
     Pending,
+    /// FalkorDB is checking the existing data.
+    UnderConstruction,
+    /// Holds; writes that break it fail.
+    Operational,
+    /// The existing data breaks it. It stays listed until dropped.
+    Failed,
     /// A status this client doesn't know, as FalkorDB sent it.
     Unknown(String),
 }
@@ -798,6 +886,9 @@ impl ConstraintStatus {
     fn parse(status: String) -> Self {
         match status.as_str() {
             "PENDING" => ConstraintStatus::Pending,
+            "UNDER CONSTRUCTION" => ConstraintStatus::UnderConstruction,
+            "OPERATIONAL" => ConstraintStatus::Operational,
+            "FAILED" => ConstraintStatus::Failed,
             _ => ConstraintStatus::Unknown(status),
         }
     }
@@ -806,6 +897,9 @@ impl ConstraintStatus {
     fn token(&self) -> &'static str {
         match self {
             ConstraintStatus::Pending => "PENDING",
+            ConstraintStatus::UnderConstruction => "UNDER_CONSTRUCTION",
+            ConstraintStatus::Operational => "OPERATIONAL",
+            ConstraintStatus::Failed => "FAILED",
             ConstraintStatus::Unknown(_) => "UNKNOWN",
         }
     }
@@ -837,23 +931,160 @@ pub(crate) fn check_dropped(reply: Value) -> GraphResult<()> {
     }
 }
 
+/// The columns [`list_constraints_query`] returns, in this order.
+const CONSTRAINT_COLUMNS: [&str; 5] = ["type", "label", "properties", "entitytype", "status"];
+
+/// The query that lists `graph`'s constraints, for [`list_constraints`]. As
+/// [`list_indices_query`], it is a `GRAPH.RO_QUERY`: it follows the client's
+/// read-from setting, and on a missing graph it fails with the server's error
+/// and creates nothing.
+///
+/// # Errors
+///
+/// `ClientError` for a graph name with a NUL byte.
+pub fn list_constraints_query(graph: impl Into<Vec<u8>>) -> RedisResult<GraphQuery> {
+    Ok(list_constraints_query_of(graph.into())?)
+}
+
+fn list_constraints_query_of(graph: Vec<u8>) -> GraphResult<GraphQuery> {
+    const QUERY: &str = "CALL db.constraints() YIELD type, label, properties, entitytype, status \
+                         RETURN type, label, properties, entitytype, status";
+    check_text(&graph, QUERY.as_bytes())?;
+    Ok(GraphQuery::unchecked(
+        GraphQueryKind::RoQuery,
+        graph,
+        QUERY.into(),
+    ))
+}
+
+/// Reads the reply of [`list_constraints_query`], one [`GraphConstraint`]
+/// per row. A unique or mandatory constraint on a label or relationship type
+/// is [`Constraint::Unique`] or [`Constraint::Mandatory`]; any other kind or
+/// entity type is [`Constraint::Unsupported`]; a status this client doesn't
+/// know is [`ConstraintStatus::Unknown`]. Names are kept as sent, so a
+/// constraint on a name this client can't write is still listed; dropping it
+/// is refused.
+///
+/// # Errors
+///
+/// `TypeError` for a reply whose shape this client can't read: unexpected
+/// columns, or a row whose fields aren't the expected types. The error gives
+/// the row's position, never a name.
+pub fn list_constraints(reply: GraphReply) -> RedisResult<Vec<GraphConstraint>> {
+    Ok(constraint_rows(reply)?)
+}
+
+fn constraint_rows(reply: GraphReply) -> GraphResult<Vec<GraphConstraint>> {
+    let (columns, rows, _) = reply.into_parts();
+    if columns != CONSTRAINT_COLUMNS {
+        return Err(GraphError::Undecodable(
+            "db.constraints() returned unexpected columns".into(),
+        ));
+    }
+    rows.into_iter()
+        .enumerate()
+        .map(|(i, row)| {
+            constraint_row(row)
+                .map_err(|m| GraphError::Undecodable(format!("constraint row {}: {m}", i + 1)))
+        })
+        .collect()
+}
+
+fn constraint_row(row: Vec<GraphValue>) -> Result<GraphConstraint, &'static str> {
+    let Ok([kind, label, properties, entity, status]) = <[GraphValue; 5]>::try_from(row) else {
+        return Err("expected 5 columns");
+    };
+    let kind = string(kind).ok_or("the kind is not a string")?;
+    let name = string(label).ok_or("the label or type is not a string")?;
+    let GraphValue::List(properties) = properties else {
+        return Err("the properties are not a list");
+    };
+    let properties = properties
+        .into_iter()
+        .map(string)
+        .collect::<Option<Vec<_>>>()
+        .ok_or("a property is not a string")?;
+    let entity_type = string(entity).ok_or("the entity type is not a string")?;
+    let status = ConstraintStatus::parse(string(status).ok_or("the status is not a string")?);
+    let on = match entity_type.as_str() {
+        "NODE" => Some(Entity::Node(Label::unchecked(name.clone()))),
+        "RELATIONSHIP" => Some(Entity::Edge(RelType::unchecked(name.clone()))),
+        _ => None,
+    };
+    let covered = |on| EntityConstraint {
+        on,
+        properties: properties.iter().cloned().map(PropKey::unchecked).collect(),
+    };
+    let constraint = match (kind.as_str(), on) {
+        (UNIQUE, Some(on)) => Constraint::Unique(covered(on)),
+        (MANDATORY, Some(on)) => Constraint::Mandatory(covered(on)),
+        _ => Constraint::Unsupported(UnsupportedConstraint {
+            kind,
+            entity_type,
+            name,
+            properties,
+        }),
+    };
+    Ok(GraphConstraint { constraint, status })
+}
+
+impl GraphConstraint {
+    /// The bindings' form, as the module docs specify.
+    fn into_value(self) -> Value {
+        let (kind, entity, name, properties) = match &self.constraint {
+            Constraint::Unique(c) | Constraint::Mandatory(c) => (
+                if matches!(self.constraint, Constraint::Unique(_)) {
+                    UNIQUE
+                } else {
+                    MANDATORY
+                },
+                c.on.token(),
+                c.on.name(),
+                c.properties.iter().map(|k| bulk(k.as_str())).collect(),
+            ),
+            Constraint::Unsupported(other) => (
+                other.kind.as_str(),
+                match other.entity_type.as_str() {
+                    "RELATIONSHIP" => "EDGE",
+                    entity_type => entity_type,
+                },
+                other.name.as_str(),
+                other.properties.iter().map(|p| bulk(p)).collect(),
+            ),
+        };
+        Value::Array(vec![
+            bulk(kind),
+            bulk(entity),
+            bulk(name),
+            Value::Array(properties),
+            bulk(self.status.token()),
+        ])
+    }
+}
+
 /// A typed constraint call from the bindings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ConstraintCall {
     Create,
     Drop,
+    List,
 }
 
 impl ConstraintCall {
-    const ALL: [ConstraintCall; 2] = [ConstraintCall::Create, ConstraintCall::Drop];
+    const ALL: [ConstraintCall; 3] = [
+        ConstraintCall::Create,
+        ConstraintCall::Drop,
+        ConstraintCall::List,
+    ];
 
     /// The marked command's name, never sent: the graph hook replaces the
-    /// command with a `GRAPH.CONSTRAINT`. It names the bindings'
+    /// command with a `GRAPH.CONSTRAINT` or a `GRAPH.RO_QUERY`. It names the bindings'
     /// OpenTelemetry span, as an index call's does.
     fn marker(self) -> &'static str {
         match self {
             ConstraintCall::Create => "GRAPH.CREATE_CONSTRAINT",
             ConstraintCall::Drop => "GRAPH.DROP_CONSTRAINT",
+            ConstraintCall::List => "GRAPH.LIST_CONSTRAINTS",
         }
     }
 
@@ -886,13 +1117,34 @@ impl ConstraintCall {
         let tokens: Vec<&[u8]> = (2..cmd.args_iter().len())
             .filter_map(|i| cmd.arg_idx(i))
             .collect();
-        let constraint = parse_constraint(&tokens)?;
         let server = match self {
-            ConstraintCall::Create => constraint.create_cmd(graph)?,
-            ConstraintCall::Drop => constraint.drop_cmd(graph)?,
+            ConstraintCall::List if tokens.is_empty() => {
+                list_constraints_query_of(graph.to_vec())?.to_cmd()
+            }
+            ConstraintCall::List => {
+                return Err(argument_error(
+                    "a constraint listing takes only a graph name",
+                ));
+            }
+            ConstraintCall::Create => parse_constraint(&tokens)?.create_cmd(graph)?,
+            ConstraintCall::Drop => parse_constraint(&tokens)?.drop_cmd(graph)?,
         };
         cmd.replace_args(server);
         Ok(())
+    }
+
+    /// The bindings' listing form: `[GRAPH_REPLY_FORMAT_VERSION,
+    /// [constraint…]]`.
+    pub(crate) fn shape_listing(reply: GraphReply) -> GraphResult<Value> {
+        Ok(Value::Array(vec![
+            Value::Int(GRAPH_REPLY_FORMAT_VERSION),
+            Value::Array(
+                constraint_rows(reply)?
+                    .into_iter()
+                    .map(GraphConstraint::into_value)
+                    .collect(),
+            ),
+        ]))
     }
 
     /// What the bindings get for a create: its status word.
@@ -1886,5 +2138,296 @@ mod tests {
             ConstraintCall::shape_dropped(Value::Okay).unwrap(),
             Value::Okay
         );
+    }
+
+    #[test]
+    fn the_constraint_listing_is_a_read_only_query_of_fixed_columns() {
+        let query = list_constraints_query("social").unwrap();
+        assert_eq!(query.kind(), GraphQueryKind::RoQuery);
+        assert_eq!(
+            text(&query),
+            "CALL db.constraints() YIELD type, label, properties, entitytype, status \
+             RETURN type, label, properties, entitytype, status"
+        );
+        let err = list_constraints_query("g\0x").unwrap_err();
+        assert_client_error(err, "a graph name can't contain a NUL", "");
+    }
+
+    /// A `db.constraints()` row, as FalkorDB 6.4.1 sends it.
+    fn listed_row(kind: &str, label: &str, props: &[&str], entity: &str, status: &str) -> Value {
+        Value::Array(vec![s(kind), s(label), kinds(props), s(entity), s(status)])
+    }
+
+    fn constraint_listing(rows: Vec<Value>) -> GraphReply {
+        listing_with(&CONSTRAINT_COLUMNS, rows)
+    }
+
+    fn one_listed(row: Value) -> GraphConstraint {
+        list_constraints(constraint_listing(vec![row]))
+            .unwrap()
+            .remove(0)
+    }
+
+    #[test]
+    fn the_constraint_listing_reads_a_constraint_on_several_properties() {
+        let row = listed_row(
+            "UNIQUE",
+            "Person",
+            &["email", "tenant"],
+            "NODE",
+            "OPERATIONAL",
+        );
+        assert_eq!(
+            one_listed(row).constraint,
+            unique(node("Person"), &["email", "tenant"])
+        );
+    }
+
+    #[test]
+    fn the_constraint_listing_reads_a_relationship_type() {
+        let row = listed_row(
+            "MANDATORY",
+            "KNOWS",
+            &["since"],
+            "RELATIONSHIP",
+            "OPERATIONAL",
+        );
+        assert_eq!(
+            one_listed(row).constraint,
+            mandatory(edge("KNOWS"), &["since"])
+        );
+    }
+
+    #[test]
+    fn the_constraint_listing_reads_every_status_and_keeps_an_unknown_one() {
+        for (status, expected) in [
+            ("PENDING", ConstraintStatus::Pending),
+            ("UNDER CONSTRUCTION", ConstraintStatus::UnderConstruction),
+            ("OPERATIONAL", ConstraintStatus::Operational),
+            ("FAILED", ConstraintStatus::Failed),
+            (
+                "UNDER_CONSTRUCTION",
+                ConstraintStatus::Unknown("UNDER_CONSTRUCTION".into()),
+            ),
+            ("PAUSED", ConstraintStatus::Unknown("PAUSED".into())),
+        ] {
+            let row = listed_row("UNIQUE", "P", &["v"], "NODE", status);
+            assert_eq!(one_listed(row).status, expected, "{status}");
+        }
+    }
+
+    fn unsupported_constraint(
+        kind: &str,
+        entity_type: &str,
+        name: &str,
+        props: &[&str],
+    ) -> Constraint {
+        Constraint::Unsupported(UnsupportedConstraint {
+            kind: kind.into(),
+            entity_type: entity_type.into(),
+            name: name.into(),
+            properties: props.iter().map(|p| p.to_string()).collect(),
+        })
+    }
+
+    #[test]
+    fn a_constraint_of_an_unknown_kind_or_entity_type_is_listed_as_unsupported() {
+        let reply = constraint_listing(vec![
+            listed_row("EXISTS", "P", &["v"], "NODE", "OPERATIONAL"),
+            listed_row("UNIQUE", "H", &["w"], "HYPEREDGE", "OPERATIONAL"),
+        ]);
+        let listed: Vec<Constraint> = list_constraints(reply)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.constraint)
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                unsupported_constraint("EXISTS", "NODE", "P", &["v"]),
+                unsupported_constraint("UNIQUE", "HYPEREDGE", "H", &["w"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unsupported_constraint_is_refused_naming_only_its_kind() {
+        let other_kind = unsupported_constraint("EXISTS", "NODE", "Doc", &["text"]);
+        for err in [
+            other_kind.create_cmd(b"g").unwrap_err(),
+            other_kind.drop_cmd(b"g").unwrap_err(),
+        ] {
+            assert_client_error(
+                err.into(),
+                "a EXISTS constraint can't be created or dropped by this client yet",
+                "Doc",
+            );
+        }
+        let other_entity = unsupported_constraint("UNIQUE", "HYPEREDGE", "Doc", &["text"]);
+        let err = other_entity.drop_cmd(b"g").unwrap_err();
+        assert_client_error(
+            err.into(),
+            "a constraint on this entity type can't be created or dropped",
+            "Doc",
+        );
+    }
+
+    #[test]
+    fn a_listed_constraint_name_the_client_cannot_write_is_refused_on_drop() {
+        let row = listed_row("MANDATORY", "P", &["a", ""], "NODE", "OPERATIONAL");
+        let err = one_listed(row).constraint.drop_cmd(b"g").unwrap_err();
+        assert_client_error(
+            err.into(),
+            "property 2: property key: a name can't be empty",
+            "",
+        );
+    }
+
+    #[test]
+    fn a_listed_constraint_without_properties_or_with_one_twice_is_refused_on_drop() {
+        for (props, detail) in [
+            (&[][..], "a constraint needs at least one property"),
+            (&["a", "a"], "properties 1 and 2 are the same"),
+        ] {
+            let row = listed_row("MANDATORY", "P", props, "NODE", "OPERATIONAL");
+            let err = one_listed(row).constraint.drop_cmd(b"g").unwrap_err();
+            assert_client_error(err.into(), detail, "");
+        }
+    }
+
+    #[test]
+    fn a_listed_constraint_drops_as_is() {
+        let row = listed_row("MANDATORY", "KNOWS", &["since"], "RELATIONSHIP", "FAILED");
+        let listed = one_listed(row).constraint;
+        assert_eq!(
+            args(&listed.drop_cmd(b"g").unwrap()),
+            args(&mandatory(edge("KNOWS"), &["since"]).drop_cmd(b"g").unwrap())
+        );
+    }
+
+    #[test]
+    fn the_constraint_listing_fails_on_unexpected_columns() {
+        let err = list_constraints(listing_with(&["type"], vec![])).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TypeError, "{err}");
+        assert!(err.to_string().contains("unexpected columns"), "{err}");
+    }
+
+    #[test]
+    fn the_constraint_listing_fails_on_a_row_it_cannot_read_by_position() {
+        let replace = |i: usize, value: Value| {
+            let Value::Array(mut fields) =
+                listed_row("UNIQUE", "secret", &["secret"], "NODE", "OPERATIONAL")
+            else {
+                unreachable!()
+            };
+            fields[i] = value;
+            Value::Array(fields)
+        };
+        let int = || Value::Array(vec![Value::Int(3), Value::Int(1)]);
+        let cases = [
+            (replace(0, int()), "the kind is not a string"),
+            (replace(1, int()), "the label or type is not a string"),
+            (replace(2, s("secret")), "the properties are not a list"),
+            (replace(2, list(vec![int()])), "a property is not a string"),
+            (replace(3, int()), "the entity type is not a string"),
+            (replace(4, int()), "the status is not a string"),
+        ];
+        for (bad, detail) in cases {
+            let good = listed_row("UNIQUE", "P", &["v"], "NODE", "OPERATIONAL");
+            let err = list_constraints(constraint_listing(vec![good, bad])).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::TypeError, "{err}");
+            assert!(
+                err.to_string()
+                    .contains(&format!("constraint row 2: {detail}")),
+                "{err}"
+            );
+            assert!(!err.to_string().contains("secret"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_constraint_row_without_five_fields_is_refused() {
+        let row = vec![GraphValue::Null; 4];
+        assert_eq!(constraint_row(row), Err("expected 5 columns"));
+    }
+
+    fn constraint_entry(fields: [&str; 4], properties: &[&str]) -> Value {
+        let [kind, entity, name, status] = fields;
+        Value::Array(vec![
+            bulk(kind),
+            bulk(entity),
+            bulk(name),
+            Value::Array(properties.iter().map(|p| bulk(p)).collect()),
+            bulk(status),
+        ])
+    }
+
+    #[test]
+    fn the_bindings_constraint_listing_form_holds_the_version_and_each_constraint() {
+        let reply = constraint_listing(vec![
+            listed_row(
+                "UNIQUE",
+                "Person",
+                &["email", "tenant"],
+                "NODE",
+                "OPERATIONAL",
+            ),
+            listed_row("MANDATORY", "KNOWS", &["since"], "RELATIONSHIP", "FAILED"),
+        ]);
+        assert_eq!(
+            ConstraintCall::shape_listing(reply).unwrap(),
+            Value::Array(vec![
+                Value::Int(GRAPH_REPLY_FORMAT_VERSION),
+                Value::Array(vec![
+                    constraint_entry(
+                        ["UNIQUE", "NODE", "Person", "OPERATIONAL"],
+                        &["email", "tenant"]
+                    ),
+                    constraint_entry(["MANDATORY", "EDGE", "KNOWS", "FAILED"], &["since"]),
+                ]),
+            ])
+        );
+    }
+
+    #[test]
+    fn the_bindings_constraint_listing_form_writes_status_words_and_server_words() {
+        let reply = constraint_listing(vec![
+            listed_row("UNIQUE", "P", &["v"], "NODE", "UNDER CONSTRUCTION"),
+            listed_row("UNIQUE", "P", &["v"], "NODE", "PENDING"),
+            listed_row("EXISTS", "R", &["w"], "RELATIONSHIP", "PAUSED"),
+            listed_row("UNIQUE", "H", &["w"], "HYPEREDGE", "OPERATIONAL"),
+        ]);
+        let Value::Array(parts) = ConstraintCall::shape_listing(reply).unwrap() else {
+            panic!("a listing");
+        };
+        assert_eq!(
+            parts[1],
+            Value::Array(vec![
+                constraint_entry(["UNIQUE", "NODE", "P", "UNDER_CONSTRUCTION"], &["v"]),
+                constraint_entry(["UNIQUE", "NODE", "P", "PENDING"], &["v"]),
+                constraint_entry(["EXISTS", "EDGE", "R", "UNKNOWN"], &["w"]),
+                constraint_entry(["UNIQUE", "HYPEREDGE", "H", "OPERATIONAL"], &["w"]),
+            ])
+        );
+    }
+
+    #[test]
+    fn the_bindings_constraint_list_token_builds_the_rust_paths_query() {
+        let mut cmd = marked_constraint(ConstraintCall::List, &[b"g"]);
+        assert_eq!(ConstraintCall::of(&cmd), Some(ConstraintCall::List));
+        ConstraintCall::List.prepare(&mut cmd, None).unwrap();
+        assert_eq!(
+            args(&cmd),
+            args(&list_constraints_query("g").unwrap().to_cmd())
+        );
+        assert!(cmd.is_typed_graph_call(), "mark kept");
+    }
+
+    #[test]
+    fn the_bindings_constraint_listing_takes_only_a_graph_name() {
+        let mut cmd = marked_constraint(ConstraintCall::List, &[b"g", b"secret"]);
+        let err = RedisError::from(ConstraintCall::List.prepare(&mut cmd, None).unwrap_err());
+        assert_client_error(err, "takes only a graph name", "secret");
+        assert_eq!(args(&cmd).len(), 3, "left as given");
     }
 }
