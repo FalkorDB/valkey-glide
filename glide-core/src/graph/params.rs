@@ -94,8 +94,26 @@ impl GraphParams {
     /// double, or a list or map nested more than 100 levels. The error gives
     /// the parameter's position, never its name or value.
     pub fn new(params: Vec<(String, GraphParam)>) -> RedisResult<Self> {
-        check(&params)?;
+        if let Err(err) = check(&params) {
+            drop_iteratively(params);
+            return Err(err.into());
+        }
         Ok(GraphParams(params))
+    }
+}
+
+/// Frees refused parameters with a loop. Dropping them as usual takes a call
+/// per level, so a value nested deeper than the thread's stack allows (which
+/// `check` refuses past 100 levels) would overflow it while being freed.
+/// Accepted parameters are at most 100 levels deep and drop as usual.
+fn drop_iteratively<S>(params: Vec<(S, GraphParam<S>)>) {
+    let mut pending: Vec<GraphParam<S>> = params.into_iter().map(|(_, value)| value).collect();
+    while let Some(value) = pending.pop() {
+        match value {
+            GraphParam::List(items) => pending.extend(items),
+            GraphParam::Map(entries) => pending.extend(entries.into_iter().map(|(_, value)| value)),
+            _ => {}
+        }
     }
 }
 
@@ -592,6 +610,23 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ClientError, "{err}");
         err.to_string()
+    }
+
+    #[test]
+    fn a_refused_value_nested_far_too_deep_is_freed_without_overflowing_the_stack() {
+        // Dropped as usual, 100,000 levels take a call each and overflow a
+        // 64 KiB stack, aborting the process.
+        let refused = std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(|| {
+                let deep =
+                    (0..100_000).fold(GraphParam::Null, |inner, _| GraphParam::List(vec![inner]));
+                GraphParams::new(vec![("p".into(), deep)]).is_err()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(refused);
     }
 
     fn nested(depth: usize) -> GraphParam {
