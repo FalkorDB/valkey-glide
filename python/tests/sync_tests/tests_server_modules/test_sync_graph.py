@@ -557,6 +557,28 @@ class TestSyncGraph:
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    @pytest.mark.parametrize(
+        "kind, entity_type, message",
+        [
+            ("EXISTS", "NODE", "constraints of kind EXISTS can't be created or dropped by this client yet"),
+            ("UNIQUE", "HYPEREDGE", "a constraint on this entity type can't be created or dropped by this client yet"),
+        ],
+        ids=["kind", "entity_type"],
+    )  # fmt: skip
+    def test_sync_graph_a_listed_unsupported_constraint_is_refused_as_on_the_rust_path(
+        self, glide_sync_client: TGlideClient, kind, entity_type, message
+    ):
+        # FalkorDB 6.4 lists no such constraint; this is the shape the
+        # listing gives one, which glide-core refuses before sending.
+        require_graph_module(glide_sync_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        listed = glide_graph.UnsupportedConstraint(kind, entity_type, "Doc", ["text"])
+        with pytest.raises(RequestError, match=message) as info:
+            glide_graph.drop_constraint(glide_sync_client, graph, listed)
+        assert "Doc" not in str(info.value)
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
     def test_sync_graph_constraint_listing_of_a_missing_graph_fails_and_creates_nothing(
         self, glide_sync_client: TGlideClient
     ):
