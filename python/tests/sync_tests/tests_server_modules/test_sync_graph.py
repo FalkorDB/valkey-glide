@@ -10,6 +10,7 @@ the ones `utils/start-falkordb-docker.sh` starts do:
 """
 
 import os
+import time
 
 import pytest
 from glide_shared.config import ProtocolVersion
@@ -31,6 +32,20 @@ def require_graph_module(client: TGlideClient) -> None:
         "GRAPH_STANDALONE_ENDPOINTS"
     ), "the FalkorDB servers don't load the graph module"
     pytest.skip("the server doesn't load the FalkorDB graph module")
+
+
+def settled_indices(client: TGlideClient, graph: str) -> list:
+    """The index listing once no index is under construction: FalkorDB builds
+    an index after the create returns, even on an empty graph. Gives up after
+    about 2 s."""
+    for _ in range(100):
+        listed = glide_graph.list_indices(client, graph)
+        if all(
+            i.status.state != glide_graph.IndexState.UNDER_CONSTRUCTION for i in listed
+        ):
+            return listed
+        time.sleep(0.02)
+    raise AssertionError("indexes still building after 2 s")
 
 
 # Quotes, a backslash, a NUL and Cypher-looking text: sent as data, not query text.
@@ -340,8 +355,8 @@ class TestSyncGraph:
         on_edge = glide_graph.RangeIndex(glide_graph.edge("KNOWS"), ["since"])
         assert glide_graph.create_index(glide_sync_client, graph, on_node) == "OK"
         assert glide_graph.create_index(glide_sync_client, graph, on_edge) == "OK"
-        listed = glide_graph.list_indices(glide_sync_client, graph)
-        # An index on an empty graph is built at once.
+        listed = settled_indices(glide_sync_client, graph)
+        # Built once FalkorDB finishes, which can be after the create returns.
         operational = glide_graph.IndexStatus(
             glide_graph.IndexState.OPERATIONAL, None, None
         )
