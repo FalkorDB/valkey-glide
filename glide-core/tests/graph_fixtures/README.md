@@ -38,7 +38,7 @@ which the case decodes with.
 - `name`, `command` (`GRAPH.QUERY` or `GRAPH.RO_QUERY`) and `query`.
 - `server_reply`: the compact reply, captured under RESP2 (plain values from
   FalkorDB 6.2.1, entities from 6.4.0).
-  FalkorDB 6.4.0, the version CI runs, sends the same, and so does RESP3,
+  FalkorDB 6.4.1, the version CI runs, sends the same, and so does RESP3,
   except the schema element, which it sends as a map; the server test checks
   both protocols against the running server.
 - `tagged`: what glide-core returns the bindings for that reply.
