@@ -550,6 +550,72 @@ impl GraphStatistics {
     }
 }
 
+/// A snapshot of a client's graph schema cache, from
+/// [`GlideClient::graph_schema_cache_metrics`](crate::GlideClient::graph_schema_cache_metrics).
+///
+/// Typed graph queries send the hash of the label, relationship type and
+/// property key names the client holds for the graph, and the server sends the
+/// names only when they changed. The counts are totals since the client was
+/// created, shared by its clones; each is read on its own, so a snapshot taken
+/// while queries run may mix counts from slightly different moments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphSchemaCacheMetrics {
+    hits: u64,
+    misses: u64,
+    replacements: u64,
+    evictions: u64,
+    entries: u64,
+}
+
+impl GraphSchemaCacheMetrics {
+    pub(crate) fn from_core(core: glide_core::graph::GraphSchemaCacheMetrics) -> Self {
+        GraphSchemaCacheMetrics {
+            hits: core.hits(),
+            misses: core.misses(),
+            replacements: core.replacements(),
+            evictions: core.evictions(),
+            entries: core.entries(),
+        }
+    }
+
+    /// Replies decoded with the names the client already held: the server
+    /// sent only the hash the query sent.
+    pub fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    /// Replies that brought the names, because the client held none for the
+    /// graph or held stale ones. A graph without any names answers with a
+    /// hash of 0; while the client holds no names for it, every query to it
+    /// is a miss.
+    ///
+    /// A reply holding a server error counts as neither a hit nor a miss (the
+    /// connection fails it first), nor does one whose schema element can't be
+    /// read, such as a hash alone that differs from the one sent. A reply that
+    /// fails only because this client can't decode a row still counts.
+    pub fn misses(&self) -> u64 {
+        self.misses
+    }
+
+    /// Misses that replaced the names held for their graph.
+    pub fn replacements(&self) -> u64 {
+        self.replacements
+    }
+
+    /// Graph names dropped because the cache was full, each with its names in
+    /// every database. See
+    /// [`graph_schema_cache_size`](crate::GlideClientConfiguration::graph_schema_cache_size()).
+    pub fn evictions(&self) -> u64 {
+        self.evictions
+    }
+
+    /// The graphs whose names the client holds now; a graph name used in
+    /// several databases counts once.
+    pub fn entries(&self) -> u64 {
+        self.entries
+    }
+}
+
 /// A decoded query result: column names, rows and statistics.
 ///
 /// Iterate it with `for row in &result`, and read a cell with [`GraphRow::get`].

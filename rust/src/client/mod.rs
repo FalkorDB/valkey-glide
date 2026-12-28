@@ -594,6 +594,39 @@ macro_rules! impl_graph_dispatch {
 impl_graph_dispatch!(GlideClient);
 impl_graph_dispatch!(GlideClusterClient);
 
+macro_rules! impl_graph_schema_cache_metrics {
+    ($ty:ty) => {
+        impl $ty {
+            /// How this client's typed graph queries used its graph schema
+            /// cache, and how many graphs it holds now. Read locally, without
+            /// a request; every client has the cache, so it never fails.
+            /// Set the cache's size with `graph_schema_cache_size` on the
+            /// configuration.
+            ///
+            /// ```rust,no_run
+            /// use glide::commands::graph::{GraphCommands, GraphQueryOptions};
+            /// # async fn demo(client: glide::GlideClient) -> glide::ValkeyResult<()> {
+            /// client
+            ///     .graph_ro_query("social", "MATCH (p:Person) RETURN p", GraphQueryOptions::default())
+            ///     .await?;
+            /// let metrics = client.graph_schema_cache_metrics();
+            /// println!("{} hits, {} misses", metrics.hits(), metrics.misses());
+            /// # Ok(()) }
+            /// ```
+            pub fn graph_schema_cache_metrics(
+                &self,
+            ) -> crate::commands::graph::GraphSchemaCacheMetrics {
+                crate::commands::graph::GraphSchemaCacheMetrics::from_core(
+                    self.inner.graph_schema_cache_metrics(),
+                )
+            }
+        }
+    };
+}
+
+impl_graph_schema_cache_metrics!(GlideClient);
+impl_graph_schema_cache_metrics!(GlideClusterClient);
+
 // ---- Script dispatch --------------------------------------------------------
 
 macro_rules! impl_script_invoke {
@@ -774,5 +807,47 @@ mod cluster_scan_cursor_tests {
 
         drop(cursor);
         assert!(get_cluster_scan_cursor(id).is_err());
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod graph_schema_cache_tests {
+    use super::*;
+    use crate::commands::graph::GraphSchemaCacheMetrics;
+
+    /// A port nothing listens on: lazy clients are built without connecting.
+    pub(crate) fn dead_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("bind an ephemeral port")
+            .port()
+    }
+
+    pub(crate) fn counts(m: GraphSchemaCacheMetrics) -> (u64, u64, u64, u64, u64) {
+        (
+            m.hits(),
+            m.misses(),
+            m.replacements(),
+            m.evictions(),
+            m.entries(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_new_standalone_client_has_an_empty_schema_cache() {
+        let config =
+            GlideClientConfiguration::with_address("127.0.0.1", dead_port()).lazy_connect(true);
+        let client = GlideClient::connect(config).await.expect("a lazy client");
+        assert_eq!(counts(client.graph_schema_cache_metrics()), (0, 0, 0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_new_cluster_client_has_an_empty_schema_cache() {
+        let config = GlideClusterClientConfiguration::with_address("127.0.0.1", dead_port())
+            .lazy_connect(true);
+        let client = GlideClusterClient::connect(config)
+            .await
+            .expect("a lazy client");
+        assert_eq!(counts(client.graph_schema_cache_metrics()), (0, 0, 0, 0, 0));
     }
 }

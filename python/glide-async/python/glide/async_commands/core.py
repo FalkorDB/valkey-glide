@@ -35,7 +35,11 @@ from glide_shared.commands.core_options import (
     _build_hsetex_args,
     _build_sort_args,
 )
-from glide_shared.commands.server_modules.graph import _GraphRequest
+from glide_shared.commands.server_modules.graph import (
+    GraphSchemaCacheMetrics,
+    _graph_schema_cache_metrics,
+    _GraphRequest,
+)
 from glide_shared.commands.sorted_set import (
     AggregationType,
     GeoSearchByBox,
@@ -288,6 +292,44 @@ class CoreCommands(Protocol):
             Cache expirations: 250
         """
         return cast(int, self._get_cache_metrics(CacheMetricsType.Expirations))
+
+    def get_graph_schema_cache_metrics(self) -> GraphSchemaCacheMetrics:
+        """
+        Get how this client's typed graph queries used its graph schema cache, and how many
+        graphs it holds now. Read locally, without a request; every client has the cache.
+
+        Typed graph queries send the hash of the label, relationship type and property key
+        names the client holds for the graph, and the server sends the names only when they
+        changed. Set the cache's size with ``graph_schema_cache_size`` on the configuration.
+
+        Returns:
+            GraphSchemaCacheMetrics: The counts since the client was created:
+
+            - ``hits``: replies decoded with the names the client already held.
+            - ``misses``: replies that brought the names. A graph without any names answers with
+              a hash of 0; while the client holds no names for it, every query to it is a miss.
+              A reply holding a server error counts as neither a hit nor a miss (the connection
+              fails it first), nor does one whose schema element can't be read, such as a hash
+              alone that differs from the one sent. A reply that fails only because this client
+              can't decode a row still counts.
+            - ``replacements``: misses that replaced the names held for their graph.
+            - ``evictions``: graph names dropped because the cache was full, each with its
+              names in every database.
+            - ``entries``: the graphs whose names the client holds now.
+
+        Raises:
+            ClosingError: If the client is closed.
+
+        Example:
+            >>> await glide_graph.query(client, "social", "CREATE (:Person)")
+            >>> await glide_graph.ro_query(client, "social", "MATCH (p:Person) RETURN p")
+            >>> metrics = client.get_graph_schema_cache_metrics()
+            >>> print(f"{metrics.hits} hits, {metrics.misses} misses")
+            1 hits, 1 misses
+        """
+        return _graph_schema_cache_metrics(
+            self._get_cache_metrics(CacheMetricsType.GraphSchemaCache)
+        )
 
     async def set(
         self,

@@ -563,6 +563,10 @@ enum CacheMetricsType {
     Evictions = 3;
     Expirations = 4;
     TotalLookups = 5;
+    // The graph schema cache's counts as one map of hits, misses,
+    // replacements, evictions and entries to integers; available on every
+    // client.
+    GraphSchemaCache = 6;
 }
 
 message CommandRequest {
