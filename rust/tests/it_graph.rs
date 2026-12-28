@@ -562,18 +562,42 @@ fn indexes(listed: &[GraphIndex]) -> Vec<&Index> {
     listed.iter().map(|l| &l.index).collect()
 }
 
+/// Lists until no entry is still `building`: FalkorDB builds an index after
+/// the create returns, even on an empty graph. Gives up after about 2 s.
+async fn settled<T, Fut>(
+    mut list: impl FnMut() -> Fut,
+    building: impl Fn(&T) -> bool,
+) -> glide::ValkeyResult<Vec<T>>
+where
+    Fut: std::future::Future<Output = glide::ValkeyResult<Vec<T>>>,
+{
+    for _ in 0..100 {
+        let listed = list().await?;
+        if !listed.iter().any(&building) {
+            return Ok(listed);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("still building after 2 s");
+}
+
+/// An index FalkorDB is still building.
+fn index_building(listed: &GraphIndex) -> bool {
+    matches!(listed.status, IndexStatus::UnderConstruction { .. })
+}
+
 graph_test!(graph_create_index_then_list_shows_it, client, {
     let graph = graph_name("index-create");
     // A runtime name that needs quoting, and a property after another.
     let label = Label::new(String::from("Ünï Label")).unwrap();
     let index = Index::range(Entity::node(label), props!["name", "age"]);
     let created = client.graph_create_index(&graph, &index).await;
-    let listed = client.graph_list_indices(&graph).await;
+    let listed = settled(|| client.graph_list_indices(&graph), index_building).await;
     delete(&client, &graph).await;
     created.unwrap();
     let listed = listed.unwrap();
     assert_eq!(indexes(&listed), [&Index::from(index)]);
-    // An index on an empty graph is built at once.
+    // Built once FalkorDB finishes, which can be after the create returns.
     assert_eq!(listed[0].status, IndexStatus::Operational);
     assert!(matches!(listed[0].info, GraphValue::Map(_)), "{listed:?}");
 });
