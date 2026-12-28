@@ -842,14 +842,29 @@ impl Constraint {
 
 fn unsupported_constraint(constraint: &UnsupportedConstraint) -> GraphError {
     let detail = if [UNIQUE, MANDATORY].contains(&constraint.kind.as_str()) {
-        "a constraint on this entity type can't be created or dropped by this client yet".into()
+        UNSUPPORTED_CONSTRAINT_ENTITY.into()
     } else {
-        format!(
-            "constraints of kind {} can't be created or dropped by this client yet",
-            constraint.kind
-        )
+        unsupported_constraint_kind(&constraint.kind)
     };
     argument_error(detail)
+}
+
+/// Why a constraint on an entity type this client doesn't know is refused,
+/// on the Rust path and the bindings' alike.
+const UNSUPPORTED_CONSTRAINT_ENTITY: &str =
+    "a constraint on this entity type can't be created or dropped by this client yet";
+
+/// Why a constraint of a kind this client doesn't know is refused, on the
+/// Rust path and the bindings' alike.
+fn unsupported_constraint_kind(kind: &str) -> String {
+    format!("constraints of kind {kind} can't be created or dropped by this client yet")
+}
+
+/// Whether `token` reads as one of FalkorDB's kind or entity-type words, as
+/// a listing keeps them: uppercase ASCII letters and `_`. Only such a word
+/// is quoted back in an error.
+fn is_server_word(token: &[u8]) -> bool {
+    !token.is_empty() && token.iter().all(|b| b.is_ascii_uppercase() || *b == b'_')
 }
 
 /// A listed constraint and its status.
@@ -1164,7 +1179,11 @@ fn bulk(s: &str) -> Value {
 }
 
 /// Parses `UNIQUE|MANDATORY NODE|EDGE <name> <property>…`, the tokens after
-/// the graph name, as [`parse_index`] parses an index's.
+/// the graph name, as [`parse_index`] parses an index's. A listed
+/// [`Constraint::Unsupported`] comes back in the server's words, and is
+/// refused as on the Rust path. Only the kind and entity-type tokens, which
+/// come before the name, are ever quoted, and only when they read as a
+/// server word.
 fn parse_constraint(tokens: &[&[u8]]) -> GraphResult<Constraint> {
     let kind = tokens.first().copied().unwrap_or_default();
     let unique = match kind {
@@ -1172,14 +1191,23 @@ fn parse_constraint(tokens: &[&[u8]]) -> GraphResult<Constraint> {
         b"MANDATORY" => false,
         _ => {
             let known = |k: &str| k.as_bytes().eq_ignore_ascii_case(kind);
-            let detail = if known(UNIQUE) || known(MANDATORY) {
-                "constraint kinds are uppercase"
-            } else {
-                "unknown constraint kind"
-            };
-            return Err(at(0, detail));
+            if known(UNIQUE) || known(MANDATORY) {
+                return Err(at(0, "constraint kinds are uppercase"));
+            }
+            if is_server_word(kind) {
+                // Uppercase ASCII, so the conversion loses nothing.
+                let kind = String::from_utf8_lossy(kind);
+                return Err(at(0, &unsupported_constraint_kind(&kind)));
+            }
+            return Err(at(0, "unknown constraint kind"));
         }
     };
+    if let Some(entity) = tokens.get(1).copied()
+        && is_server_word(entity)
+        && ![&b"NODE"[..], b"EDGE", b"RELATIONSHIP"].contains(&entity)
+    {
+        return Err(at(1, UNSUPPORTED_CONSTRAINT_ENTITY));
+    }
     let (on, properties) = parse_entity_tokens(tokens)?;
     let covered = EntityConstraint::checked(on, properties)?;
     Ok(if unique {
@@ -2270,6 +2298,89 @@ mod tests {
             "a constraint on this entity type can't be created or dropped",
             "Doc",
         );
+    }
+
+    /// A listed constraint's drop tokens, as a binding sends them back: the
+    /// first four fields of its bindings form, the properties flattened.
+    fn bindings_drop_tokens(listed: GraphConstraint) -> Vec<Vec<u8>> {
+        let Value::Array(fields) = listed.into_value() else {
+            panic!("the bindings form is an array");
+        };
+        let mut tokens = Vec::new();
+        for field in fields.into_iter().take(4) {
+            match field {
+                Value::BulkString(b) => tokens.push(b.to_vec()),
+                Value::Array(props) => tokens.extend(props.into_iter().map(|p| match p {
+                    Value::BulkString(b) => b.to_vec(),
+                    other => panic!("{other:?}"),
+                })),
+                other => panic!("{other:?}"),
+            }
+        }
+        tokens
+    }
+
+    #[test]
+    fn the_bindings_drop_of_a_listed_unsupported_constraint_reads_as_the_rust_paths() {
+        let reply = constraint_listing(vec![
+            listed_row("EXISTS", "Doc", &["text"], "NODE", "OPERATIONAL"),
+            listed_row("NOT_NULL", "Doc", &["text"], "RELATIONSHIP", "FAILED"),
+            listed_row("EXISTS", "Doc", &["text"], "HYPEREDGE", "OPERATIONAL"),
+            listed_row("UNIQUE", "Doc", &["text"], "HYPEREDGE", "OPERATIONAL"),
+            listed_row("MANDATORY", "Doc", &["text"], "PATH", "OPERATIONAL"),
+        ]);
+        let listed = list_constraints(reply).unwrap();
+        assert_eq!(listed.len(), 5);
+        for listed in listed {
+            assert!(matches!(listed.constraint, Constraint::Unsupported(_)));
+            let GraphError::Invalid(rust) = listed.constraint.drop_cmd(b"g").unwrap_err() else {
+                panic!("the Rust path refuses it as an argument error");
+            };
+            let mut tokens = vec![b"g".to_vec()];
+            tokens.extend(bindings_drop_tokens(listed));
+            let tokens: Vec<&[u8]> = tokens.iter().map(Vec::as_slice).collect();
+            let mut cmd = marked_constraint(ConstraintCall::Drop, &tokens);
+            let err = ConstraintCall::Drop.prepare(&mut cmd, None).unwrap_err();
+            let position = if rust.starts_with("constraints of kind") {
+                "argument 2: "
+            } else {
+                "argument 3: "
+            };
+            assert_client_error(err.into(), &format!("{position}{rust}"), "Doc");
+        }
+    }
+
+    #[test]
+    fn the_bindings_constraint_kind_or_entity_type_is_quoted_only_as_a_server_word() {
+        let cases: [(&[u8], &[u8], &str); 8] = [
+            (b"Exists", b"NODE", "argument 2: unknown constraint kind"),
+            (b"EXISTS1", b"NODE", "argument 2: unknown constraint kind"),
+            (b"EX ISTS", b"NODE", "argument 2: unknown constraint kind"),
+            (
+                b"EXISTS\xff",
+                b"NODE",
+                "argument 2: unknown constraint kind",
+            ),
+            (b"UNIQUE", b"Hyperedge", "argument 3: expected NODE or EDGE"),
+            (
+                b"UNIQUE",
+                b"HYPER-EDGE",
+                "argument 3: expected NODE or EDGE",
+            ),
+            (b"UNIQUE", b"node", "argument 3: expected NODE or EDGE"),
+            (b"MANDATORY", b"", "argument 3: expected NODE or EDGE"),
+        ];
+        for (kind, entity, detail) in cases {
+            let mut cmd =
+                marked_constraint(ConstraintCall::Drop, &[b"g", kind, entity, b"L", b"p"]);
+            let err = RedisError::from(ConstraintCall::Drop.prepare(&mut cmd, None).unwrap_err());
+            let quoted = if detail.starts_with("argument 2") {
+                kind
+            } else {
+                entity
+            };
+            assert_client_error(err, detail, &String::from_utf8_lossy(quoted));
+        }
     }
 
     #[test]
