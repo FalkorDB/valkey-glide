@@ -189,6 +189,10 @@ message ConnectionRequest {
     bool search_coordinator = 37;
     // Connect in the background; commands fail at once until connected.
     bool connect_in_background = 38;
+    // How many graphs the typed graph commands keep names for; a graph name
+    // used in several databases counts once; 0 fails client creation.
+    // Unset: 256.
+    optional uint32 graph_schema_cache_size = 39;
 }
 
 // Configuration for automatic reloading of the mTLS client certificate and key

@@ -36,6 +36,7 @@
 //! a megabyte.
 
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use lru::LruCache;
@@ -44,8 +45,9 @@ use redis::Value;
 use super::decode::{expected, is_text, text};
 use super::error::{GraphError, GraphResult};
 
-/// How many graph names a client keeps names for; the least recently used is
-/// dropped beyond that. One graph name used in several databases counts once.
+/// How many graph names a client keeps names for by default (the client option
+/// `graph_schema_cache_size` sets another); the least recently used is dropped
+/// beyond that. One graph name used in several databases counts once.
 pub(crate) const SCHEMA_CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 
 /// A graph's names, as one reply's schema element gave them. An ID is an
@@ -123,6 +125,19 @@ impl SchemaNames {
             property_keys: own(property_keys),
         }
     }
+}
+
+/// How a reply's schema element counts for the cache, from [`resolve_names`].
+#[derive(Debug)]
+pub(crate) enum SchemaOutcome {
+    /// The element held only the hash the query sent: the reply decodes with
+    /// the names the query took from the cache.
+    Hit,
+    /// The reply's names didn't come from the cache: it carried names, or a
+    /// hash of 0 for a graph without names. `store` is what to offer the
+    /// cache: the names the reply carried; no names when a hash of 0 answers
+    /// a stale entry the query sent; nothing when it sent none.
+    Miss { store: Option<Arc<SchemaNames>> },
 }
 
 /// A reply's schema element.
@@ -211,28 +226,31 @@ pub(crate) fn take_schema_element(parts: &mut Vec<Value>) -> GraphResult<Option<
 
 /// The names a reply decodes with, from its schema element and the entry
 /// the query captured when it was sent (`sent`, whose hash it sent; none
-/// means it sent 0). The second value is the names to store in the cache:
-/// the ones the reply carried, or none for a graph that has no names any
-/// more.
+/// means it sent 0), and how the element counts for the cache.
 ///
-/// A hash alone is the sent entry's when it equals the sent hash, and no
-/// names when it is 0. Any other hash alone is an error: the server says
-/// the client's names are stale but didn't send new ones.
+/// Names in the reply are a miss, stored. A hash alone that equals the sent
+/// hash is a hit: the sent entry's names. A hash of 0 alone otherwise means
+/// the graph has no names: a miss, which replaces a stale entry sent so the
+/// next query sends 0 rather than the stale hash. Any other hash alone is an
+/// error: the server says the client's names are stale but didn't send new
+/// ones.
 pub(crate) fn resolve_names(
     element: ReplySchema,
     sent: Option<&Arc<SchemaNames>>,
-) -> GraphResult<(Arc<SchemaNames>, Option<Arc<SchemaNames>>)> {
+) -> GraphResult<(Arc<SchemaNames>, SchemaOutcome)> {
     match element {
         ReplySchema::Names(names) => {
             let names = Arc::new(names);
-            Ok((names.clone(), Some(names)))
+            let store = Some(names.clone());
+            Ok((names, SchemaOutcome::Miss { store }))
         }
         ReplySchema::Hash(hash) => match sent {
-            Some(sent) if sent.hash == hash => Ok((sent.clone(), None)),
-            // Replaces an entry the graph no longer matches, so the next
-            // query sends 0 rather than the stale hash.
-            Some(_) if hash == 0 => Ok((EMPTY.clone(), Some(EMPTY.clone()))),
-            None if hash == 0 => Ok((EMPTY.clone(), None)),
+            Some(sent) if sent.hash == hash => Ok((sent.clone(), SchemaOutcome::Hit)),
+            Some(_) if hash == 0 => {
+                let store = Some(EMPTY.clone());
+                Ok((EMPTY.clone(), SchemaOutcome::Miss { store }))
+            }
+            None if hash == 0 => Ok((EMPTY.clone(), SchemaOutcome::Miss { store: None })),
             _ => Err(schema_error(
                 "the server's hash differs from the one sent, without names".to_string(),
             )),
@@ -261,14 +279,124 @@ fn names(value: Value) -> GraphResult<Vec<String>> {
 }
 
 /// Each graph's names, as the latest reply that carried them gave them,
-/// for up to [`SCHEMA_CACHE_CAPACITY`] graph names, keyed by the graph's
-/// name and the database the client had selected when it sent the query.
-/// Shared by every clone of a client. Entries are immutable snapshots: a
-/// query holds the one it read.
+/// for up to a capacity of graph names ([`SCHEMA_CACHE_CAPACITY`] by
+/// default), keyed by the graph's name and the database the client had
+/// selected when it sent the query. Shared by every clone of a client.
+/// Entries are immutable snapshots: a query holds the one it read.
+///
+/// The map grows as graphs arrive rather than being sized for the capacity
+/// up front, so a large capacity costs nothing until it is used.
+///
+/// The counters are atomics, so counting adds one relaxed atomic increment
+/// per query and nothing new under the lock: the only lock a hit takes is
+/// the lookup every query already does before it is sent. Replacements and
+/// evictions are counted while the lock is held anyway. The counts are
+/// independent and read with `Relaxed` ordering, so a snapshot taken while
+/// queries run may mix counts from slightly different moments. See
+/// [`GraphSchemaCacheMetrics`] for what each counts.
 pub(crate) struct SchemaCache {
     /// By graph name (looked up by a borrowed name), then by database: one
-    /// entry, nearly always.
+    /// entry, nearly always. Unbounded; [`Self::offer`] keeps it within
+    /// `capacity`.
     inner: Mutex<Lru>,
+    /// How many graph names it holds at most.
+    capacity: NonZeroUsize,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    replacements: AtomicU64,
+    evictions: AtomicU64,
+}
+
+/// A snapshot of a client's graph schema cache: how its typed graph queries
+/// used the cache of label, relationship type and property key names, and
+/// how many graphs it holds. [`Self::to_value`] gives the map the bindings
+/// read, keyed by [`Self::KEYS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GraphSchemaCacheMetrics {
+    hits: u64,
+    misses: u64,
+    replacements: u64,
+    evictions: u64,
+    entries: u64,
+}
+
+impl GraphSchemaCacheMetrics {
+    /// The key of [`Self::hits`] in [`Self::to_value`].
+    pub const HITS: &'static str = "hits";
+    /// The key of [`Self::misses`] in [`Self::to_value`].
+    pub const MISSES: &'static str = "misses";
+    /// The key of [`Self::replacements`] in [`Self::to_value`].
+    pub const REPLACEMENTS: &'static str = "replacements";
+    /// The key of [`Self::evictions`] in [`Self::to_value`].
+    pub const EVICTIONS: &'static str = "evictions";
+    /// The key of [`Self::entries`] in [`Self::to_value`].
+    pub const ENTRIES: &'static str = "entries";
+    /// Every key of [`Self::to_value`], in its order.
+    pub const KEYS: [&'static str; 5] = [
+        Self::HITS,
+        Self::MISSES,
+        Self::REPLACEMENTS,
+        Self::EVICTIONS,
+        Self::ENTRIES,
+    ];
+
+    /// Replies whose schema element held only the hash the query sent: the
+    /// reply decoded with the names the query took from the cache.
+    pub fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    /// Replies whose names didn't come from the cache: the schema element
+    /// carried names (nothing was cached for the graph in that database, or
+    /// the cached hash was stale), or a hash of 0 for a graph without names
+    /// when the query sent no hash or a stale one.
+    ///
+    /// A reply holding a server error fails the call before it is decoded,
+    /// so it counts as neither. Nor does a reply whose schema element fails to
+    /// read or resolve, such as a hash alone that differs from the one sent.
+    /// A graph without names that this client never cached is a miss on every
+    /// query, since there is nothing to store.
+    pub fn misses(&self) -> u64 {
+        self.misses
+    }
+
+    /// Misses that replaced the names held for their graph and database,
+    /// a hash of 0 for a graph whose names are gone included. A reply whose
+    /// names match the entry, or that crossed a newer reply, replaces nothing.
+    pub fn replacements(&self) -> u64 {
+        self.replacements
+    }
+
+    /// Graph names dropped because the cache was full, each with its names in
+    /// every database.
+    pub fn evictions(&self) -> u64 {
+        self.evictions
+    }
+
+    /// The graph names held now, the capacity's unit; a graph name used in
+    /// several databases counts once.
+    pub fn entries(&self) -> u64 {
+        self.entries
+    }
+
+    /// A map of [`Self::KEYS`] to their counts, as the bindings read it.
+    pub fn to_value(self) -> Value {
+        // Saturates rather than wrapping to a negative count; u64 counts
+        // don't reach i64::MAX in practice.
+        let count = |name: &str, n: u64| {
+            (
+                Value::SimpleString(name.to_string()),
+                Value::Int(i64::try_from(n).unwrap_or(i64::MAX)),
+            )
+        };
+        Value::Map(vec![
+            count(Self::HITS, self.hits),
+            count(Self::MISSES, self.misses),
+            count(Self::REPLACEMENTS, self.replacements),
+            count(Self::EVICTIONS, self.evictions),
+            count(Self::ENTRIES, self.entries),
+        ])
+    }
 }
 
 /// Graph name to its entries by database.
@@ -279,6 +407,7 @@ impl std::fmt::Debug for SchemaCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SchemaCache")
             .field("graphs", &self.lock().len())
+            .field("capacity", &self.capacity)
             .finish()
     }
 }
@@ -292,7 +421,48 @@ impl Default for SchemaCache {
 impl SchemaCache {
     pub(crate) fn with_capacity(capacity: NonZeroUsize) -> Self {
         SchemaCache {
-            inner: Mutex::new(LruCache::new(capacity)),
+            // Not `LruCache::new(capacity)`, which sizes its table for the
+            // whole capacity at once: a client given a large size would
+            // allocate it all, or abort, at creation.
+            inner: Mutex::new(LruCache::unbounded()),
+            capacity,
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            replacements: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+        }
+    }
+
+    /// Counts a reply's schema element as a hit or a miss and offers the
+    /// names a miss stores, if any (see [`Self::offer`]).
+    pub(crate) fn record(
+        &self,
+        database: u32,
+        graph: &[u8],
+        sent_hash: i64,
+        outcome: SchemaOutcome,
+    ) {
+        match outcome {
+            SchemaOutcome::Hit => {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+            }
+            SchemaOutcome::Miss { store } => {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                if let Some(names) = store {
+                    self.offer(database, graph, sent_hash, names);
+                }
+            }
+        }
+    }
+
+    /// The counts so far and the graph names held now.
+    pub(crate) fn metrics(&self) -> GraphSchemaCacheMetrics {
+        GraphSchemaCacheMetrics {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            replacements: self.replacements.load(Ordering::Relaxed),
+            evictions: self.evictions.load(Ordering::Relaxed),
+            entries: self.lock().len() as u64,
         }
     }
 
@@ -330,14 +500,27 @@ impl SchemaCache {
                     Some((_, held)) if held.hash != sent_hash || held.hash == names.hash => {
                         Freed::Nothing
                     }
-                    Some((_, held)) => Freed::Names(std::mem::replace(held, names)),
+                    Some((_, held)) => {
+                        self.replacements.fetch_add(1, Ordering::Relaxed);
+                        Freed::Names(std::mem::replace(held, names))
+                    }
                     None => {
                         entries.push((database, names));
                         Freed::Nothing
                     }
                 }
             } else {
-                Freed::Graph(lru.push(graph.into(), vec![(database, names)]))
+                // The graph has no entry, so this adds one; an unbounded
+                // cache drops nothing itself.
+                lru.push(graph.into(), vec![(database, names)]);
+                // One graph went in, so at most one goes out.
+                let evicted = if lru.len() > self.capacity.get() {
+                    self.evictions.fetch_add(1, Ordering::Relaxed);
+                    lru.pop_lru()
+                } else {
+                    None
+                };
+                Freed::Graph(evicted)
             }
         };
     }
@@ -551,24 +734,26 @@ mod tests {
     fn names_resolve_from_the_reply_or_the_entry_sent() {
         let sent = Arc::new(SchemaNames::for_tests(7, &["A"], &[], &[]));
         // Names in the reply win and are stored.
-        let (names, store) = resolve_names(
+        let (names, outcome) = resolve_names(
             ReplySchema::Names(SchemaNames::for_tests(8, &["B"], &[], &[])),
             Some(&sent),
         )
         .unwrap();
         assert_eq!(names.hash(), 8);
-        assert!(store.is_some_and(|s| Arc::ptr_eq(&s, &names)));
-        // The sent hash, confirmed: the entry sent, nothing stored.
-        let (names, store) = resolve_names(ReplySchema::Hash(7), Some(&sent)).unwrap();
+        assert!(
+            matches!(outcome, SchemaOutcome::Miss { store: Some(s) } if Arc::ptr_eq(&s, &names))
+        );
+        // The sent hash, confirmed: the entry sent, a hit.
+        let (names, outcome) = resolve_names(ReplySchema::Hash(7), Some(&sent)).unwrap();
         assert!(Arc::ptr_eq(&names, &sent));
-        assert!(store.is_none());
-        // Hash 0 alone: a graph without names. It replaces an entry sent.
-        let (names, store) = resolve_names(ReplySchema::Hash(0), None).unwrap();
+        assert!(matches!(outcome, SchemaOutcome::Hit));
+        // Hash 0 alone: a graph without names, a miss. It replaces an entry sent.
+        let (names, outcome) = resolve_names(ReplySchema::Hash(0), None).unwrap();
         assert_eq!(*names, SchemaNames::default());
-        assert!(store.is_none());
-        let (names, store) = resolve_names(ReplySchema::Hash(0), Some(&sent)).unwrap();
+        assert!(matches!(outcome, SchemaOutcome::Miss { store: None }));
+        let (names, outcome) = resolve_names(ReplySchema::Hash(0), Some(&sent)).unwrap();
         assert_eq!(*names, SchemaNames::default());
-        assert!(store.is_some_and(|s| s.hash() == 0));
+        assert!(matches!(outcome, SchemaOutcome::Miss { store: Some(s) } if s.hash() == 0));
         // Another hash alone: an error, sent or not.
         for sent in [None, Some(&sent)] {
             let err = resolve_names(ReplySchema::Hash(9), sent).unwrap_err();
@@ -704,5 +889,171 @@ mod tests {
             );
         }
         assert_eq!(cache.len(), SCHEMA_CACHE_CAPACITY.get());
+    }
+
+    /// Resolves `element` for a query that sent what the cache holds for
+    /// graph `g` in database 0, and records it, as a reply does.
+    fn reply(cache: &SchemaCache, element: ReplySchema) {
+        let sent = cache.get(0, b"g");
+        let sent_hash = sent.as_ref().map_or(0, |names| names.hash());
+        let (_, outcome) = resolve_names(element, sent.as_ref()).unwrap();
+        cache.record(0, b"g", sent_hash, outcome);
+    }
+
+    fn with_names(hash: i64) -> ReplySchema {
+        ReplySchema::Names(SchemaNames::for_tests(hash, &[], &[], &[]))
+    }
+
+    #[test]
+    fn a_reply_with_the_hash_sent_alone_is_a_hit() {
+        let cache = SchemaCache::default();
+        cache.put_new(0, b"g", hashed(1));
+        reply(&cache, ReplySchema::Hash(1));
+        let metrics = cache.metrics();
+        assert_eq!((metrics.hits(), metrics.misses()), (1, 0));
+    }
+
+    #[test]
+    fn a_reply_with_names_is_a_miss_that_stores_them() {
+        let cache = SchemaCache::default();
+        reply(&cache, with_names(1));
+        let metrics = cache.metrics();
+        assert_eq!((metrics.hits(), metrics.misses()), (0, 1));
+        assert_eq!(held(&cache), Some(1));
+    }
+
+    #[test]
+    fn a_hash_of_0_after_a_stale_entry_is_a_miss_and_a_replacement() {
+        let cache = SchemaCache::default();
+        cache.put_new(0, b"g", hashed(5));
+        reply(&cache, ReplySchema::Hash(0));
+        let metrics = cache.metrics();
+        assert_eq!((metrics.hits(), metrics.misses()), (0, 1));
+        assert_eq!(metrics.replacements(), 1);
+        assert_eq!(held(&cache), Some(0));
+    }
+
+    #[test]
+    fn a_hash_of_0_with_nothing_cached_is_a_miss_that_stores_nothing() {
+        let cache = SchemaCache::default();
+        reply(&cache, ReplySchema::Hash(0));
+        let metrics = cache.metrics();
+        assert_eq!((metrics.hits(), metrics.misses()), (0, 1));
+        assert_eq!(metrics.entries(), 0);
+    }
+
+    #[test]
+    fn a_replacement_counts_only_an_entry_that_changed() {
+        let cache = SchemaCache::default();
+        cache.offer(0, b"g", 0, hashed(1));
+        // Another database's first entry for the graph replaces nothing.
+        cache.offer(1, b"g", 0, hashed(1));
+        // Skipped: the same hash, and a reply that crossed a newer one.
+        cache.offer(0, b"g", 1, hashed(1));
+        cache.offer(0, b"g", 7, hashed(2));
+        assert_eq!(cache.metrics().replacements(), 0);
+        cache.offer(0, b"g", 1, hashed(2));
+        assert_eq!(cache.metrics().replacements(), 1);
+    }
+
+    #[test]
+    fn a_replacement_in_a_second_database_counts_once() {
+        let cache = SchemaCache::default();
+        cache.put_new(0, b"g", hashed(1));
+        cache.put_new(1, b"g", hashed(1));
+        cache.offer(1, b"g", 1, hashed(2));
+        assert_eq!(cache.metrics().replacements(), 1);
+        assert_eq!(held(&cache), Some(1), "database 0 keeps its entry");
+    }
+
+    #[test]
+    fn an_eviction_counts_a_graph_name_dropped_with_every_database() {
+        let cache = SchemaCache::with_capacity(NonZeroUsize::new(1).unwrap());
+        cache.put_new(0, b"g", hashed(1));
+        cache.put_new(1, b"g", hashed(2));
+        assert_eq!(cache.metrics().evictions(), 0);
+        cache.put_new(0, b"h", hashed(3));
+        assert_eq!(cache.metrics().evictions(), 1);
+        assert!(cache.get(0, b"g").is_none() && cache.get(1, b"g").is_none());
+    }
+
+    #[test]
+    fn entries_count_graph_names_not_databases() {
+        let cache = SchemaCache::default();
+        cache.put_new(0, b"g", hashed(1));
+        cache.put_new(1, b"g", hashed(2));
+        cache.put_new(0, b"h", hashed(3));
+        assert_eq!(cache.metrics().entries(), 2);
+    }
+
+    #[test]
+    fn a_cache_of_3_graphs_evicts_the_fourth() {
+        let cache = SchemaCache::with_capacity(NonZeroUsize::new(3).unwrap());
+        for graph in [b"g0", b"g1", b"g2"] {
+            cache.put_new(0, graph, hashed(1));
+        }
+        assert_eq!(cache.metrics().evictions(), 0);
+        cache.put_new(0, b"g3", hashed(1));
+        let metrics = cache.metrics();
+        assert_eq!((metrics.evictions(), metrics.entries()), (1, 3));
+        assert!(cache.get(0, b"g0").is_none());
+    }
+
+    /// A capacity of `u32::MAX` graphs, the largest the option takes, is
+    /// not allocated when the cache is made: sized up front, its table would
+    /// take tens of gigabytes.
+    #[test]
+    fn a_huge_capacity_is_not_allocated_up_front() {
+        let cache = SchemaCache::with_capacity(NonZeroUsize::new(u32::MAX as usize).unwrap());
+        // The LRU itself is unbounded, so it reserves no table; `offer`
+        // enforces the capacity. Checked directly because a failed
+        // allocation aborts only on a machine without that much memory.
+        assert_eq!(cache.lock().cap(), NonZeroUsize::MAX);
+        for graph in [b"g0", b"g1", b"g2"] {
+            cache.put_new(0, graph, hashed(1));
+        }
+        let metrics = cache.metrics();
+        assert_eq!((metrics.entries(), metrics.evictions()), (3, 0));
+    }
+
+    #[test]
+    fn the_metrics_value_maps_each_count_by_name() {
+        let metrics = GraphSchemaCacheMetrics {
+            hits: 1,
+            misses: 2,
+            replacements: 3,
+            evictions: 4,
+            entries: 5,
+        };
+        let key = |name: &str| Value::SimpleString(name.to_string());
+        assert_eq!(
+            metrics.to_value(),
+            Value::Map(
+                GraphSchemaCacheMetrics::KEYS
+                    .iter()
+                    .zip(1..)
+                    .map(|(name, n)| (key(name), Value::Int(n)))
+                    .collect()
+            )
+        );
+        assert_eq!(
+            GraphSchemaCacheMetrics::KEYS,
+            ["hits", "misses", "replacements", "evictions", "entries"]
+        );
+    }
+
+    #[test]
+    fn a_count_past_i64_max_saturates() {
+        let metrics = GraphSchemaCacheMetrics {
+            hits: u64::MAX,
+            misses: 0,
+            replacements: 0,
+            evictions: 0,
+            entries: 0,
+        };
+        let Value::Map(pairs) = metrics.to_value() else {
+            panic!("a map");
+        };
+        assert_eq!(pairs[0].1, Value::Int(i64::MAX));
     }
 }
