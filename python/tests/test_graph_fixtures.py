@@ -367,6 +367,13 @@ def test_graph_request_is_built_only_for_graph_queries():
         query.args = ["g", "RETURN 2"]  # type: ignore[misc]
 
 
+def test_graph_delete_and_copy_requests_carry_their_names():
+    delete = _GraphRequest.delete(b"{s}")
+    assert (delete.request_type, delete.args) == (RequestType.GraphDelete, [b"{s}"])
+    copy = _GraphRequest.copy("{s}", b"{s}b")
+    assert (copy.request_type, copy.args) == (RequestType.GraphCopy, ["{s}", b"{s}b"])
+
+
 def test_graph_format_version_must_be_the_integer_one():
     for version in (True, 1.0, b"1"):
         with pytest.raises(RequestError, match="^malformed graph reply$"):

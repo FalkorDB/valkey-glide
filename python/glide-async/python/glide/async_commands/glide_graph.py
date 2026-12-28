@@ -63,16 +63,20 @@ the `MULTI` and the server queued the query, the call fails all the same, and
 `EXEC` runs the query.
 
 Graph queries can't be added to a batch yet; use raw `GRAPH.*` commands there.
+
+`delete` and `copy` delete and copy whole graphs. On a cluster client a copy's
+two names must share a slot, through a hash tag such as `{social}` and
+`{social}backup`.
 """
 
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, cast
 
 from glide_shared.commands.server_modules.graph import (
     GraphResult,
     _decode_query_reply,
     _GraphRequest,
 )
-from glide_shared.constants import TEncodable
+from glide_shared.constants import TOK, TEncodable
 
 from ..glide_client import TGlideClient
 
@@ -169,3 +173,71 @@ async def ro_query(
         _GraphRequest.ro_query(graph, query, params, server_timeout)
     )
     return _decode_query_reply(reply)
+
+
+async def delete(client: TGlideClient, graph: TEncodable) -> TOK:
+    """
+    Deletes `graph` (`GRAPH.DELETE`) with its indexes and constraints, on the
+    primary that owns its key, then drops the names the client cached for it in
+    the selected database.
+
+    Args:
+        client (TGlideClient): The client to execute the command.
+        graph (TEncodable): The graph name, a key.
+
+    Returns:
+        TOK: A simple "OK" response.
+
+    Raises:
+        RequestError: Before anything is sent, for a NUL byte in the name,
+            since FalkorDB would cut the name there and delete another graph.
+            FalkorDB's error for a graph that doesn't exist ("Invalid graph
+            operation on empty key") or a key of another type ("Existing: key
+            has wrong Redis type").
+
+    Examples:
+        >>> await glide_graph.delete(client, "social")
+            'OK'
+    """
+    return cast(TOK, await client._graph_command(_GraphRequest.delete(graph)))
+
+
+async def copy(
+    client: TGlideClient, source: TEncodable, destination: TEncodable
+) -> TOK:
+    """
+    Copies graph `source` to a new graph `destination` (`GRAPH.COPY`): its
+    nodes, edges, indexes and constraints.
+
+    On a cluster client both names must hash to one slot: give them a shared
+    hash tag, such as `{social}` and `{social}backup`.
+
+    `GRAPH.COPY` takes no server timeout, so the call waits for the client's
+    request timeout. A copy takes about 0.6 s per million nodes on FalkorDB
+    6.4.1: copy a large graph on a client with a longer `request_timeout`. On
+    a `TimeoutError` GLIDE stops waiting, but the server keeps copying.
+
+    Args:
+        client (TGlideClient): The client to execute the command.
+        source (TEncodable): The graph to copy.
+        destination (TEncodable): The new graph's name.
+
+    Returns:
+        TOK: A simple "OK" response.
+
+    Raises:
+        RequestError: Before anything is sent, for a NUL byte in either name.
+            FalkorDB's error for a `destination` that exists, `source`
+            included ("destination: key already exists"), a missing `source`
+            ("Invalid graph operation on empty key"), or a key of another
+            type, the destination included ("Existing: key has wrong Redis
+            type"). On a cluster client, the server's `CROSSSLOT` error for
+            names in different slots; nothing is copied.
+
+    Examples:
+        >>> await glide_graph.copy(client, "{social}", "{social}backup")
+            'OK'
+    """
+    return cast(
+        TOK, await client._graph_command(_GraphRequest.copy(source, destination))
+    )

@@ -15,6 +15,7 @@ import pytest
 from glide import Edge, Node, Path, glide_graph
 from glide.glide_client import TGlideClient
 from glide_shared.config import ProtocolVersion
+from glide_shared.constants import OK
 from glide_shared.exceptions import RequestError, TimeoutError
 
 from tests.async_tests.conftest import create_client
@@ -320,3 +321,73 @@ class TestGraph:
             assert not isinstance(info.value, TimeoutError)
         finally:
             await client.close()
+
+    # ---- Deleting and copying graphs -----------------------------------------
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_graph_delete_removes_the_graph(self, glide_client: TGlideClient):
+        await require_graph_module(glide_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        await glide_graph.query(glide_client, graph, "CREATE (:P)")
+        assert await glide_graph.delete(glide_client, graph) == OK
+        assert await glide_client.exists([graph]) == 0
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_graph_copy_makes_the_destination_with_the_data(
+        self, glide_client: TGlideClient
+    ):
+        await require_graph_module(glide_client)
+        # One hash tag: a cluster copy needs both names in one slot.
+        source = f"{{py-graph-{get_random_string(8)}}}"
+        await glide_graph.query(glide_client, source, "CREATE (:P {v: 1}), (:P {v: 2})")
+        assert await glide_graph.copy(glide_client, source, source + "-copy") == OK
+        result = await glide_graph.ro_query(
+            glide_client, source + "-copy", "MATCH (p:P) RETURN p.v ORDER BY p.v"
+        )
+        assert result.rows == [[1], [2]]
+
+    # A server error or a refusal reads the same on both protocols: RESP3 only.
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    @pytest.mark.parametrize(
+        "name_suffix, error",
+        [
+            # The server's error: the graph doesn't exist.
+            pytest.param("-missing", "empty key", id="server"),
+            # Refused before sending: FalkorDB would cut the name at the NUL.
+            pytest.param("\x00x", "graph name can't contain a NUL byte", id="refused"),
+        ],
+    )
+    async def test_graph_delete_errors(
+        self, glide_client: TGlideClient, name_suffix: str, error: str
+    ):
+        await require_graph_module(glide_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        await glide_graph.query(glide_client, graph, "CREATE (:P)")
+        with pytest.raises(RequestError, match=error):
+            await glide_graph.delete(glide_client, graph + name_suffix)
+        assert await glide_client.exists([graph]) == 1
+
+    # A server error or a refusal reads the same on both protocols: RESP3 only.
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    @pytest.mark.parametrize(
+        "destination_suffix, error",
+        [
+            # The server's error: the destination exists.
+            pytest.param("-copy", "already exists", id="server"),
+            # Refused before sending: FalkorDB would cut the name at the NUL.
+            pytest.param("\x00x", "graph name can't contain a NUL byte", id="refused"),
+        ],
+    )
+    async def test_graph_copy_errors(
+        self, glide_client: TGlideClient, destination_suffix: str, error: str
+    ):
+        await require_graph_module(glide_client)
+        source = f"{{py-graph-{get_random_string(8)}}}"
+        await glide_graph.query(glide_client, source, "CREATE (:P)")
+        await glide_graph.query(glide_client, source + "-copy", "CREATE (:P)")
+        with pytest.raises(RequestError, match=error):
+            await glide_graph.copy(glide_client, source, source + destination_suffix)

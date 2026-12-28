@@ -54,9 +54,10 @@ _COUNTER_KEYS = tuple((name, name.encode()) for name in _COUNTERS)
 
 @dataclass(frozen=True)
 class _GraphRequest:
-    """Internal: a typed graph request, `GRAPH.QUERY` or `GRAPH.RO_QUERY` and
-    nothing else, so a client's `_graph_command` sends only a graph request.
-    Not part of the public API, and free to change."""
+    """Internal: a typed graph request (`GRAPH.QUERY`, `GRAPH.RO_QUERY`,
+    `GRAPH.DELETE` or `GRAPH.COPY`) and nothing else, so a client's
+    `_graph_command` sends only a graph request. Not part of the public API,
+    and free to change."""
 
     request_type: int
     args: List[TEncodable]
@@ -65,6 +66,8 @@ class _GraphRequest:
         if self.request_type not in (
             RequestType.GraphQuery,
             RequestType.GraphRoQuery,
+            RequestType.GraphDelete,
+            RequestType.GraphCopy,
         ):
             raise ValueError("not a graph request type")
 
@@ -94,6 +97,16 @@ class _GraphRequest:
             RequestType.GraphRoQuery,
             _request_args(graph, query, params, server_timeout),
         )
+
+    @classmethod
+    def delete(cls, graph: TEncodable) -> "_GraphRequest":
+        """`GRAPH.DELETE graph`."""
+        return cls(RequestType.GraphDelete, [graph])
+
+    @classmethod
+    def copy(cls, source: TEncodable, destination: TEncodable) -> "_GraphRequest":
+        """`GRAPH.COPY source destination`."""
+        return cls(RequestType.GraphCopy, [source, destination])
 
 
 def _request_args(
