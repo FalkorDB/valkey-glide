@@ -383,12 +383,12 @@ def _graph_schema_cache_metrics(reply: Any) -> GraphSchemaCacheMetrics:
     """Reads the map of counts glide-core returns for
     `CacheMetricsType.GraphSchemaCache`; its keys may arrive as bytes or str."""
     if isinstance(reply, dict):
-        counts = {
-            (key.decode() if isinstance(key, bytes) else key): value
-            for key, value in reply.items()
-        }
-        # Exact ints, so that `True` isn't taken for a count.
-        values = [counts.get(name) for name in _SCHEMA_CACHE_COUNTS]
+        # Each name is looked up as str and as bytes, so no key is decoded: a
+        # key that isn't UTF-8 can't be a count, and is ignored like any extra
+        # key. Exact ints, so that `True` isn't taken for a count.
+        values = [
+            reply.get(name, reply.get(name.encode())) for name in _SCHEMA_CACHE_COUNTS
+        ]
         if all(type(value) is int for value in values):
             return GraphSchemaCacheMetrics(*cast(List[int], values))
     raise RequestError(

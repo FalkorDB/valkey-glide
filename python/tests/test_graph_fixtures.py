@@ -558,8 +558,9 @@ def test_graph_schema_cache_metrics_reply_maps_each_count_to_its_field(as_bytes)
         {"hits": 1, "misses": 2, "replacements": 3, "evictions": 4},
         {"hits": 1, "misses": 2, "replacements": 3, "evictions": 4, "entries": "5"},
         {"hits": 1, "misses": 2, "replacements": 3, "evictions": 4, "entries": True},
+        {b"\xff": 1, b"hits": 1, b"misses": 2, b"replacements": 3, b"evictions": 4},
     ],
-    ids=["nil", "list", "missing_count", "text_count", "bool_count"],
+    ids=["nil", "list", "missing_count", "text_count", "bool_count", "non_utf8_key"],
 )
 def test_graph_schema_cache_metrics_reply_of_another_shape_is_a_request_error(reply):
     with pytest.raises(
