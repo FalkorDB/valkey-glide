@@ -500,6 +500,30 @@ graph_test!(
 );
 
 graph_test!(
+    names_added_by_another_query_replace_the_cached_ones,
+    client,
+    {
+        let graph = graph_name("schema-replace");
+        client
+            .graph_query(&graph, "CREATE (:A)", GraphQueryOptions::default())
+            .await
+            .unwrap();
+        // A raw command doesn't use the cache: the label it adds makes the
+        // cached names stale, so the next typed read gets new ones.
+        client
+            .custom_command(&["GRAPH.QUERY", graph.as_str(), "CREATE (:B)"])
+            .await
+            .unwrap();
+        client
+            .graph_ro_query(&graph, "MATCH (b:B) RETURN b", GraphQueryOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(counts(client.graph_schema_cache_metrics()), (0, 2, 1, 0, 1));
+        delete(&client, &graph).await;
+    }
+);
+
+graph_test!(
     a_schema_cache_of_one_graph_evicts_the_others,
     client = |config| config.graph_schema_cache_size(NonZeroU32::MIN),
     {
