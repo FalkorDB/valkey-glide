@@ -7,7 +7,7 @@ reply into a versioned tagged form, `[1, columns, rows, statistics]`, with each
 cell a `[tag, payload]` pair. This module turns that into Python values.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from itertools import islice
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple, Union, cast
 
@@ -331,16 +331,18 @@ class GraphStatistics:
 
 class _FrozenSlots:
     """Copy and pickle support for the frozen, slotted entities: the default
-    restores slots with `setattr`, which a frozen dataclass refuses."""
+    restores slots with `setattr`, which a frozen dataclass refuses. The state
+    is every dataclass field, so a dataclass subclass keeps its own fields and
+    its parents' (`__slots__` names only the class's own)."""
 
     __slots__: Tuple[str, ...] = ()
 
     def __getstate__(self) -> Tuple[Any, ...]:
-        return tuple(getattr(self, name) for name in self.__slots__)
+        return tuple(getattr(self, f.name) for f in fields(self))  # type: ignore[arg-type]
 
     def __setstate__(self, state: Tuple[Any, ...]) -> None:
-        for name, value in zip(self.__slots__, state):
-            object.__setattr__(self, name, value)
+        for f, value in zip(fields(self), state):  # type: ignore[arg-type]
+            object.__setattr__(self, f.name, value)
 
 
 @dataclass(frozen=True)
@@ -402,6 +404,63 @@ class Path(_FrozenSlots):
         """Each edge with the nodes it joins in the path:
         `(nodes[i], edges[i], nodes[i + 1])`."""
         return zip(self.nodes, self.edges, islice(self.nodes, 1, None))
+
+
+_SCHEMA_CACHE_COUNTS = ("hits", "misses", "replacements", "evictions", "entries")
+
+
+@dataclass(frozen=True)
+class GraphSchemaCacheMetrics(_FrozenSlots):
+    """A snapshot of a client's graph schema cache, from
+    `get_graph_schema_cache_metrics`.
+
+    Typed graph queries send the hash of the label, relationship type and
+    property key names the client holds for the graph, and the server sends
+    the names only when they changed. The counts are totals since the client
+    was created; each is read on its own, so a snapshot taken while queries
+    run may mix counts from slightly different moments.
+    """
+
+    __slots__ = _SCHEMA_CACHE_COUNTS
+
+    #: Replies decoded with the names the client already held: the server
+    #: sent only the hash the query sent.
+    hits: int
+    #: Replies that brought the names, because the client held none for the
+    #: graph or held stale ones. A graph without any names answers with a hash
+    #: of 0; while the client holds no names for it, every query to it is a
+    #: miss. A reply holding a server error counts as neither a hit nor a miss
+    #: (the connection fails it first), nor does one whose schema element can't
+    #: be read, such as a hash alone that differs from the one sent. A reply
+    #: that fails only because this client can't decode a row still counts.
+    misses: int
+    #: Misses that replaced the names held for their graph.
+    replacements: int
+    #: Graph names dropped because the cache was full, each with its names in
+    #: every database.
+    evictions: int
+    #: The graphs whose names the client holds now; a graph name used in
+    #: several databases counts once.
+    entries: int
+
+
+def _graph_schema_cache_metrics(reply: Any) -> GraphSchemaCacheMetrics:
+    """Reads the map of counts glide-core returns for
+    `CacheMetricsType.GraphSchemaCache`; its keys may arrive as bytes or str."""
+    if isinstance(reply, dict):
+        # Each name is looked up as str and as bytes, so no key is decoded: a
+        # key that isn't UTF-8 can't be a count, and is ignored like any extra
+        # key. Exact ints, so that `True` isn't taken for a count.
+        values = [
+            reply.get(name, reply.get(name.encode())) for name in _SCHEMA_CACHE_COUNTS
+        ]
+        if all(type(value) is int for value in values):
+            return GraphSchemaCacheMetrics(*cast(List[int], values))
+    raise RequestError(
+        "unexpected graph schema cache metrics reply: expected a map of "
+        + ", ".join(_SCHEMA_CACHE_COUNTS)
+        + " to integers"
+    )
 
 
 class GraphResult:

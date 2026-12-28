@@ -72,7 +72,8 @@ pub(crate) use admin::{
 pub(crate) use decode::decode_reply;
 pub(crate) use error::{GraphError, GraphResult, UnsupportedPlace};
 pub(crate) use params::hide_parameter_values;
-pub(crate) use schema::SchemaCache;
+pub use schema::GraphSchemaCacheMetrics;
+pub(crate) use schema::{SCHEMA_CACHE_CAPACITY, SchemaCache};
 
 pub use admin::GraphAdminCommand;
 /// Decodes a compact `GRAPH.QUERY` or `GRAPH.RO_QUERY` reply, as the graph

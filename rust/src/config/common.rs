@@ -661,6 +661,17 @@ macro_rules! impl_common_config_builders {
                 self
             }
 
+            /// Set how many graphs the typed graph commands keep label,
+            /// relationship type and property key names for (256 by default).
+            /// When a query names one more graph, the least recently used one
+            /// is dropped, and its next query fetches the names again. A graph
+            /// name used in several databases counts once. The cache grows as
+            /// graphs arrive, so a large size costs nothing until it is used.
+            pub fn graph_schema_cache_size(mut self, size: std::num::NonZeroU32) -> Self {
+                self.graph_schema_cache_size = Some(size);
+                self
+            }
+
             /// Set client name.
             pub fn client_name(mut self, name: impl Into<String>) -> Self {
                 self.client_name = Some(name.into());
@@ -725,6 +736,9 @@ macro_rules! impl_common_config_builders {
                     lib_ver: Some($crate::config::common::LIB_VERSION.to_string()),
                     lazy_connect: self.lazy_connect,
                     inflight_requests_limit: self.inflight_requests_limit,
+                    graph_schema_cache_size: self
+                        .graph_schema_cache_size
+                        .map(std::num::NonZeroU32::get),
                     // Disable Nagle's algorithm. We build `ConnectionRequest`
                     // directly, so we do NOT inherit glide-core's protobuf-path
                     // default of `tcp_nodelay = true` (the bare struct `Default` is

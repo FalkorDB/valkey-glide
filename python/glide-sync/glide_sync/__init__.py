@@ -96,6 +96,7 @@ from glide_shared import (
     GlideCredentialProvider,
     GlideError,
     GraphResult,
+    GraphSchemaCacheMetrics,
     GraphStatistics,
     HashFieldConditionalChange,
     HybridFilterPolicy,
@@ -381,6 +382,7 @@ __all__ = [
     "Node",
     "Path",
     "GraphStatistics",
+    "GraphSchemaCacheMetrics",
     # Json
     "glide_json",
     "json_batch",

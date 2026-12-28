@@ -7313,6 +7313,9 @@ pub unsafe extern "C-unwind" fn refresh_iam_token(
 ///   - 3: Evictions - Number of cache evictions as an integer
 ///   - 4: Expirations - Number of cache expirations as an integer
 ///   - 5: TotalLookups - Total cache lookups as an integer
+///   - 6: GraphSchemaCache - The graph schema cache's counts, as a map of integers keyed by
+///     `glide_core::graph::GraphSchemaCacheMetrics::KEYS`. Fails only for an invalid client:
+///     every client has this cache.
 ///
 /// # Returns
 ///
@@ -7347,6 +7350,9 @@ pub unsafe extern "C-unwind" fn get_cache_metrics(
         Some(CacheMetricsType::Evictions) => client.cache_evictions(),
         Some(CacheMetricsType::Expirations) => client.cache_expirations(),
         Some(CacheMetricsType::TotalLookups) => client.cache_total_lookups(),
+        Some(CacheMetricsType::GraphSchemaCache) => {
+            Ok(client.graph_schema_cache_metrics().to_value())
+        }
         None => Err(RedisError::from((
             ErrorKind::ClientError,
             "Invalid cache metrics type",

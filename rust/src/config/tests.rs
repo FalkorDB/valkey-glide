@@ -553,6 +553,33 @@ fn inflight_requests_limit_cluster() {
     assert_eq!(req.inflight_requests_limit, Some(42));
 }
 
+// ---- graph_schema_cache_size ----------------------------------------
+
+#[test]
+fn graph_schema_cache_size_is_unset_by_default() {
+    let standalone = GlideClientConfiguration::with_address("h", 1);
+    let cluster = GlideClusterClientConfiguration::with_address("h", 1);
+    assert_eq!(standalone.graph_schema_cache_size, None);
+    assert_eq!(standalone.to_request().graph_schema_cache_size, None);
+    assert_eq!(cluster.to_request().graph_schema_cache_size, None);
+}
+
+#[test]
+fn graph_schema_cache_size_reaches_the_standalone_request() {
+    let size = std::num::NonZeroU32::new(7).unwrap();
+    let cfg = GlideClientConfiguration::with_address("h", 1).graph_schema_cache_size(size);
+    assert_eq!(cfg.graph_schema_cache_size, Some(size));
+    assert_eq!(cfg.to_request().graph_schema_cache_size, Some(7));
+}
+
+#[test]
+fn graph_schema_cache_size_reaches_the_cluster_request() {
+    let size = std::num::NonZeroU32::new(9).unwrap();
+    let cfg = GlideClusterClientConfiguration::with_address("h", 1).graph_schema_cache_size(size);
+    assert_eq!(cfg.graph_schema_cache_size, Some(size));
+    assert_eq!(cfg.to_request().graph_schema_cache_size, Some(9));
+}
+
 // ---- cluster_mode_enabled -------------------------------------------
 
 #[test]

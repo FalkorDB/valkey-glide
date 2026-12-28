@@ -15,12 +15,14 @@ import pytest
 from glide_shared.commands.server_modules.graph import (
     Edge,
     GraphResult,
+    GraphSchemaCacheMetrics,
     Node,
 )
 from glide_shared.commands.server_modules.graph import Path as GraphPath
 from glide_shared.commands.server_modules.graph import (
     _config_get_reply,
     _decode_query_reply,
+    _graph_schema_cache_metrics,
     _GraphRequest,
 )
 from glide_shared.exceptions import RequestError
@@ -193,6 +195,25 @@ def test_graph_entities_copy_and_pickle(clone):
     for value in [path, path.nodes[0], path.edges[0]]:
         arg = pickle.dumps(value) if clone is pickle.loads else value
         assert clone(arg) == value
+
+
+@dataclasses.dataclass(frozen=True)
+class _TaggedNode(Node):
+    tag: str = ""
+
+
+@dataclasses.dataclass(frozen=True)
+class _SlottedNode(Node):
+    __slots__ = ("tag",)
+    tag: str
+
+
+@pytest.mark.parametrize("clone", [copy.copy, copy.deepcopy, pickle.loads])
+@pytest.mark.parametrize("cls", [_TaggedNode, _SlottedNode], ids=["dict", "slots"])
+def test_graph_entity_subclass_copy_and_pickle_keep_every_field(clone, cls):
+    node = cls(1, ["L"], {"a": 1}, "t")
+    arg = pickle.dumps(node) if clone is pickle.loads else node
+    assert clone(arg) == node
 
 
 def test_graph_one_node_path_is_truthy():
@@ -587,3 +608,41 @@ def test_graph_request_leaves_nesting_to_core_and_stops_runaway_recursion():
     looped.append(looped)
     with pytest.raises(RequestError, match="^parameter 1: .*nested more than 100"):
         _GraphRequest.query("g", "RETURN $p", params={"p": looped})
+
+
+@pytest.mark.parametrize("as_bytes", [True, False], ids=["bytes_keys", "str_keys"])
+def test_graph_schema_cache_metrics_reply_maps_each_count_to_its_field(as_bytes):
+    names = ["hits", "misses", "replacements", "evictions", "entries"]
+    reply = {
+        (name.encode() if as_bytes else name): n for n, name in enumerate(names, 1)
+    }
+    assert _graph_schema_cache_metrics(reply) == GraphSchemaCacheMetrics(
+        hits=1, misses=2, replacements=3, evictions=4, entries=5
+    )
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        None,
+        [b"hits", 1],
+        {"hits": 1, "misses": 2, "replacements": 3, "evictions": 4},
+        {"hits": 1, "misses": 2, "replacements": 3, "evictions": 4, "entries": "5"},
+        {"hits": 1, "misses": 2, "replacements": 3, "evictions": 4, "entries": True},
+        {b"\xff": 1, b"hits": 1, b"misses": 2, b"replacements": 3, b"evictions": 4},
+    ],
+    ids=["nil", "list", "missing_count", "text_count", "bool_count", "non_utf8_key"],
+)
+def test_graph_schema_cache_metrics_reply_of_another_shape_is_a_request_error(reply):
+    with pytest.raises(
+        RequestError, match="unexpected graph schema cache metrics reply"
+    ):
+        _graph_schema_cache_metrics(reply)
+
+
+def test_graph_schema_cache_metrics_are_frozen_and_pickle():
+    metrics = GraphSchemaCacheMetrics(1, 2, 3, 4, 5)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        metrics.hits = 9  # type: ignore[misc]
+    assert not hasattr(metrics, "__dict__")
+    assert pickle.loads(pickle.dumps(metrics)) == metrics

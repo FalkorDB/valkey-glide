@@ -899,6 +899,60 @@ fn test_ffi_reports_unix_socket_rejection_as_configuration_error(
     }
 }
 
+/// The graph schema cache's counts need no server: a lazy client that hasn't connected yet
+/// returns every count, all 0.
+#[test]
+fn test_ffi_graph_schema_cache_metrics_of_a_new_client_are_zeros() {
+    let mut request = ConnectionRequest::new();
+    request.lazy_connect = true;
+    let mut address = NodeAddress::new();
+    address.host = "127.0.0.1".into();
+    address.port = 1;
+    request.addresses.push(address);
+
+    unsafe {
+        let response_ptr = create_sync_client_response(&request);
+        assert!(!response_ptr.is_null());
+        let response = &*response_ptr;
+        assert!(
+            response.connection_error_message.is_null(),
+            "{}",
+            parse_error_msg(response.connection_error_message)
+        );
+        let client_ptr = response.conn_ptr;
+
+        let result = get_cache_metrics(client_ptr, 0, 6);
+        assert!(!result.is_null());
+        assert!((*result).command_error.is_null());
+        let map = &*(*result).response;
+        assert!(matches!(map.response_type, ResponseType::Map));
+        let entries = std::slice::from_raw_parts(map.array_value, map.array_value_len as usize);
+        let got: Vec<(String, i64)> = entries
+            .iter()
+            .map(|entry| {
+                let key = &*entry.map_key;
+                let key = std::slice::from_raw_parts(
+                    key.string_value as *const u8,
+                    key.string_value_len as usize,
+                );
+                (
+                    String::from_utf8(key.to_vec()).unwrap(),
+                    (*entry.map_value).int_value,
+                )
+            })
+            .collect();
+        let want: Vec<(String, i64)> = glide_core::graph::GraphSchemaCacheMetrics::KEYS
+            .iter()
+            .map(|key| (key.to_string(), 0))
+            .collect();
+        assert_eq!(got, want);
+
+        free_command_result(result);
+        free_connection_response(response_ptr as *mut ConnectionResponse);
+        close_client(client_ptr);
+    }
+}
+
 /// Failures that are not the core's configuration validation keep the unspecified type, so the
 /// wrapper's exception for them is unchanged.
 #[test]

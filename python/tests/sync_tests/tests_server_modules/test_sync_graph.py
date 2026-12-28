@@ -15,7 +15,7 @@ import pytest
 from glide_shared.config import ProtocolVersion
 from glide_shared.exceptions import RequestError, TimeoutError
 from glide_shared.routes import AllNodes, AllPrimaries
-from glide_sync import Edge, Node, Path, glide_graph
+from glide_sync import Edge, GraphSchemaCacheMetrics, Node, Path, glide_graph
 from glide_sync.glide_client import TGlideClient
 
 from tests.sync_tests.conftest import create_sync_client
@@ -397,3 +397,56 @@ class TestSyncGraph:
             assert sorted(seen.values()) == [998] * 3 + [FIELD_DEFAULT] * 3
         finally:
             glide_graph.config_set(glide_sync_client, FIELD, FIELD_DEFAULT)
+
+    @pytest.mark.parametrize(
+        "cluster_mode", [True, False], ids=["cluster", "standalone"]
+    )
+    def test_sync_graph_schema_cache_metrics_start_at_zero(
+        self, request, cluster_mode: bool
+    ):
+        # A client of its own: the fixture's client is shared between tests. No
+        # request is sent, so the protocol and the graph module don't matter.
+        client = create_sync_client(request, cluster_mode)
+        try:
+            assert client.get_graph_schema_cache_metrics() == GraphSchemaCacheMetrics(
+                hits=0, misses=0, replacements=0, evictions=0, entries=0
+            )
+        finally:
+            client.close()
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    def test_sync_graph_schema_cache_counts_a_miss_then_hits(
+        self, request, cluster_mode: bool, protocol, glide_sync_client: TGlideClient
+    ):
+        require_graph_module(glide_sync_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        glide_graph.query(glide_sync_client, graph, "CREATE (:A)")
+        client = create_sync_client(request, cluster_mode, protocol=protocol)
+        try:
+            for _ in range(3):
+                glide_graph.ro_query(client, graph, "MATCH (a:A) RETURN a")
+            assert client.get_graph_schema_cache_metrics() == GraphSchemaCacheMetrics(
+                hits=2, misses=1, replacements=0, evictions=0, entries=1
+            )
+        finally:
+            client.close()
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    def test_sync_graph_schema_cache_of_one_graph_evicts_the_others(
+        self, request, cluster_mode: bool, protocol, glide_sync_client: TGlideClient
+    ):
+        require_graph_module(glide_sync_client)
+        client = create_sync_client(
+            request, cluster_mode, protocol=protocol, graph_schema_cache_size=1
+        )
+        try:
+            for _ in range(3):
+                graph = f"py-graph-{get_random_string(8)}"
+                glide_graph.query(client, graph, "CREATE (:A)")
+            assert client.get_graph_schema_cache_metrics() == GraphSchemaCacheMetrics(
+                hits=0, misses=3, replacements=0, evictions=2, entries=1
+            )
+        finally:
+            client.close()
