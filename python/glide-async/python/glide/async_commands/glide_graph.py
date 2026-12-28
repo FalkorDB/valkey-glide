@@ -63,18 +63,52 @@ the `MULTI` and the server queued the query, the call fails all the same, and
 `EXEC` runs the query.
 
 Graph queries can't be added to a batch yet; use raw `GRAPH.*` commands there.
+
+`create_index`, `drop_index` and `list_indices` manage range indexes, built
+with `glide_graph.RangeIndex(glide_graph.node("Person"), ["name", "age"])` or
+`glide_graph.edge("KNOWS")`; the index types live in this module.
+Full-text, vector and CCH indexes come in a later version; `list_indices`
+shows full-text and vector indexes as `UnsupportedIndex` entries.
 """
 
-from typing import Any, Mapping, Optional
+from typing import Any, List, Mapping, Optional, cast
 
 from glide_shared.commands.server_modules.graph import (
+    Entity,
+    GraphIndex,
     GraphResult,
+    IndexState,
+    IndexStatus,
+    RangeIndex,
+    TIndex,
+    UnsupportedIndex,
     _decode_query_reply,
     _GraphRequest,
+    _list_indices_reply,
+    edge,
+    node,
 )
-from glide_shared.constants import TEncodable
+from glide_shared.constants import TOK, TEncodable
 
 from ..glide_client import TGlideClient
+
+__all__ = [
+    "query",
+    "ro_query",
+    "create_index",
+    "drop_index",
+    "list_indices",
+    # Index types and builders, here rather than at the package root.
+    "Entity",
+    "GraphIndex",
+    "IndexState",
+    "IndexStatus",
+    "RangeIndex",
+    "TIndex",
+    "UnsupportedIndex",
+    "edge",
+    "node",
+]
 
 
 async def query(
@@ -169,3 +203,89 @@ async def ro_query(
         _GraphRequest.ro_query(graph, query, params, server_timeout)
     )
     return _decode_query_reply(reply)
+
+
+async def create_index(client: TGlideClient, graph: TEncodable, index: TIndex) -> TOK:
+    """
+    Creates an index on `graph` (`CREATE INDEX` through `GRAPH.QUERY`),
+    creating the graph if it doesn't exist. FalkorDB creates the index of every
+    property, or none: one that exists already raises FalkorDB's
+    `RequestError`, which can name the label and the properties. It returns
+    before the index is built; `list_indices` shows its progress.
+
+    Args:
+        client (TGlideClient): The client to execute the command.
+        graph (TEncodable): The graph name, a key.
+        index (TIndex): A `RangeIndex`, or a listed `GraphIndex`.
+
+        A value of another type raises `TypeError` before sending.
+        glide-core refuses before sending, with a `RequestError` that gives
+        positions and never names: a range index with no properties or one
+        given twice, an empty name or one with a backtick or a NUL byte, an
+        `UnsupportedIndex`, or a graph name with a NUL byte.
+
+    Returns:
+        TOK: "OK".
+
+    Examples:
+        >>> index = glide_graph.RangeIndex(glide_graph.node("Person"), ["name", "age"])
+        >>> await glide_graph.create_index(client, "social", index)
+            'OK'
+    """
+    request = _GraphRequest.create_index(graph, index)
+    return cast(TOK, await client._graph_command(request))
+
+
+async def drop_index(client: TGlideClient, graph: TEncodable, index: TIndex) -> TOK:
+    """
+    Drops an index from `graph` (`DROP INDEX` through `GRAPH.QUERY`).
+    FalkorDB drops the index of every property, or none: one without an index
+    raises FalkorDB's `RequestError`. A listed `GraphIndex` drops as is, and
+    holds every range index on its label or type. On a graph that doesn't
+    exist the call raises, and FalkorDB 6.4 still creates the graph, empty.
+
+    Args:
+        client (TGlideClient): The client to execute the command.
+        graph (TEncodable): The graph name, a key.
+        index (TIndex): A `RangeIndex`, or a listed `GraphIndex`. A listed
+            `UnsupportedIndex` raises glide-core's `RequestError` before
+            sending.
+
+        Refused before sending as `create_index` refuses.
+
+    Returns:
+        TOK: "OK".
+
+    Examples:
+        >>> for listed in await glide_graph.list_indices(client, "social"):
+        ...     if isinstance(listed.index, glide_graph.RangeIndex):
+        ...         await glide_graph.drop_index(client, "social", listed)
+    """
+    request = _GraphRequest.drop_index(graph, index)
+    return cast(TOK, await client._graph_command(request))
+
+
+async def list_indices(client: TGlideClient, graph: TEncodable) -> List[GraphIndex]:
+    """
+    Lists `graph`'s indexes (`CALL db.indexes()` through `GRAPH.RO_QUERY`):
+    one `GraphIndex` per label or type and kind. An index this client can't
+    create or drop yet (full-text, vector) is an `UnsupportedIndex`. A graph
+    that doesn't exist raises FalkorDB's `RequestError`, and isn't created.
+    It follows the client's read-from setting, so a replica may not list an
+    index just created.
+
+    Args:
+        client (TGlideClient): The client to execute the command.
+        graph (TEncodable): The graph name, a key. Another type raises
+            `TypeError` before sending.
+
+    Returns:
+        List[GraphIndex]: The indexes. A reply this client can't read raises
+        `RequestError`, which never quotes a name.
+
+    Examples:
+        >>> [listed.index for listed in await glide_graph.list_indices(client, "social")]
+            [RangeIndex(on=Entity(kind='NODE', name='Person'), properties=('name', 'age'))]
+    """
+    request = _GraphRequest.list_indices(graph)
+    return _list_indices_reply(await client._graph_command(request))

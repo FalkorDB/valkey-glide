@@ -14,13 +14,22 @@ from typing import Any
 import pytest
 from glide_shared.commands.server_modules.graph import (
     Edge,
+    Entity,
+    GraphIndex,
     GraphResult,
+    IndexState,
+    IndexStatus,
     Node,
 )
 from glide_shared.commands.server_modules.graph import Path as GraphPath
 from glide_shared.commands.server_modules.graph import (
+    RangeIndex,
+    UnsupportedIndex,
     _decode_query_reply,
     _GraphRequest,
+    _list_indices_reply,
+    edge,
+    node,
 )
 from glide_shared.exceptions import RequestError
 from glide_shared.request_type import RequestType
@@ -564,3 +573,238 @@ def test_graph_request_leaves_nesting_to_core_and_stops_runaway_recursion():
     looped.append(looped)
     with pytest.raises(RequestError, match="^parameter 1: .*nested more than 100"):
         _GraphRequest.query("g", "RETURN $p", params={"p": looped})
+
+
+# ---- Indexes ---------------------------------------------------------------
+
+
+def test_graph_request_repr_shows_no_argument():
+    for request in (
+        _GraphRequest.create_index("secret_graph", RangeIndex(node("secret"), ["p"])),
+        _GraphRequest.query("secret_graph", "RETURN $p", params={"p": "secret_param"}),
+    ):
+        assert "secret" not in repr(request)
+
+
+# A listed range index on a node and an unsupported one on an edge, in
+# glide-core's listing form: `[1, [index…]]`, info in the tagged form.
+INFO = [10, {b"k": [2, b"v"]}]
+LISTED_RANGE = [
+    b"RANGE",
+    b"NODE",
+    b"P",
+    [b"a", b"b"],
+    b"UNDER_CONSTRUCTION",
+    1,
+    3,
+    INFO,
+]
+LISTED_FULLTEXT = [b"FULLTEXT", b"EDGE", b"R", [b"t"], b"OPERATIONAL", None, None, INFO]
+
+
+@pytest.mark.parametrize(
+    "build, args, sent",
+    [
+        (_GraphRequest.create_index, ("g", RangeIndex(node("My Label"), ["a", "ß"])),
+         ["g", "RANGE", "NODE", b"My Label", b"a", "ß".encode()]),
+        (_GraphRequest.drop_index, (b"g", RangeIndex(edge("T"), ("w",))),
+         [b"g", "RANGE", "EDGE", b"T", b"w"]),
+        (_GraphRequest.drop_index, ("g", UnsupportedIndex("FULLTEXT", "EDGE", "R", ["t"])),
+         ["g", b"FULLTEXT", b"EDGE", b"R", b"t"]),
+        (_GraphRequest.list_indices, (memoryview(b"g"),), [memoryview(b"g")]),
+    ],
+    ids=["create_node", "drop_edge_tuple", "drop_unsupported", "list"],
+)  # fmt: skip
+def test_graph_index_requests_write_core_tokens(build, args, sent):
+    assert build(*args).args == sent
+
+
+@pytest.mark.parametrize(
+    "request_, request_type",
+    [
+        (_GraphRequest.create_index("g", RangeIndex(node("L"), ["p"])), RequestType.GraphCreateIndex),
+        (_GraphRequest.drop_index("g", RangeIndex(node("L"), ["p"])), RequestType.GraphDropIndex),
+        (_GraphRequest.list_indices("g"), RequestType.GraphListIndices),
+    ],
+    ids=["create", "drop", "list"],
+)  # fmt: skip
+def test_graph_index_request_has_its_request_type(request_, request_type):
+    assert request_.request_type == request_type
+
+
+@pytest.mark.parametrize(
+    "build, args, message",
+    [
+        (_GraphRequest.list_indices, (1,), "^graph must be a str"),
+        (_GraphRequest.create_index, (1, RangeIndex(node("L"), ["p"])), "^graph must be a str"),
+        (_GraphRequest.drop_index, (1, RangeIndex(node("L"), ["p"])), "^graph must be a str"),
+        (_GraphRequest.create_index, ("g", "secret"), "^index must be a RangeIndex or a listed GraphIndex, not str$"),
+        (_GraphRequest.create_index, ("g", RangeIndex("secret", ["p"])), "^on must be an Entity"),  # type: ignore[arg-type]
+        (_GraphRequest.create_index, ("g", RangeIndex(Entity("VERTEX", "L"), ["p"])), "^an Entity's kind must be"),
+        (_GraphRequest.create_index, ("g", RangeIndex(node(b"secret"), ["p"]))  # type: ignore[arg-type]
+         , "^a label or relationship type must be a str, not bytes$"),
+        (_GraphRequest.drop_index, ("g", RangeIndex(node("L"), "secret")), "^properties must be a list or tuple of str, not str$"),  # type: ignore[arg-type]
+        (_GraphRequest.drop_index, ("g", RangeIndex(node("L"), [1])), "^a property must be a str, not int$"),  # type: ignore[list-item]
+        (_GraphRequest.drop_index, ("g", RangeIndex(node("L"), ["secret\ud800"])), "^a property must be valid UTF-8$"),
+        (_GraphRequest.drop_index, ("g", UnsupportedIndex(None, "NODE", "L", ["p"])), "^kind must be a str"),  # type: ignore[arg-type]
+    ],
+    ids=["list_graph", "create_graph", "drop_graph", "index", "on", "kind", "label", "properties", "property",
+         "surrogate", "unsupported_kind"],
+)  # fmt: skip
+def test_graph_index_requests_refuse_arguments_of_the_wrong_type(build, args, message):
+    with pytest.raises(TypeError, match=message) as info:
+        build(*args)
+    assert "secret" not in str(info.value)
+    # Nothing chained: a UnicodeEncodeError would hold the text.
+    assert info.value.__context__ is None
+
+
+def test_graph_index_listing_becomes_graph_indexes():
+    on_edge = [b"RANGE", b"EDGE", b"R", [b"w"], b"OPERATIONAL", None, None, INFO]
+    unknown = [b"RANGE", b"HYPEREDGE", b"H", [b"v"], b"UNKNOWN", None, None, INFO]
+    listed = _list_indices_reply([1, [LISTED_RANGE, on_edge, LISTED_FULLTEXT, unknown]])
+    assert listed == [
+        GraphIndex(
+            RangeIndex(node("P"), ["a", "b"]),
+            IndexStatus(IndexState.UNDER_CONSTRUCTION, 1, 3),
+            {"k": "v"},
+        ),
+        GraphIndex(
+            RangeIndex(edge("R"), ["w"]),
+            IndexStatus(IndexState.OPERATIONAL, None, None),
+            {"k": "v"},
+        ),
+        GraphIndex(
+            UnsupportedIndex("FULLTEXT", "EDGE", "R", ["t"]),
+            IndexStatus(IndexState.OPERATIONAL, None, None),
+            {"k": "v"},
+        ),
+        GraphIndex(
+            UnsupportedIndex("RANGE", "HYPEREDGE", "H", ["v"]),
+            IndexStatus(IndexState.UNKNOWN, None, None),
+            {"k": "v"},
+        ),
+    ]
+    assert _list_indices_reply([1, []]) == []
+
+
+@pytest.mark.parametrize(
+    "entry", [LISTED_RANGE, LISTED_FULLTEXT], ids=["range", "unsupported"]
+)
+def test_a_listed_graph_index_drops_as_is(entry):
+    (listed,) = _list_indices_reply([1, [entry]])
+    sent = _GraphRequest.drop_index("g", listed).args
+    assert [t.encode() if isinstance(t, str) else t for t in sent[1:4]] == entry[:3]
+    assert sent[4:] == entry[3]
+
+
+def test_graph_range_index_keeps_its_properties_as_a_tuple():
+    from_list = RangeIndex(node("P"), ["a", "b"])
+    from_tuple = RangeIndex(node("P"), ("a", "b"))
+    (listed,) = _list_indices_reply([1, [LISTED_RANGE]])
+    assert from_list.properties == ("a", "b")
+    assert from_list == from_tuple == listed.index
+    assert hash(from_list) == hash(from_tuple)
+
+
+@pytest.mark.parametrize("entity", ["NODE", "EDGE"])
+def test_graph_hand_built_unsupported_range_index_is_refused_before_sending(entity):
+    index = UnsupportedIndex("RANGE", entity, "L", ["p"])
+    for build in (_GraphRequest.create_index, _GraphRequest.drop_index):
+        with pytest.raises(
+            TypeError, match="^an UnsupportedIndex comes only from list_indices$"
+        ):
+            build("g", index)
+
+
+def _with(entry, i, value):
+    changed = list(entry)
+    changed[i] = value
+    return changed
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {b"secret": 1},
+        [True, []],
+        [1, [LISTED_RANGE[:7]]],
+        [1, [_with(LISTED_RANGE, 4, b"secret")]],
+        [1, [_with(LISTED_FULLTEXT, 5, 7)]],
+        [1, [_with(LISTED_RANGE, 6, None)]],
+        [1, [_with(LISTED_RANGE, 2, "secret")]],
+        [1, [_with(LISTED_RANGE, 2, b"secret\xff")]],
+        [1, [_with(LISTED_RANGE, 3, [b"secret\xff"])]],
+        [1, [_with(LISTED_RANGE, 7, [99, b"secret"])]],
+    ],
+    ids=["not_list", "version_bool", "short_entry", "unknown_status",
+         "counts_when_operational", "no_total_under_construction",
+         "name_not_bytes", "name_not_utf8", "property_not_utf8", "unknown_info_tag"],
+)  # fmt: skip
+def test_graph_index_listing_of_another_shape_names_no_value(reply):
+    with pytest.raises(RequestError) as info:
+        _list_indices_reply(reply)
+    assert str(info.value) == "malformed graph index listing"
+    assert info.value.__cause__ is None and info.value.__context__ is None
+
+
+def test_graph_index_listing_of_another_format_version_names_it():
+    with pytest.raises(
+        RequestError, match="^graph reply format 2; this client supports 1$"
+    ):
+        _list_indices_reply([2, []])
+
+
+INDEX_VALUES = [
+    node("P"),
+    RangeIndex(edge("T"), ["w"]),
+    UnsupportedIndex("VECTOR", "NODE", "D", ["e"]),
+    IndexStatus(IndexState.UNDER_CONSTRUCTION, 1, 2),
+    GraphIndex(RangeIndex(node("P"), ["a"]), IndexStatus(IndexState.OPERATIONAL, None, None), {}),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("value", INDEX_VALUES, ids=lambda v: type(v).__name__)
+def test_graph_index_types_are_frozen_slotted_and_copy(value):
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        setattr(value, dataclasses.fields(value)[0].name, None)
+    assert not hasattr(value, "__dict__")
+    for clone in (
+        copy.copy(value),
+        copy.deepcopy(value),
+        pickle.loads(pickle.dumps(value)),
+    ):
+        assert clone == value
+
+
+def _listing_cases(name: str) -> list:
+    data = json.loads((FIXTURES / name).read_text(encoding="utf-8"))
+    return data["cases"]
+
+
+def _listed_index(listed: GraphIndex) -> dict:
+    index = listed.index
+    if isinstance(index, RangeIndex):
+        kind, entity, name = "RANGE", index.on.kind, index.on.name
+    else:
+        kind, entity, name = index.kind, index.entity_type, index.name
+    return {
+        "kind": kind,
+        "entity": entity,
+        "name": name,
+        "properties": list(index.properties),
+        "status": listed.status.state.value,
+        "indexed": listed.status.indexed,
+        "total": listed.status.total,
+        "info": listed.info,
+    }
+
+
+@pytest.mark.parametrize(
+    "case",
+    _listing_cases("listing_indexes.json"),
+    ids=lambda case: case["name"],
+)
+def test_graph_index_listing_fixtures_read_as_their_expected_indexes(case):
+    listed = _list_indices_reply(to_python(case["listing"]))
+    assert [_listed_index(index) for index in listed] == case["expected"]

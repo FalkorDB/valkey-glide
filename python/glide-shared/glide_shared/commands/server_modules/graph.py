@@ -7,9 +7,10 @@ reply into a versioned tagged form, `[1, columns, rows, statistics]`, with each
 cell a `[tag, payload]` pair. This module turns that into Python values.
 """
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
+from enum import Enum
 from itertools import islice
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple, Union
 
 from glide_shared.constants import TEncodable
 from glide_shared.exceptions import RequestError
@@ -57,10 +58,11 @@ class _GraphRequest:
     """Internal: a typed graph request, one whose request type is a `Graph*`
     one and nothing else, so a client's `_graph_command` sends only a graph
     request. Each command adds a classmethod that builds its request. Not part
-    of the public API, and free to change."""
+    of the public API, and free to change. Its repr shows no argument:
+    queries, parameters and schema names can be private."""
 
     request_type: int
-    args: List[TEncodable]
+    args: List[TEncodable] = field(repr=False)
 
     def __post_init__(self) -> None:
         try:
@@ -96,6 +98,25 @@ class _GraphRequest:
             RequestType.GraphRoQuery,
             _request_args(graph, query, params, server_timeout),
         )
+
+    @classmethod
+    def create_index(cls, graph: TEncodable, index: "TIndex") -> "_GraphRequest":
+        """glide-core's `graph RANGE NODE|EDGE name property…`."""
+        _check_graph(graph)
+        return cls(RequestType.GraphCreateIndex, [graph] + _index_tokens(index))
+
+    @classmethod
+    def drop_index(cls, graph: TEncodable, index: "TIndex") -> "_GraphRequest":
+        """As `create_index`. A listed unsupported index keeps its kind word,
+        which glide-core refuses before sending."""
+        _check_graph(graph)
+        return cls(RequestType.GraphDropIndex, [graph] + _index_tokens(index))
+
+    @classmethod
+    def list_indices(cls, graph: TEncodable) -> "_GraphRequest":
+        """glide-core's `graph`."""
+        _check_graph(graph)
+        return cls(RequestType.GraphListIndices, [graph])
 
 
 def _request_args(
@@ -267,10 +288,11 @@ class GraphStatistics:
 
 
 class _FrozenSlots:
-    """Copy and pickle support for the frozen, slotted entities: the default
-    restores slots with `setattr`, which a frozen dataclass refuses. The state
-    is every dataclass field, so a dataclass subclass keeps its own fields and
-    its parents' (`__slots__` names only the class's own)."""
+    """Copy and pickle support for the frozen, slotted graph types (entities,
+    indexes and the like): the default restores slots with `setattr`, which a
+    frozen dataclass refuses. The state is every dataclass field, so a
+    dataclass subclass keeps its own fields and its parents' (`__slots__`
+    names only the class's own)."""
 
     __slots__: Tuple[str, ...] = ()
 
@@ -502,3 +524,239 @@ def _decode_query_reply(reply: Any) -> GraphResult:
         # UnicodeDecodeError's `object`), and `from None` would only hide it.
         message = "malformed graph reply"
     raise RequestError(message)
+
+
+# ---- Indexes ---------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Entity(_FrozenSlots):
+    """What an index is on: the nodes with a label, built with `node(label)`,
+    or the relationships of a type, built with `edge(relationship_type)`."""
+
+    # Slots without defaults work on every supported Python (`slots=True`
+    # needs 3.10).
+    __slots__ = ("kind", "name")
+
+    #: `"NODE"` or `"EDGE"`.
+    kind: str
+    #: The label or relationship type.
+    name: str
+
+
+def node(label: str) -> Entity:
+    """The nodes with `label`, as an index is on them.
+
+    A name can't be empty, or hold a backtick or a NUL byte; glide-core
+    refuses one when the index is created or dropped, before sending, with a
+    `RequestError` that never shows the name."""
+    return Entity("NODE", label)
+
+
+def edge(relationship_type: str) -> Entity:
+    """The relationships of `relationship_type`, as an index is on them.
+    Names are checked as `node` says."""
+    return Entity("EDGE", relationship_type)
+
+
+@dataclass(frozen=True)
+class RangeIndex(_FrozenSlots):
+    """A range index on one or more `properties` of `on`, in this order:
+    `RangeIndex(node("Person"), ["name", "age"])`.
+
+    glide-core checks it when it is created or dropped, before sending: no
+    properties, one given twice, or a name it can't write raises
+    `RequestError`, by position. Indexes compare by value: `properties` is
+    kept as a tuple, so an index built from a list equals one built from a
+    tuple and the listed one, and an index is hashable."""
+
+    __slots__ = ("on", "properties")
+
+    #: The label or relationship type.
+    on: Entity
+    #: The property keys, in order: given as a list or a tuple, kept as a
+    #: tuple.
+    properties: Union[List[str], Tuple[str, ...]]
+
+    def __post_init__(self) -> None:
+        # Another type is left as given, for `create_index` and `drop_index`
+        # to refuse with a TypeError.
+        if isinstance(self.properties, list):
+            object.__setattr__(self, "properties", tuple(self.properties))
+
+
+@dataclass(frozen=True)
+class UnsupportedIndex(_FrozenSlots):
+    """A listed index this client can't create or drop yet: a full-text,
+    vector or unknown kind, or one on an entity type it doesn't know. Only
+    `list_indices` returns it; dropping it raises glide-core's
+    `RequestError` before sending. A hand-built one with kind `"RANGE"` on
+    `"NODE"` or `"EDGE"` raises `TypeError` before sending: build a
+    `RangeIndex` instead."""
+
+    __slots__ = ("kind", "entity_type", "name", "properties")
+
+    #: The server's kind name, such as `"FULLTEXT"` or `"VECTOR"`.
+    kind: str
+    #: `"NODE"`, `"EDGE"`, or the server's word for an entity type this
+    #: client doesn't know.
+    entity_type: str
+    #: The label or relationship type.
+    name: str
+    #: The properties with an index of this kind.
+    properties: List[str]
+
+
+class IndexState(Enum):
+    """Whether an index is built."""
+
+    #: Built; queries use it.
+    OPERATIONAL = "OPERATIONAL"
+    #: Being built: `IndexStatus.indexed` of `IndexStatus.total` done.
+    UNDER_CONSTRUCTION = "UNDER_CONSTRUCTION"
+    #: A status this client doesn't know. The server's text isn't kept:
+    #: glide-core's bindings form doesn't carry it (the Rust client's does).
+    UNKNOWN = "UNKNOWN"
+
+
+@dataclass(frozen=True)
+class IndexStatus(_FrozenSlots):
+    """An index's build status. FalkorDB reports it per label or type."""
+
+    __slots__ = ("state", "indexed", "total")
+
+    #: Whether it is built.
+    state: IndexState
+    #: Entities indexed so far, while under construction; otherwise None.
+    indexed: Optional[int]
+    #: Entities to index, while under construction; otherwise None.
+    total: Optional[int]
+
+
+@dataclass(frozen=True)
+class GraphIndex(_FrozenSlots):
+    """A listed index: the index, the build status of its label or type, and
+    the server's `info` map for the label or type. It passes to `drop_index`
+    as is."""
+
+    __slots__ = ("index", "status", "info")
+
+    #: The index. A range index holds every range-indexed property of its
+    #: label or type.
+    index: Union[RangeIndex, UnsupportedIndex]
+    #: Whether it is built.
+    status: IndexStatus
+    #: The server's info map, decoded as query values are.
+    info: Any
+
+
+TIndex = Union[RangeIndex, UnsupportedIndex, GraphIndex]
+"""An index `create_index` and `drop_index` take: a `RangeIndex`, or a listed
+`GraphIndex` (or its `UnsupportedIndex`, which glide-core refuses)."""
+
+
+def _check_graph(graph: Any) -> None:
+    if not isinstance(graph, (str, bytes, bytearray, memoryview)):
+        raise TypeError(
+            "graph must be a str, bytes, bytearray or memoryview, "
+            f"not {type(graph).__name__}"
+        )
+
+
+def _schema_name(name: Any, what: str) -> bytes:
+    """`name` as UTF-8. The errors name the type, never the text, and are
+    raised outside the `except`: a UnicodeEncodeError keeps the string."""
+    if not isinstance(name, str):
+        raise TypeError(f"{what} must be a str, not {type(name).__name__}")
+    try:
+        return str.encode(name, "utf-8")
+    except UnicodeEncodeError:
+        pass
+    raise TypeError(f"{what} must be valid UTF-8")
+
+
+def _property_tokens(properties: Any) -> List[bytes]:
+    # A str is a sequence too: refuse it rather than index each character.
+    if not isinstance(properties, (list, tuple)):
+        raise TypeError(
+            "properties must be a list or tuple of str, "
+            f"not {type(properties).__name__}"
+        )
+    return [_schema_name(key, "a property") for key in properties]
+
+
+def _index_tokens(index: Any) -> List[TEncodable]:
+    """glide-core's tokens for `index`, after the graph name. Types are checked
+    here; glide-core checks the names, the properties and the kind."""
+    if isinstance(index, GraphIndex):
+        index = index.index
+    if isinstance(index, RangeIndex):
+        on = index.on
+        if not isinstance(on, Entity):
+            raise TypeError(
+                "on must be an Entity, from node() or edge(), "
+                f"not {type(on).__name__}"
+            )
+        if on.kind not in ("NODE", "EDGE"):
+            raise TypeError('an Entity\'s kind must be "NODE" or "EDGE"')
+        name = _schema_name(on.name, "a label or relationship type")
+        return ["RANGE", on.kind, name, *_property_tokens(index.properties)]
+    if isinstance(index, UnsupportedIndex):
+        if index.kind == "RANGE" and index.entity_type in ("NODE", "EDGE"):
+            raise TypeError("an UnsupportedIndex comes only from list_indices")
+        return [
+            _schema_name(index.kind, "kind"),
+            _schema_name(index.entity_type, "entity_type"),
+            _schema_name(index.name, "name"),
+            *_property_tokens(index.properties),
+        ]
+    raise TypeError(
+        "index must be a RangeIndex or a listed GraphIndex, "
+        f"not {type(index).__name__}"
+    )
+
+
+_INDEX_STATES = {state.value.encode(): state for state in IndexState}
+
+
+def _graph_index(entry: Any) -> GraphIndex:
+    """One listed index: `[kind, entity, name, [property…], status, indexed,
+    total, info]`. Raises TypeError, ValueError, AttributeError or KeyError
+    for a shape core never sends."""
+    kind, entity, name, properties, status, indexed, total, info = entry
+    # Looked up as bytes, so an unknown status word isn't decoded.
+    state = _INDEX_STATES[status]
+    counts = (indexed, total)
+    if state is IndexState.UNDER_CONSTRUCTION:
+        if not all(type(n) is int for n in counts):
+            raise TypeError
+    elif counts != (None, None):
+        raise TypeError
+    names = [p.decode() for p in properties]
+    if kind == b"RANGE" and entity in (b"NODE", b"EDGE"):
+        index: Union[RangeIndex, UnsupportedIndex] = RangeIndex(
+            Entity(entity.decode(), name.decode()), tuple(names)
+        )
+    else:
+        index = UnsupportedIndex(kind.decode(), entity.decode(), name.decode(), names)
+    return GraphIndex(index, IndexStatus(state, indexed, total), _decode(*info))
+
+
+def _list_indices_reply(reply: Any) -> List[GraphIndex]:
+    """glide-core's listing: `[format version, [index…]]`, as
+    `glide-core/src/graph/ddl.rs` specifies it. A shape core never sends
+    raises one `RequestError` that quotes nothing and chains nothing: names
+    can be private."""
+    try:
+        version, entries = reply
+        if type(version) is not int:
+            raise TypeError
+        if version != _GRAPH_REPLY_FORMAT_VERSION:
+            raise RequestError(
+                f"graph reply format {version}; this client supports "
+                f"{_GRAPH_REPLY_FORMAT_VERSION}"
+            )
+        return [_graph_index(entry) for entry in entries]
+    except (_UnknownTag, TypeError, ValueError, AttributeError, KeyError):
+        pass
+    raise RequestError("malformed graph index listing")
