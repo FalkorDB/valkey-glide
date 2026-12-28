@@ -1965,7 +1965,8 @@ impl Client {
 
     /// Creates a graph constraint with `GRAPH.CONSTRAINT CREATE` and returns
     /// FalkorDB's status, [`crate::graph::ConstraintStatus::Pending`]: the
-    /// server checks the existing data afterwards. A unique constraint needs
+    /// server checks the existing data afterwards, and
+    /// [`crate::graph::list_constraints`] shows the outcome. A unique constraint needs
     /// a range index on the same properties first. On a missing graph it
     /// creates the graph. `routing`, when given, names the one node to send it
     /// to; otherwise it goes to the graph's primary.
@@ -1973,7 +1974,9 @@ impl Client {
     /// # Errors
     ///
     /// As [`Self::send_graph_command`], plus `ClientError` for a graph name
-    /// with a NUL byte, before sending. FalkorDB's errors pass through
+    /// with a NUL byte, a listed constraint this client doesn't support, or a
+    /// listed name or property list it can't write (by position), all before
+    /// sending. FalkorDB's errors pass through
     /// unchanged and may quote the label, type or property name: a missing
     /// range index, a constraint that exists, a name that isn't an ASCII
     /// identifier.
@@ -1992,8 +1995,9 @@ impl Client {
         Ok(crate::graph::created_status(reply)?)
     }
 
-    /// Drops a graph constraint with `GRAPH.CONSTRAINT DROP`. On a missing
-    /// graph it fails and creates nothing.
+    /// Drops a graph constraint with `GRAPH.CONSTRAINT DROP`; a listed
+    /// constraint drops as listed. On a missing graph it fails and creates
+    /// nothing.
     ///
     /// # Errors
     ///
@@ -2046,11 +2050,20 @@ impl Client {
         if let Some(call) = crate::graph::ConstraintCall::of(cmd) {
             use crate::graph::ConstraintCall;
             call.prepare(cmd, routing.as_ref())?;
-            let reply = self.send_constraint_command(cmd, routing).await?;
-            return Ok(match call {
-                ConstraintCall::Create => ConstraintCall::shape_created(reply)?,
-                ConstraintCall::Drop => ConstraintCall::shape_dropped(reply)?,
-            });
+            return match call {
+                ConstraintCall::List => {
+                    let reply = self.send_graph_query(cmd, routing, 0).await?;
+                    Ok(ConstraintCall::shape_listing(reply)?)
+                }
+                ConstraintCall::Create => {
+                    let reply = self.send_constraint_command(cmd, routing).await?;
+                    Ok(ConstraintCall::shape_created(reply)?)
+                }
+                ConstraintCall::Drop => {
+                    let reply = self.send_constraint_command(cmd, routing).await?;
+                    Ok(ConstraintCall::shape_dropped(reply)?)
+                }
+            };
         }
         let prefix_len = crate::graph::prepare(cmd, routing.as_ref())?;
         self.send_graph_query(cmd, routing, prefix_len)
@@ -6828,7 +6841,11 @@ mod tests {
             crate::request_type::RequestType::GraphCreateConstraint,
             &["g", "MANDATORY", "NODE", "L", "p"],
         );
-        for mut cmd in [marked_graph_query(), index, constraint] {
+        let listing = marked_index_call(
+            crate::request_type::RequestType::GraphListConstraints,
+            &["g"],
+        );
+        for mut cmd in [marked_graph_query(), index, constraint, listing] {
             let err = rt
                 .block_on(client.send_command(&mut cmd, Some(route.clone())))
                 .unwrap_err();
@@ -6866,6 +6883,7 @@ mod tests {
                 RequestType::GraphDropConstraint,
                 &["g", "EXISTS", "NODE", "L", "p"],
             ),
+            (RequestType::GraphListConstraints, &["g", "extra"]),
         ] {
             let mut cmd = marked_index_call(request, args);
             let err = rt

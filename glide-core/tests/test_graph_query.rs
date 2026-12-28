@@ -24,7 +24,7 @@ mod utilities;
 use glide_core::graph::{
     Constraint, ConstraintStatus, Entity, GRAPH_REPLY_FORMAT_VERSION, GraphMap, GraphParam,
     GraphParams, GraphQuery, GraphQueryKind, GraphReply, GraphValue, Index, Label, PropKey,
-    RelType, decode_query_reply,
+    RelType, decode_query_reply, list_constraints, list_constraints_query,
 };
 use redis::Value;
 use serde_json::{Value as Json, json};
@@ -2709,6 +2709,259 @@ mod graph_query {
             assert_eq!(exists, Value::Int(0));
         });
     }
+
+    /// `graph`'s constraints listed on `path`: each one's drop tokens, then
+    /// its status word; sorted.
+    async fn listed_on(path: Path, client: &mut Client, graph: &str) -> Vec<Vec<String>> {
+        let text = |v: &Value| match v {
+            Value::BulkString(b) => String::from_utf8(b.to_vec()).unwrap(),
+            other => panic!("a string, got {other:?}"),
+        };
+        let mut listed: Vec<Vec<String>> = match path {
+            Path::Bindings => {
+                let call = index_call(RequestType::GraphListConstraints, &[graph]);
+                let Value::Array(parts) = send(client, call).await.unwrap() else {
+                    panic!("a listing");
+                };
+                assert_eq!(parts[0], Value::Int(GRAPH_REPLY_FORMAT_VERSION));
+                let Value::Array(entries) = &parts[1] else {
+                    panic!("entries, got {:?}", parts[1]);
+                };
+                entries
+                    .iter()
+                    .map(|entry| {
+                        let Value::Array(fields) = entry else {
+                            panic!("an entry, got {entry:?}");
+                        };
+                        let Value::Array(properties) = &fields[3] else {
+                            panic!("properties, got {:?}", fields[3]);
+                        };
+                        let mut tokens: Vec<String> = fields[..3].iter().map(text).collect();
+                        tokens.extend(properties.iter().map(text));
+                        tokens.push(text(&fields[4]));
+                        tokens
+                    })
+                    .collect()
+            }
+            Path::Rust => {
+                let query = list_constraints_query(graph).unwrap();
+                let reply = client.send_graph_command(&query, None).await.unwrap();
+                list_constraints(reply)
+                    .unwrap()
+                    .into_iter()
+                    .map(|listed| {
+                        let (kind, covered) = match &listed.constraint {
+                            Constraint::Unique(c) => ("UNIQUE", c),
+                            Constraint::Mandatory(c) => ("MANDATORY", c),
+                            other => panic!("{other:?}"),
+                        };
+                        let (entity, name) = match covered.on() {
+                            Entity::Node(label) => ("NODE", label.as_str()),
+                            Entity::Edge(rel_type) => ("EDGE", rel_type.as_str()),
+                        };
+                        let mut tokens = texts(&[kind, entity, name]);
+                        tokens.extend(covered.properties().iter().map(|p| p.as_str().into()));
+                        tokens.push(
+                            match listed.status {
+                                ConstraintStatus::Operational => "OPERATIONAL",
+                                ConstraintStatus::Failed => "FAILED",
+                                ConstraintStatus::UnderConstruction => "UNDER_CONSTRUCTION",
+                                ref other => panic!("{other:?}"),
+                            }
+                            .into(),
+                        );
+                        tokens
+                    })
+                    .collect()
+            }
+        };
+        listed.sort();
+        listed
+    }
+
+    /// The listing once FalkorDB has checked every constraint's data.
+    async fn settled_on(path: Path, client: &mut Client, graph: &str) -> Vec<Vec<String>> {
+        for _ in 0..100 {
+            let listing = listed_on(path, client, graph).await;
+            if listing
+                .iter()
+                .all(|c| c.last().unwrap() != "UNDER_CONSTRUCTION")
+            {
+                return listing;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("constraints still building on {graph}");
+    }
+
+    /// Created constraints are listed operational, with their drop tokens.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_constraints_are_listed_operational(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+        #[values(Path::Bindings, Path::Rust)] path: Path,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("constraint-list");
+            create_range(&mut client, &graph, "NODE", "Person", &["email"]).await;
+            let unique = ["UNIQUE", "NODE", "Person", "email"];
+            let mandatory = ["MANDATORY", "EDGE", "KNOWS", "since", "weight"];
+            for tokens in [&unique[..], &mandatory] {
+                create_on(Path::Bindings, &mut client, &graph, tokens).await;
+            }
+            assert_eq!(
+                settled_on(path, &mut client, &graph).await,
+                [
+                    texts(&[
+                        "MANDATORY",
+                        "EDGE",
+                        "KNOWS",
+                        "since",
+                        "weight",
+                        "OPERATIONAL"
+                    ]),
+                    texts(&["UNIQUE", "NODE", "Person", "email", "OPERATIONAL"]),
+                ]
+            );
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// Listed constraints drop as listed: their tokens through the bindings,
+    /// the listed values through the Rust path.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_listed_constraints_drop_as_listed(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+        #[values(Path::Bindings, Path::Rust)] path: Path,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("constraint-list-drop");
+            create_range(&mut client, &graph, "NODE", "Person", &["email"]).await;
+            for tokens in [
+                &["UNIQUE", "NODE", "Person", "email"][..],
+                &["MANDATORY", "EDGE", "KNOWS", "since"],
+            ] {
+                create_on(Path::Bindings, &mut client, &graph, tokens).await;
+            }
+            match path {
+                Path::Bindings => {
+                    for mut listed in settled_on(path, &mut client, &graph).await {
+                        listed.pop();
+                        let tokens: Vec<&str> = listed.iter().map(String::as_str).collect();
+                        drop_on(path, &mut client, &graph, &tokens).await;
+                    }
+                }
+                Path::Rust => {
+                    let query = list_constraints_query(graph.as_str()).unwrap();
+                    let reply = client.send_graph_command(&query, None).await.unwrap();
+                    for listed in list_constraints(reply).unwrap() {
+                        let dropped = client.send_graph_drop_constraint(
+                            graph.as_str(),
+                            &listed.constraint,
+                            None,
+                        );
+                        dropped.await.unwrap();
+                    }
+                }
+            }
+            assert_eq!(
+                constraints(&mut client, &graph).await,
+                Vec::<Vec<String>>::new()
+            );
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// A mandatory constraint that the existing data breaks lists as failed.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_a_constraint_the_data_breaks_lists_as_failed(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("constraint-failed");
+            let seeded = run(
+                &mut client,
+                RequestType::GraphQuery,
+                &graph,
+                "CREATE (:L {a: 1}), (:L)",
+            );
+            seeded.await.unwrap();
+            let tokens = ["MANDATORY", "NODE", "L", "a"];
+            create_on(Path::Bindings, &mut client, &graph, &tokens).await;
+            assert_eq!(
+                settled_on(Path::Bindings, &mut client, &graph).await,
+                [texts(&["MANDATORY", "NODE", "L", "a", "FAILED"])]
+            );
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// Listing the constraints of a graph that doesn't exist returns the
+    /// server's error and leaves no empty graph behind.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_listing_the_constraints_of_a_missing_graph_fails_without_creating_it(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("constraint-list-missing");
+            let call = index_call(RequestType::GraphListConstraints, &[&graph]);
+            let err = send(&mut client, call).await.unwrap_err();
+            assert!(err.is_server_reply(), "{err}");
+            assert!(err.to_string().contains("empty key"), "{err}");
+            let exists = send(&mut client, raw(&["EXISTS", &graph])).await.unwrap();
+            assert_eq!(exists, Value::Int(0));
+        });
+    }
+
+    /// The bindings' constraint listing is a `GRAPH.RO_QUERY`, so it follows
+    /// the read-from setting.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_typed_list_constraints_follows_read_from(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut writer = connect(servers, protocol).await;
+            let graph = graph_name("constraint-read-from");
+            seed(&mut writer, &graph).await;
+            for (read_from, expected) in [(None, (5, 0)), (Some(ReadFrom::PreferReplica), (0, 5))] {
+                let mut reader = connect_with(servers, protocol, read_from, false).await;
+                reset_stats(servers);
+                for _ in 0..5 {
+                    let call = index_call(RequestType::GraphListConstraints, &[&graph]);
+                    send(&mut reader, call).await.unwrap();
+                }
+                assert_eq!(
+                    calls_by_role(servers, "graph.RO_QUERY"),
+                    expected,
+                    "read_from {read_from:?}: (primary, replica) calls"
+                );
+            }
+            delete(&mut writer, &graph).await;
+        });
+    }
 }
 
 /// The graph hook gives the bindings a listing's shaped form, not the
@@ -2902,5 +3155,67 @@ fn a_queued_constraint_call_is_reported() {
             assert_eq!(err.kind(), redis::ErrorKind::ClientError, "{err}");
             assert!(err.to_string().contains("queued"), "{err}");
         }
+    });
+}
+
+/// The graph hook gives the bindings a constraint listing's shaped form, not
+/// the query's tagged form. A mock server stands in for FalkorDB.
+#[test]
+fn a_typed_constraint_listing_returns_the_listing_form_to_the_bindings() {
+    use glide_core::client::Client;
+    use glide_core::request_type::RequestType;
+    use std::collections::HashMap;
+    use utilities::mocks::{Mock, ServerMock};
+    use utilities::*;
+    let bulk = |s: &str| Value::BulkString(s.as_bytes().to_vec().into());
+    let cell = |tag: i64, v: Value| Value::Array(vec![Value::Int(tag), v]);
+    let header = ["type", "label", "properties", "entitytype", "status"]
+        .iter()
+        .map(|c| Value::Array(vec![Value::Int(1), bulk(c)]))
+        .collect();
+    let row = Value::Array(vec![
+        cell(2, bulk("MANDATORY")),
+        cell(2, bulk("KNOWS")),
+        cell(6, Value::Array(vec![cell(2, bulk("since"))])),
+        cell(2, bulk("RELATIONSHIP")),
+        cell(2, bulk("OPERATIONAL")),
+    ]);
+    let mut reply = Vec::new();
+    encode_value(
+        &Value::Array(vec![
+            Value::Array(header),
+            Value::Array(vec![row]),
+            Value::Array(vec![]),
+        ]),
+        &mut reply,
+    )
+    .unwrap();
+    let scripts = HashMap::from([(
+        "GRAPH.RO_QUERY".to_string(),
+        vec![String::from_utf8(reply).unwrap()],
+    )]);
+    let responses = HashMap::from([(
+        "*2\r\n$4\r\nINFO\r\n$11\r\nREPLICATION\r\n".to_string(),
+        Value::BulkString(b"role:master\r\nconnected_slaves:0\r\n".to_vec().into()),
+    )]);
+    let mock = ServerMock::new_with_command_scripts(responses, scripts);
+    block_on_all(async {
+        let request = create_connection_request(&mock.get_addresses(), &Default::default());
+        let mut client = Client::new(request.into(), None).await.unwrap();
+        let mut cmd = RequestType::GraphListConstraints.get_command().unwrap();
+        cmd.arg("g");
+        assert_eq!(
+            client.send_command(&mut cmd, None).await.unwrap(),
+            Value::Array(vec![
+                Value::Int(GRAPH_REPLY_FORMAT_VERSION),
+                Value::Array(vec![Value::Array(vec![
+                    bulk("MANDATORY"),
+                    bulk("EDGE"),
+                    bulk("KNOWS"),
+                    Value::Array(vec![bulk("since")]),
+                    bulk("OPERATIONAL"),
+                ])]),
+            ])
+        );
     });
 }
