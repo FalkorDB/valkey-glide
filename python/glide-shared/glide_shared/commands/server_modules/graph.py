@@ -7,7 +7,7 @@ reply into a versioned tagged form, `[1, columns, rows, statistics]`, with each
 cell a `[tag, payload]` pair. This module turns that into Python values.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from itertools import islice
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple
 
@@ -266,16 +266,18 @@ class GraphStatistics:
 
 class _FrozenSlots:
     """Copy and pickle support for the frozen, slotted entities: the default
-    restores slots with `setattr`, which a frozen dataclass refuses."""
+    restores slots with `setattr`, which a frozen dataclass refuses. The state
+    is every dataclass field, so a dataclass subclass keeps its own fields and
+    its parents' (`__slots__` names only the class's own)."""
 
     __slots__: Tuple[str, ...] = ()
 
     def __getstate__(self) -> Tuple[Any, ...]:
-        return tuple(getattr(self, name) for name in self.__slots__)
+        return tuple(getattr(self, f.name) for f in fields(self))  # type: ignore[arg-type]
 
     def __setstate__(self, state: Tuple[Any, ...]) -> None:
-        for name, value in zip(self.__slots__, state):
-            object.__setattr__(self, name, value)
+        for f, value in zip(fields(self), state):  # type: ignore[arg-type]
+            object.__setattr__(self, f.name, value)
 
 
 @dataclass(frozen=True)
