@@ -21,10 +21,12 @@
 //! are never marked, so they go out unchanged and keep their raw replies.
 //!
 //! Index calls are typed queries too. Rust callers build an [`Index`] and
-//! send [`Index::create_query`] or [`Index::drop_query`]; the bindings send
-//! `GraphCreateIndex` and `GraphDropIndex` with tokens that core turns into
-//! the same queries (the `ddl` module). Only range indexes so far; full-text,
-//! vector and CCH indexes come later.
+//! send [`Index::create_query`] or [`Index::drop_query`], and list them with
+//! [`list_indices_query`] and [`list_indices`]; the bindings send
+//! `GraphCreateIndex`, `GraphDropIndex` and `GraphListIndices` with tokens
+//! that core turns into the same queries (the `ddl` module). Only range
+//! indexes can be created and dropped so far; full-text, vector and CCH
+//! indexes come later.
 //!
 //! # Limits
 //!
@@ -59,7 +61,10 @@ pub(crate) use decode::decode_reply;
 pub(crate) use error::{GraphError, GraphResult, UnsupportedPlace};
 pub(crate) use params::hide_parameter_values;
 
-pub use ddl::{Entity, Index, RangeIndex};
+pub use ddl::{
+    Entity, GraphIndex, Index, IndexStatus, RangeIndex, UnsupportedIndex, list_indices,
+    list_indices_query,
+};
 /// Decodes a compact `GRAPH.QUERY` or `GRAPH.RO_QUERY` reply, as the graph
 /// hook does. Public only for the shared fixture tests; not a stable API.
 #[doc(hidden)]
@@ -466,6 +471,7 @@ mod tests {
             "graph.query",
             "GRAPH.CREATE_INDEX",
             "GRAPH.DROP_INDEX",
+            "GRAPH.LIST_INDICES",
         ] {
             assert!(RequestType::from_command_name(name).is_none(), "{name}");
         }
@@ -474,6 +480,7 @@ mod tests {
             RequestType::GraphRoQuery,
             RequestType::GraphCreateIndex,
             RequestType::GraphDropIndex,
+            RequestType::GraphListIndices,
         ] {
             assert!(matches!(
                 request.compression_behavior(),
@@ -494,6 +501,7 @@ mod tests {
             (2202, RequestType::GraphRoQuery),
             (2210, RequestType::GraphCreateIndex),
             (2211, RequestType::GraphDropIndex),
+            (2212, RequestType::GraphListIndices),
         ] {
             assert_eq!(request as u32, number);
             let from_protobuf = RequestType::from(

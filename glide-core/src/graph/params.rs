@@ -471,7 +471,9 @@ macro_rules! schema_name {
         $(#[$doc])*
         ///
         /// Checked when built: not empty, and no backtick (Cypher can't escape
-        /// one) or NUL byte. Its field is private.
+        /// one) or NUL byte. A name in a listed index is kept as FalkorDB
+        /// sent it, and checked when that index is created or dropped. Its
+        /// field is private.
         #[derive(Clone, Debug, PartialEq, Eq, Hash)]
         pub struct $name(String);
 
@@ -490,6 +492,17 @@ macro_rules! schema_name {
             pub(crate) fn checked(name: String) -> GraphResult<Self> {
                 check_name(&name).map_err(|m| invalid(format!("{}: {m}", $what)))?;
                 Ok($name(name))
+            }
+
+            /// A name as FalkorDB lists it, kept as sent: creating or
+            /// dropping an index checks it again.
+            pub(crate) fn unchecked(name: String) -> Self {
+                $name(name)
+            }
+
+            /// Checks a name built by `unchecked`.
+            pub(crate) fn check(&self) -> GraphResult<()> {
+                check_name(&self.0).map_err(|m| invalid(format!("{}: {m}", $what)))
             }
 
             /// The name, as given.
