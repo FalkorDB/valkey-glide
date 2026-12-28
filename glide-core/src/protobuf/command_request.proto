@@ -504,6 +504,10 @@ enum RequestType {
     GraphList                      = 2203;
     GraphConfigGet                 = 2204;
     GraphConfigSet                 = 2205;
+    GraphUdfLoad                   = 2206;
+    GraphUdfList                   = 2207;
+    GraphUdfDelete                 = 2208;
+    GraphUdfFlush                  = 2209;
 }
 
 message Command {

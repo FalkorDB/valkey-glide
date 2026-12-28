@@ -1968,26 +1968,35 @@ impl Client {
             .await
     }
 
-    /// Sends a server-wide graph command, `GRAPH.LIST` or `GRAPH.CONFIG GET` /
-    /// `SET`, and returns the reply each [`crate::graph::GraphAdminCommand`]
-    /// constructor describes, the same form the bindings get for
-    /// `RequestType::GraphList`, `GraphConfigGet` and `GraphConfigSet`.
+    /// Sends a server-wide graph command, `GRAPH.LIST`, `GRAPH.CONFIG GET` /
+    /// `SET` or `GRAPH.UDF LOAD` / `LIST` / `DELETE` / `FLUSH`, and returns
+    /// the reply each [`crate::graph::GraphAdminCommand`] constructor
+    /// describes, the same form the bindings get for `RequestType::GraphList`,
+    /// `GraphConfigGet`, `GraphConfigSet` and the `GraphUdf*` types.
     ///
     /// Without `routing`, a cluster client's routing table sends it:
     /// `GRAPH.LIST` to every primary, merged; `GRAPH.CONFIG GET` to a random
-    /// node; `GRAPH.CONFIG SET` to every node, replicas included. Under a
-    /// multi-node route, whatever reply policy it carries, core checks each
-    /// node's reply for `QUEUED`, then merges them as the command's own
-    /// policy would. A standalone client ignores `routing`: it sends
-    /// `GRAPH.CONFIG SET` to the primary and every replica it knows, and the
-    /// other two by its read-from setting.
+    /// node; `GRAPH.CONFIG SET` to every node, replicas included; `GRAPH.UDF
+    /// LOAD`, `DELETE` and `FLUSH` to every primary, all of which must
+    /// succeed; `GRAPH.UDF LIST` to a random primary. Under a multi-node
+    /// route, whatever reply policy it carries, core checks each node's reply
+    /// for `QUEUED`, then merges them as the command's own policy would. A
+    /// standalone client ignores `routing`: it sends `GRAPH.CONFIG SET` to the
+    /// primary and every replica it knows, `GRAPH.LIST` and `GRAPH.CONFIG GET`
+    /// by its read-from setting, and `GRAPH.UDF` to the primary.
     ///
     /// # Errors
     ///
     /// As [`Self::send_graph_command`]: refused before sending while a raw
     /// `MULTI` is open, `ClientError` if the server (or one node of several)
-    /// queued it, and the server's own errors (an unknown field, one that
-    /// can't be set at run time) unchanged.
+    /// queued it, and the server's own errors unchanged: an unknown field, a
+    /// library that exists or doesn't, a script that doesn't load. Those can
+    /// name the library, as FalkorDB writes them.
+    ///
+    /// A multi-node write that fails on some nodes returns one node's error,
+    /// and the nodes that succeeded keep the change: a UDF load stays loaded
+    /// there (load it again with `replace`), and a retried UDF delete reports
+    /// `does not exist` from the nodes that already deleted it.
     pub async fn send_graph_admin_command(
         &mut self,
         command: &crate::graph::GraphAdminCommand,
@@ -2012,7 +2021,7 @@ impl Client {
         // First, so a refused command is left as it was given.
         self.refuse_typed_graph_call_in_multi()?;
         if let Some(kind) = crate::graph::GraphAdminKind::of(cmd) {
-            crate::graph::check_admin_args(kind, cmd)?;
+            crate::graph::prepare_admin(kind, cmd)?;
             return self.send_graph_admin(cmd, kind, routing).await;
         }
         let prefix_len = crate::graph::prepare(cmd, routing.as_ref())?;
@@ -6811,6 +6820,13 @@ mod tests {
             (RequestType::GraphList, &["extra"][..]),
             (RequestType::GraphConfigGet, &[]),
             (RequestType::GraphConfigSet, &["TIMEOUT"]),
+            (RequestType::GraphUdfLoad, &["lib"]),
+            (
+                RequestType::GraphUdfList,
+                &["LIBRARY", "lib", "WITHCODE", "x"],
+            ),
+            (RequestType::GraphUdfDelete, &[]),
+            (RequestType::GraphUdfFlush, &["x"]),
         ] {
             let mut cmd = request.get_command().unwrap();
             for arg in args {

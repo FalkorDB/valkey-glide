@@ -2279,6 +2279,448 @@ mod graph_query {
                 );
             });
         }
+
+        /// A script that registers `f`, and one that registers `g`.
+        const SCRIPT_F: &str = "function f(x){return x;} falkor.register('f', f);";
+        const SCRIPT_G: &str = "function g(x){return x;} falkor.register('g', g);";
+
+        /// Removes every UDF library from `servers`' primaries, raw. Replicas
+        /// refuse `GRAPH.UDF` and follow their primary.
+        fn flush_udfs(servers: Servers) {
+            for addr in addresses(servers) {
+                let mut connection = node(&addr).get_connection(None).unwrap();
+                let _: RedisResult<Value> = raw(&["GRAPH.UDF", "FLUSH"]).query(&mut connection);
+            }
+        }
+
+        /// Starts a test with no UDF library, and leaves none when dropped,
+        /// also after a test that failed halfway.
+        struct NoUdfs(Servers);
+
+        impl NoUdfs {
+            fn new(servers: Servers) -> Self {
+                flush_udfs(servers);
+                NoUdfs(servers)
+            }
+        }
+
+        impl Drop for NoUdfs {
+            fn drop(&mut self) {
+                flush_udfs(self.0);
+            }
+        }
+
+        /// The primaries of `servers`, by `ROLE`.
+        fn primaries(servers: Servers) -> Vec<ConnectionAddr> {
+            addresses(servers)
+                .into_iter()
+                .filter(|addr| match send_to(addr, &["ROLE"]) {
+                    Value::Array(parts) => info_text(parts[0].clone()) == "master",
+                    other => panic!("ROLE: unexpected {other:?}"),
+                })
+                .collect()
+        }
+
+        /// The library names on each primary of the test cluster, read raw.
+        fn libraries_on_each_primary() -> Vec<Vec<String>> {
+            primaries(Servers::Cluster)
+                .iter()
+                .map(|addr| {
+                    let Value::Array(entries) = send_to(addr, &["GRAPH.UDF", "LIST"]) else {
+                        panic!("an array");
+                    };
+                    entries
+                        .into_iter()
+                        .map(|entry| match entry {
+                            Value::Array(flat) => info_text(flat[1].clone()),
+                            other => panic!("a flat entry, got {other:?}"),
+                        })
+                        .collect()
+                })
+                .collect()
+        }
+
+        /// One `GRAPH.UDF LIST` entry as core shapes it.
+        fn library(name: &str, functions: &[&str], code: Option<&str>) -> Value {
+            let mut entry = vec![
+                (bulk("library_name"), bulk(name)),
+                (
+                    bulk("functions"),
+                    Value::Array(functions.iter().map(|f| bulk(f)).collect()),
+                ),
+            ];
+            if let Some(code) = code {
+                entry.push((bulk("library_code"), bulk(code)));
+            }
+            Value::Map(entry)
+        }
+
+        /// Loads `libf` and `libg`, in this order, through the request type.
+        async fn load_both(client: &mut Client) {
+            for (name, script) in [("libf", SCRIPT_F), ("libg", SCRIPT_G)] {
+                let load = typed_admin(RequestType::GraphUdfLoad, &[name, script]);
+                assert_eq!(send(client, load).await.unwrap(), Value::Okay);
+            }
+        }
+
+        async fn list(client: &mut Client, args: &[&str]) -> Value {
+            send(client, typed_admin(RequestType::GraphUdfList, args))
+                .await
+                .unwrap()
+        }
+
+        /// `GRAPH.UDF LIST` returns an array of maps, the same in both
+        /// protocols, in load order.
+        #[rstest]
+        #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+        #[serial_test::serial]
+        #[timeout(TEST_TIMEOUT)]
+        fn test_udf_list_returns_the_libraries_in_load_order(
+            #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+            #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+        ) {
+            block_on_all(async {
+                let _clean = NoUdfs::new(servers);
+                let mut client = connect(servers, protocol).await;
+                load_both(&mut client).await;
+                assert_eq!(
+                    list(&mut client, &[]).await,
+                    Value::Array(vec![
+                        library("libf", &["f"], None),
+                        library("libg", &["g"], None),
+                    ])
+                );
+            });
+        }
+
+        /// `WITHCODE` adds each library's code.
+        #[rstest]
+        #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+        #[serial_test::serial]
+        #[timeout(TEST_TIMEOUT)]
+        fn test_udf_list_withcode_adds_the_code(
+            #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+            #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+        ) {
+            block_on_all(async {
+                let _clean = NoUdfs::new(servers);
+                let mut client = connect(servers, protocol).await;
+                load_both(&mut client).await;
+                assert_eq!(
+                    list(&mut client, &["WITHCODE"]).await,
+                    Value::Array(vec![
+                        library("libf", &["f"], Some(SCRIPT_F)),
+                        library("libg", &["g"], Some(SCRIPT_G)),
+                    ])
+                );
+            });
+        }
+
+        /// `LIBRARY name` lists that library alone.
+        #[rstest]
+        #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+        #[serial_test::serial]
+        #[timeout(TEST_TIMEOUT)]
+        fn test_udf_list_filters_by_library(
+            #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+            #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+        ) {
+            block_on_all(async {
+                let _clean = NoUdfs::new(servers);
+                let mut client = connect(servers, protocol).await;
+                load_both(&mut client).await;
+                assert_eq!(
+                    list(&mut client, &["LIBRARY", "libg"]).await,
+                    Value::Array(vec![library("libg", &["g"], None)])
+                );
+            });
+        }
+
+        /// A filter that names no library lists nothing, without an error.
+        #[rstest]
+        #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+        #[serial_test::serial]
+        #[timeout(TEST_TIMEOUT)]
+        fn test_udf_list_of_an_unknown_library_is_empty(
+            #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        ) {
+            block_on_all(async {
+                let _clean = NoUdfs::new(servers);
+                let mut client = connect(servers, ProtocolVersion::RESP3).await;
+                load_both(&mut client).await;
+                assert_eq!(
+                    list(&mut client, &["LIBRARY", "no_such_lib"]).await,
+                    Value::Array(vec![])
+                );
+            });
+        }
+
+        /// `GraphAdminCommand` and the request types send the same commands
+        /// and return the same replies.
+        #[rstest]
+        #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+        #[serial_test::serial]
+        #[timeout(TEST_TIMEOUT)]
+        fn test_udf_calls_return_the_same_on_both_paths(
+            #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+            #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+        ) {
+            block_on_all(async {
+                let _clean = NoUdfs::new(servers);
+                let mut client = connect(servers, protocol).await;
+                for (name, script) in [("libf", SCRIPT_F), ("libg", SCRIPT_G)] {
+                    let load = GraphAdminCommand::udf_load(name, script, false).unwrap();
+                    let loaded = client.send_graph_admin_command(&load, None).await;
+                    assert_eq!(loaded.unwrap(), Value::Okay);
+                }
+                for (library, with_code, args) in [
+                    (None, false, &[][..]),
+                    (
+                        Some(&b"libg"[..]),
+                        true,
+                        &["LIBRARY", "libg", "WITHCODE"][..],
+                    ),
+                ] {
+                    let direct = GraphAdminCommand::udf_list(library, with_code).unwrap();
+                    let direct = client.send_graph_admin_command(&direct, None).await;
+                    assert_eq!(direct.unwrap(), list(&mut client, args).await, "{args:?}");
+                }
+            });
+        }
+
+        /// Loading a library that exists, without `REPLACE`, is the server's
+        /// error.
+        #[rstest]
+        #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+        #[serial_test::serial]
+        #[timeout(TEST_TIMEOUT)]
+        fn test_loading_an_existing_udf_library_is_a_server_error(
+            #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        ) {
+            block_on_all(async {
+                let _clean = NoUdfs::new(servers);
+                let mut client = connect(servers, ProtocolVersion::RESP3).await;
+                let first = typed_admin(RequestType::GraphUdfLoad, &["lib", SCRIPT_F]);
+                send(&mut client, first).await.unwrap();
+                let again = typed_admin(RequestType::GraphUdfLoad, &["lib", SCRIPT_G]);
+                let err = send(&mut client, again).await.unwrap_err();
+                assert!(err.is_server_reply(), "{err}");
+                assert!(err.to_string().contains("already registered"), "{err}");
+            });
+        }
+
+        /// `REPLACE` loads a library again, with its new functions.
+        #[rstest]
+        #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+        #[serial_test::serial]
+        #[timeout(TEST_TIMEOUT)]
+        fn test_replace_loads_a_udf_library_again(
+            #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        ) {
+            block_on_all(async {
+                let _clean = NoUdfs::new(servers);
+                let mut client = connect(servers, ProtocolVersion::RESP3).await;
+                let first = typed_admin(RequestType::GraphUdfLoad, &["lib", SCRIPT_F]);
+                send(&mut client, first).await.unwrap();
+                let replace = typed_admin(RequestType::GraphUdfLoad, &["REPLACE", "lib", SCRIPT_G]);
+                assert_eq!(send(&mut client, replace).await.unwrap(), Value::Okay);
+                assert_eq!(
+                    list(&mut client, &[]).await,
+                    Value::Array(vec![library("lib", &["g"], None)])
+                );
+            });
+        }
+
+        /// A `REPLACE` whose script doesn't load is the server's error, and the
+        /// old library stays, functions and code.
+        #[rstest]
+        #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+        #[serial_test::serial]
+        #[timeout(TEST_TIMEOUT)]
+        fn test_a_udf_script_that_fails_to_load_keeps_the_old_library(
+            #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        ) {
+            block_on_all(async {
+                let _clean = NoUdfs::new(servers);
+                let mut client = connect(servers, ProtocolVersion::RESP3).await;
+                let first = GraphAdminCommand::udf_load("lib", SCRIPT_F, false).unwrap();
+                client.send_graph_admin_command(&first, None).await.unwrap();
+                let bad = GraphAdminCommand::udf_load("lib", "not a script (((", true).unwrap();
+                let err = client
+                    .send_graph_admin_command(&bad, None)
+                    .await
+                    .unwrap_err();
+                assert!(err.is_server_reply(), "{err}");
+                assert!(err.to_string().contains("SyntaxError"), "{err}");
+                assert_eq!(
+                    list(&mut client, &["WITHCODE"]).await,
+                    Value::Array(vec![library("lib", &["f"], Some(SCRIPT_F))])
+                );
+            });
+        }
+
+        /// `DELETE` removes the library it names, and only that one.
+        #[rstest]
+        #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+        #[serial_test::serial]
+        #[timeout(TEST_TIMEOUT)]
+        fn test_udf_delete_removes_one_library(
+            #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        ) {
+            block_on_all(async {
+                let _clean = NoUdfs::new(servers);
+                let mut client = connect(servers, ProtocolVersion::RESP3).await;
+                load_both(&mut client).await;
+                let delete = typed_admin(RequestType::GraphUdfDelete, &["libf"]);
+                assert_eq!(send(&mut client, delete).await.unwrap(), Value::Okay);
+                assert_eq!(
+                    list(&mut client, &[]).await,
+                    Value::Array(vec![library("libg", &["g"], None)])
+                );
+            });
+        }
+
+        /// Deleting a library that doesn't exist is the server's error.
+        #[rstest]
+        #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+        #[serial_test::serial]
+        #[timeout(TEST_TIMEOUT)]
+        fn test_deleting_a_missing_udf_library_is_a_server_error(
+            #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        ) {
+            block_on_all(async {
+                let _clean = NoUdfs::new(servers);
+                let mut client = connect(servers, ProtocolVersion::RESP3).await;
+                let gone = GraphAdminCommand::udf_delete("no_such_lib").unwrap();
+                let err = client
+                    .send_graph_admin_command(&gone, None)
+                    .await
+                    .unwrap_err();
+                assert!(err.is_server_reply(), "{err}");
+                assert!(err.to_string().contains("does not exist"), "{err}");
+            });
+        }
+
+        /// `FLUSH` removes every library.
+        #[rstest]
+        #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+        #[serial_test::serial]
+        #[timeout(TEST_TIMEOUT)]
+        fn test_udf_flush_removes_every_library(
+            #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        ) {
+            block_on_all(async {
+                let _clean = NoUdfs::new(servers);
+                let mut client = connect(servers, ProtocolVersion::RESP3).await;
+                load_both(&mut client).await;
+                let flush = typed_admin(RequestType::GraphUdfFlush, &[]);
+                assert_eq!(send(&mut client, flush).await.unwrap(), Value::Okay);
+                assert_eq!(list(&mut client, &[]).await, Value::Array(vec![]));
+            });
+        }
+
+        /// In a cluster, a load reaches every primary.
+        #[rstest]
+        #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+        #[serial_test::serial]
+        #[timeout(TEST_TIMEOUT)]
+        fn test_a_udf_load_reaches_every_primary() {
+            block_on_all(async {
+                let _clean = NoUdfs::new(Servers::Cluster);
+                let mut client = connect(Servers::Cluster, ProtocolVersion::RESP3).await;
+                let load = GraphAdminCommand::udf_load("lib", SCRIPT_F, false).unwrap();
+                client.send_graph_admin_command(&load, None).await.unwrap();
+                let on_each = libraries_on_each_primary();
+                assert!(on_each.len() > 1, "{on_each:?}");
+                assert_eq!(on_each, vec![vec!["lib"]; on_each.len()]);
+            });
+        }
+
+        /// In a cluster, a delete reaches every primary.
+        #[rstest]
+        #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+        #[serial_test::serial]
+        #[timeout(TEST_TIMEOUT)]
+        fn test_a_udf_delete_reaches_every_primary() {
+            block_on_all(async {
+                let _clean = NoUdfs::new(Servers::Cluster);
+                let mut client = connect(Servers::Cluster, ProtocolVersion::RESP3).await;
+                load_both(&mut client).await;
+                let delete = typed_admin(RequestType::GraphUdfDelete, &["libf"]);
+                send(&mut client, delete).await.unwrap();
+                let on_each = libraries_on_each_primary();
+                assert_eq!(on_each, vec![vec!["libg"]; on_each.len()]);
+            });
+        }
+
+        /// In a cluster, a flush reaches every primary.
+        #[rstest]
+        #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+        #[serial_test::serial]
+        #[timeout(TEST_TIMEOUT)]
+        fn test_a_udf_flush_reaches_every_primary() {
+            block_on_all(async {
+                let _clean = NoUdfs::new(Servers::Cluster);
+                let mut client = connect(Servers::Cluster, ProtocolVersion::RESP3).await;
+                load_both(&mut client).await;
+                let flush = GraphAdminCommand::udf_flush();
+                client.send_graph_admin_command(&flush, None).await.unwrap();
+                let on_each = libraries_on_each_primary();
+                assert_eq!(on_each, vec![Vec::<String>::new(); on_each.len()]);
+            });
+        }
+
+        /// A loaded function runs on a graph on each shard.
+        #[rstest]
+        #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+        #[serial_test::serial]
+        #[timeout(TEST_TIMEOUT)]
+        fn test_a_udf_runs_on_every_shard() {
+            block_on_all(async {
+                let _clean = NoUdfs::new(Servers::Cluster);
+                let mut client = connect(Servers::Cluster, ProtocolVersion::RESP3).await;
+                let load = typed_admin(RequestType::GraphUdfLoad, &["lib", SCRIPT_F]);
+                send(&mut client, load).await.unwrap();
+                let graphs = create_graphs(&mut client, "udf").await;
+                for graph in &graphs {
+                    let reply = run(
+                        &mut client,
+                        RequestType::GraphQuery,
+                        graph,
+                        "RETURN lib.f(7)",
+                    )
+                    .await;
+                    assert!(reply.is_ok(), "{graph}: {reply:?}");
+                }
+                for graph in &graphs {
+                    delete(&mut client, graph).await;
+                }
+            });
+        }
+
+        /// A load that fails on one primary returns that node's error, and the
+        /// primaries that loaded the library keep it.
+        #[rstest]
+        #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+        #[serial_test::serial]
+        #[timeout(TEST_TIMEOUT)]
+        fn test_a_udf_load_that_fails_on_one_primary_stays_on_the_others() {
+            block_on_all(async {
+                let _clean = NoUdfs::new(Servers::Cluster);
+                let mut client = connect(Servers::Cluster, ProtocolVersion::RESP3).await;
+                let nodes = primaries(Servers::Cluster);
+                let raw_load = send_to(&nodes[0], &["GRAPH.UDF", "LOAD", "lib", SCRIPT_F]);
+                assert_eq!(raw_load, Value::Okay);
+                let load = GraphAdminCommand::udf_load("lib", SCRIPT_G, false).unwrap();
+                let err = client
+                    .send_graph_admin_command(&load, None)
+                    .await
+                    .unwrap_err();
+                assert!(err.is_server_reply(), "{err}");
+                assert!(err.to_string().contains("already registered"), "{err}");
+                assert_eq!(libraries_on_each_primary(), vec![vec!["lib"]; nodes.len()]);
+            });
+        }
     }
 }
 

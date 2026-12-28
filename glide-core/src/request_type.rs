@@ -454,6 +454,10 @@ pub enum RequestType {
     GraphList = 2203,
     GraphConfigGet = 2204,
     GraphConfigSet = 2205,
+    GraphUdfLoad = 2206,
+    GraphUdfList = 2207,
+    GraphUdfDelete = 2208,
+    GraphUdfFlush = 2209,
 }
 
 fn get_two_word_command(first: &str, second: &str) -> Cmd {
@@ -595,6 +599,10 @@ impl From<::protobuf::EnumOrUnknown<ProtobufRequestType>> for RequestType {
             ProtobufRequestType::GraphList => RequestType::GraphList,
             ProtobufRequestType::GraphConfigGet => RequestType::GraphConfigGet,
             ProtobufRequestType::GraphConfigSet => RequestType::GraphConfigSet,
+            ProtobufRequestType::GraphUdfLoad => RequestType::GraphUdfLoad,
+            ProtobufRequestType::GraphUdfList => RequestType::GraphUdfList,
+            ProtobufRequestType::GraphUdfDelete => RequestType::GraphUdfDelete,
+            ProtobufRequestType::GraphUdfFlush => RequestType::GraphUdfFlush,
             ProtobufRequestType::FunctionDelete => RequestType::FunctionDelete,
             ProtobufRequestType::FunctionDump => RequestType::FunctionDump,
             ProtobufRequestType::FunctionFlush => RequestType::FunctionFlush,
@@ -1212,6 +1220,18 @@ impl RequestType {
             )),
             RequestType::GraphConfigSet => Some(crate::graph::typed_admin_command(
                 crate::graph::GraphAdminKind::ConfigSet,
+            )),
+            RequestType::GraphUdfLoad => Some(crate::graph::typed_admin_command(
+                crate::graph::GraphAdminKind::UdfLoad,
+            )),
+            RequestType::GraphUdfList => Some(crate::graph::typed_admin_command(
+                crate::graph::GraphAdminKind::UdfList,
+            )),
+            RequestType::GraphUdfDelete => Some(crate::graph::typed_admin_command(
+                crate::graph::GraphAdminKind::UdfDelete,
+            )),
+            RequestType::GraphUdfFlush => Some(crate::graph::typed_admin_command(
+                crate::graph::GraphAdminKind::UdfFlush,
             )),
             RequestType::FunctionDelete => Some(get_two_word_command("FUNCTION", "DELETE")),
             RequestType::FunctionDump => Some(get_two_word_command("FUNCTION", "DUMP")),
