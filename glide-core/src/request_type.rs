@@ -455,6 +455,9 @@ pub enum RequestType {
     GraphCreateIndex = 2210,
     GraphDropIndex = 2211,
     GraphListIndices = 2212,
+    GraphCreateConstraint = 2213,
+    GraphDropConstraint = 2214,
+    GraphListConstraints = 2215,
 }
 
 fn get_two_word_command(first: &str, second: &str) -> Cmd {
@@ -596,6 +599,9 @@ impl From<::protobuf::EnumOrUnknown<ProtobufRequestType>> for RequestType {
             ProtobufRequestType::GraphCreateIndex => RequestType::GraphCreateIndex,
             ProtobufRequestType::GraphDropIndex => RequestType::GraphDropIndex,
             ProtobufRequestType::GraphListIndices => RequestType::GraphListIndices,
+            ProtobufRequestType::GraphCreateConstraint => RequestType::GraphCreateConstraint,
+            ProtobufRequestType::GraphDropConstraint => RequestType::GraphDropConstraint,
+            ProtobufRequestType::GraphListConstraints => RequestType::GraphListConstraints,
             ProtobufRequestType::FunctionDelete => RequestType::FunctionDelete,
             ProtobufRequestType::FunctionDump => RequestType::FunctionDump,
             ProtobufRequestType::FunctionFlush => RequestType::FunctionFlush,
@@ -1208,6 +1214,15 @@ impl RequestType {
             RequestType::GraphCreateIndex => Some(crate::graph::IndexCall::Create.typed_command()),
             RequestType::GraphDropIndex => Some(crate::graph::IndexCall::Drop.typed_command()),
             RequestType::GraphListIndices => Some(crate::graph::IndexCall::List.typed_command()),
+            RequestType::GraphCreateConstraint => {
+                Some(crate::graph::ConstraintCall::Create.typed_command())
+            }
+            RequestType::GraphDropConstraint => {
+                Some(crate::graph::ConstraintCall::Drop.typed_command())
+            }
+            RequestType::GraphListConstraints => {
+                Some(crate::graph::ConstraintCall::List.typed_command())
+            }
             RequestType::FunctionDelete => Some(get_two_word_command("FUNCTION", "DELETE")),
             RequestType::FunctionDump => Some(get_two_word_command("FUNCTION", "DUMP")),
             RequestType::FunctionFlush => Some(get_two_word_command("FUNCTION", "FLUSH")),

@@ -602,6 +602,35 @@ macro_rules! impl_graph_dispatch {
                     Ok(crate::commands::graph::CoreGraphReply::new(reply))
                 })
             }
+
+            fn glide_graph_create_constraint<'a>(
+                &'a self,
+                request: crate::commands::graph::ConstraintRequest,
+            ) -> ValkeyFuture<'a, crate::commands::graph::ConstraintStatus> {
+                let mut client = self.inner.clone();
+                let (graph, constraint) = request.into_parts();
+                Box::pin(async move {
+                    let status = client
+                        .send_graph_create_constraint(graph, &constraint, None)
+                        .await
+                        .map_err(GlideError::from_redis_error)?;
+                    crate::commands::graph::ConstraintStatus::from_core(status)
+                })
+            }
+
+            fn glide_graph_drop_constraint<'a>(
+                &'a self,
+                request: crate::commands::graph::ConstraintRequest,
+            ) -> ValkeyFuture<'a, ()> {
+                let mut client = self.inner.clone();
+                let (graph, constraint) = request.into_parts();
+                Box::pin(async move {
+                    client
+                        .send_graph_drop_constraint(graph, &constraint, None)
+                        .await
+                        .map_err(GlideError::from_redis_error)
+                })
+            }
         }
     };
 }
