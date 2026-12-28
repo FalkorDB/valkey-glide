@@ -1992,28 +1992,30 @@ mod graph_query {
         block_on_all(async {
             let mut client = connect(servers, protocol).await;
             let graph = graph_name("list-fulltext");
-            run(
-                &mut client,
-                RequestType::GraphQuery,
-                &graph,
+            for query in [
                 "CREATE FULLTEXT INDEX FOR (d:Doc) ON (d.text)",
-            )
-            .await
-            .unwrap();
-            let fulltext = tokens(&["FULLTEXT", "NODE", "Doc", "text"]);
-            assert_eq!(
-                list_tokens(&mut client, &graph).await,
-                std::slice::from_ref(&fulltext)
-            );
-            let err = drop_listed(&mut client, &graph, &fulltext)
-                .await
-                .unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::ClientError, "{err}");
-            assert!(err.to_string().contains("a FULLTEXT index can't"), "{err}");
-            let listed = rust_list(&mut client, &graph).await.remove(0);
-            let err = listed.index.drop_query(graph.as_str()).unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::ClientError, "{err}");
-            assert_eq!(list_tokens(&mut client, &graph).await, [fulltext]);
+                "CREATE FULLTEXT INDEX FOR ()-[r:REVIEWED]-() ON (r.text)",
+            ] {
+                run(&mut client, RequestType::GraphQuery, &graph, query)
+                    .await
+                    .unwrap();
+            }
+            // A relationship type lists as EDGE, as for a range index.
+            let fulltext = [
+                tokens(&["FULLTEXT", "EDGE", "REVIEWED", "text"]),
+                tokens(&["FULLTEXT", "NODE", "Doc", "text"]),
+            ];
+            assert_eq!(list_tokens(&mut client, &graph).await, fulltext);
+            for listed in &fulltext {
+                let err = drop_listed(&mut client, &graph, listed).await.unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::ClientError, "{err}");
+                assert!(err.to_string().contains("a FULLTEXT index can't"), "{err}");
+            }
+            for listed in rust_list(&mut client, &graph).await {
+                let err = listed.index.drop_query(graph.as_str()).unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::ClientError, "{err}");
+            }
+            assert_eq!(list_tokens(&mut client, &graph).await, fulltext);
             delete(&mut client, &graph).await;
         });
     }

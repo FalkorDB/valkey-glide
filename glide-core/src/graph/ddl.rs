@@ -586,7 +586,10 @@ impl GraphIndex {
             ),
             Index::Unsupported(other) => (
                 other.kind.as_str(),
-                other.entity_type.as_str(),
+                match other.entity_type.as_str() {
+                    "RELATIONSHIP" => "EDGE",
+                    entity_type => entity_type,
+                },
                 other.name.as_str(),
                 strings(&mut other.properties.iter().map(String::as_str)),
             ),
@@ -1238,6 +1241,26 @@ mod tests {
                 bulk("H"),
                 Value::Array(vec![bulk("t")]),
                 bulk("UNKNOWN"),
+                Value::Nil,
+                Value::Nil,
+            ])
+        );
+    }
+
+    #[test]
+    fn the_bindings_listing_form_names_a_relationship_type_edge_for_any_kind() {
+        let types = map(vec![("t", kinds(&["FULLTEXT"]))]);
+        let listed = one_row("R", types, "RELATIONSHIP", "OPERATIONAL")
+            .remove(0)
+            .into_value();
+        assert_eq!(
+            listed,
+            entry([
+                bulk("FULLTEXT"),
+                bulk("EDGE"),
+                bulk("R"),
+                Value::Array(vec![bulk("t")]),
+                bulk("OPERATIONAL"),
                 Value::Nil,
                 Value::Nil,
             ])
