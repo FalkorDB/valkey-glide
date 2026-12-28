@@ -264,18 +264,7 @@ impl Index {
             Index::Unsupported(other) => return Err(unsupported(other)),
         };
         // A listed index keeps the names FalkorDB sent.
-        match &range.on {
-            Entity::Node(label) => label.check()?,
-            Entity::Edge(rel_type) => rel_type.check()?,
-        }
-        for (i, key) in range.properties.iter().enumerate() {
-            key.check().map_err(|err| match err {
-                GraphError::Invalid(detail) => {
-                    argument_error(format!("property {}: {detail}", i + 1))
-                }
-                other => other,
-            })?;
-        }
+        check_listed_names(&range.on, &range.properties)?;
         let mut text = Vec::with_capacity(64);
         text.extend_from_slice(verb);
         text.extend_from_slice(b" INDEX FOR ");
@@ -292,6 +281,21 @@ impl Index {
         check_text(&graph, &text)?;
         Ok(GraphQuery::unchecked(GraphQueryKind::Query, graph, text))
     }
+}
+
+/// Checks names a listed index or constraint kept as FalkorDB sent them.
+fn check_listed_names(on: &Entity, properties: &[PropKey]) -> GraphResult<()> {
+    match on {
+        Entity::Node(label) => label.check()?,
+        Entity::Edge(rel_type) => rel_type.check()?,
+    }
+    for (i, key) in properties.iter().enumerate() {
+        key.check().map_err(|err| match err {
+            GraphError::Invalid(detail) => argument_error(format!("property {}: {detail}", i + 1)),
+            other => other,
+        })?;
+    }
+    Ok(())
 }
 
 fn unsupported(index: &UnsupportedIndex) -> GraphError {
@@ -680,7 +684,8 @@ pub enum Constraint {
 
 /// What a unique or mandatory constraint covers: one or more properties of
 /// a label or relationship type. Its fields are private and checked when
-/// built.
+/// built; names taken from a listed index, which keeps them as FalkorDB sent
+/// them, are checked again when the command is built.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EntityConstraint {
     on: Entity,
@@ -757,6 +762,8 @@ impl Constraint {
             Constraint::Unique(covered) => (UNIQUE, covered),
             Constraint::Mandatory(covered) => (MANDATORY, covered),
         };
+        // Names taken from an index listing are kept as FalkorDB sent them.
+        check_listed_names(&covered.on, &covered.properties)?;
         check_text(graph, b"")?;
         let entity_type = match covered.on {
             Entity::Node(_) => "NODE",
@@ -1668,6 +1675,46 @@ mod tests {
         };
         assert_eq!(covered.on(), &edge("T"));
         assert_eq!(covered.properties(), keys(&["b", "a"]));
+    }
+
+    #[test]
+    fn a_constraint_on_names_from_a_listed_index_the_client_cannot_write_is_refused() {
+        let listed = |label: &str, props: &[&str]| {
+            let types = map(props.iter().map(|p| (*p, kinds(&["RANGE"]))).collect());
+            let Index::Range(range) = one_row(label, types, "NODE", "OPERATIONAL").remove(0).index
+            else {
+                panic!("a range index");
+            };
+            range
+        };
+        for (range, detail, hidden) in [
+            (
+                listed("se`cret", &["a"]),
+                "label: a name can't contain a backtick",
+                "secret",
+            ),
+            (
+                listed("L", &["a", ""]),
+                "property 2: property key: a name can't be empty",
+                "",
+            ),
+            (
+                listed("L", &["secret\0"]),
+                "property 1: property key: a name can't contain a NUL",
+                "secret",
+            ),
+        ] {
+            let on = range.on().clone();
+            let properties = range.properties().to_vec();
+            for constraint in [
+                Constraint::unique(on.clone(), properties.clone()).unwrap(),
+                Constraint::mandatory(on, properties).unwrap(),
+            ] {
+                for err in [constraint.create_cmd(b"g"), constraint.drop_cmd(b"g")] {
+                    assert_client_error(err.unwrap_err().into(), detail, hidden);
+                }
+            }
+        }
     }
 
     #[test]
