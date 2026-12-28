@@ -475,8 +475,8 @@ pub trait GraphCommands: GraphDispatch + Sync {
     /// drop that index. FalkorDB's errors pass through unchanged and may
     /// quote the label, type or property name: a missing index, a constraint
     /// that exists, a name that isn't an ASCII identifier (FalkorDB 6.4
-    /// accepts only letters, digits and `_` here, though indexes take any
-    /// name).
+    /// accepts only letters, digits and `_` here, not starting with a digit,
+    /// though indexes take any name).
     ///
     /// Refused before sending, with a [`GlideError::Request`] that gives
     /// positions and never names: no properties or one given twice, a listed

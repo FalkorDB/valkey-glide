@@ -844,10 +844,38 @@ graph_test!(
         let mandatory = Constraint::mandatory(node!("P"), props!["a"]);
         let refused = client.graph_drop_constraint(&graph, mandatory).await;
         assert!(
-            matches!(&refused, Err(GlideError::Request(_))),
+            matches!(&refused, Err(GlideError::Request(m)) if m.contains("no such constraint")),
             "{refused:?}"
         );
-        // On a missing graph the drop creates nothing.
+    }
+);
+
+graph_test!(
+    graph_dropping_a_missing_constraint_on_an_existing_graph_is_falkordbs_error,
+    client,
+    {
+        let graph = graph_name("constraint-drop-missing-on-graph");
+        client
+            .graph_query(&graph, "CREATE (:P {a: 1})", GraphQueryOptions::default())
+            .await
+            .unwrap();
+        let mandatory = Constraint::mandatory(node!("P"), props!["a"]);
+        let refused = client.graph_drop_constraint(&graph, mandatory).await;
+        delete(&client, &graph).await;
+        assert!(
+            matches!(&refused, Err(GlideError::Request(m)) if m.contains("no such constraint")),
+            "{refused:?}"
+        );
+    }
+);
+
+graph_test!(
+    graph_dropping_a_constraint_on_a_missing_graph_creates_nothing,
+    client,
+    {
+        let graph = graph_name("constraint-drop-no-graph");
+        let mandatory = Constraint::mandatory(node!("P"), props!["a"]);
+        let _refused = client.graph_drop_constraint(&graph, mandatory).await;
         let exists = client.custom_command(&["EXISTS", graph.as_str()]).await;
         assert_eq!(exists.unwrap(), ValkeyValue::Int(0));
     }
@@ -990,7 +1018,7 @@ blocking_test!(
         let mandatory = Constraint::mandatory(node!("P"), props!["a"]);
         let refused = client.graph_drop_constraint(&graph, mandatory);
         assert!(
-            matches!(&refused, Err(GlideError::Request(_))),
+            matches!(&refused, Err(GlideError::Request(m)) if m.contains("no such constraint")),
             "{refused:?}"
         );
     }
