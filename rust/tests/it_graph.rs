@@ -20,7 +20,8 @@ use glide::{
     GlideClusterClientConfiguration, GlideError, ProtocolVersion, Route, ValkeyResult, ValkeyValue,
 };
 use glide::{
-    Edge, GraphCommands, GraphParam, GraphParams, GraphQueryOptions, GraphValue, Node, Path, params,
+    Edge, GraphCommands, GraphParam, GraphParams, GraphQueryOptions, GraphValue, Node, Path,
+    UdfListOptions, UdfLoadOptions, params,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -983,3 +984,165 @@ fn blocking_graph_config_set_with_and_without_route() {
         "{restored:?}"
     );
 }
+
+// ---- UDF libraries: GRAPH.UDF ----------------------------------------------
+
+/// Serializes the UDF tests: every library is server-wide, and each test
+/// flushes them all.
+static UDFS: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// Scripts that register `f`, and `g`.
+const SCRIPT_F: &str = "function f(x){return x;} falkor.register('f', f);";
+const SCRIPT_G: &str = "function g(x){return x;} falkor.register('g', g);";
+
+/// Removes every UDF library, raw: a cluster sends it to every primary. Each
+/// UDF test calls it first and before asserting, so it leaves none behind.
+async fn flush_udfs<C: CustomCommand>(client: &C) {
+    client
+        .custom_command(&["GRAPH.UDF", "FLUSH"])
+        .await
+        .unwrap();
+}
+
+/// Each library's name and function names.
+fn names_and_functions(libraries: &[glide::GraphUdfLibrary]) -> Vec<(&str, Vec<&str>)> {
+    libraries
+        .iter()
+        .map(|l| {
+            let functions = l.functions.iter().map(String::as_str).collect();
+            (l.name.as_str(), functions)
+        })
+        .collect()
+}
+
+graph_test!(graph_udf_list_filters_by_name_with_the_code, client, {
+    let _udfs = UDFS.lock().await;
+    flush_udfs(&client).await;
+    for (library, script) in [("lib1", SCRIPT_F), ("lib2", SCRIPT_G)] {
+        client
+            .graph_udf_load(library, script, UdfLoadOptions::default())
+            .await
+            .unwrap();
+    }
+    let options = UdfListOptions::default().library("lib2").with_code(true);
+    let listed = client.graph_udf_list(options).await;
+    flush_udfs(&client).await;
+    let listed = listed.unwrap();
+    assert_eq!(names_and_functions(&listed), [("lib2", vec!["g"])]);
+    assert_eq!(listed[0].code.as_deref(), Some(SCRIPT_G));
+});
+
+graph_test!(
+    graph_loading_an_existing_udf_library_is_falkordbs_error,
+    client,
+    {
+        let _udfs = UDFS.lock().await;
+        flush_udfs(&client).await;
+        client
+            .graph_udf_load("lib", SCRIPT_F, UdfLoadOptions::default())
+            .await
+            .unwrap();
+        let again = client
+            .graph_udf_load("lib", SCRIPT_G, UdfLoadOptions::default())
+            .await;
+        flush_udfs(&client).await;
+        assert!(
+            matches!(&again, Err(GlideError::Request(m)) if m.contains("already registered")),
+            "{again:?}"
+        );
+    }
+);
+
+graph_test!(graph_udf_delete_removes_one_library, client, {
+    let _udfs = UDFS.lock().await;
+    flush_udfs(&client).await;
+    for (library, script) in [("lib1", SCRIPT_F), ("lib2", SCRIPT_G)] {
+        client
+            .graph_udf_load(library, script, UdfLoadOptions::default())
+            .await
+            .unwrap();
+    }
+    let delete = client.graph_udf_delete("lib1").await;
+    let listed = client.graph_udf_list(UdfListOptions::default()).await;
+    flush_udfs(&client).await;
+    delete.unwrap();
+    let listed = listed.unwrap();
+    assert_eq!(names_and_functions(&listed), [("lib2", vec!["g"])]);
+    assert_eq!(listed[0].code, None);
+});
+
+graph_test!(graph_udf_flush_removes_every_library, client, {
+    let _udfs = UDFS.lock().await;
+    flush_udfs(&client).await;
+    for (library, script) in [("lib1", SCRIPT_F), ("lib2", SCRIPT_G)] {
+        client
+            .graph_udf_load(library, script, UdfLoadOptions::default())
+            .await
+            .unwrap();
+    }
+    let flush = client.graph_udf_flush().await;
+    let listed = client.graph_udf_list(UdfListOptions::default()).await;
+    flush_udfs(&client).await;
+    flush.unwrap();
+    assert_eq!(listed.unwrap(), []);
+});
+
+graph_test!(graph_udf_library_name_glide_refuses_is_not_sent, client, {
+    // Sent, FalkorDB would read the name as its flag and list every library.
+    let options = UdfListOptions::default().library("withcode");
+    let refused = client.graph_udf_list(options).await;
+    assert!(
+        matches!(&refused, Err(GlideError::Request(m)) if m.contains("can't be listed by name")),
+        "{refused:?}"
+    );
+});
+
+#[cfg(feature = "sync")]
+blocking_test!(
+    blocking_graph_udf_list_shows_a_loaded_library_with_its_code,
+    client,
+    {
+        let _udfs = UDFS.blocking_lock();
+        client.custom_command(&["GRAPH.UDF", "FLUSH"]).unwrap();
+        let loaded = client.graph_udf_load("lib", SCRIPT_F, UdfLoadOptions::default());
+        let listed = client.graph_udf_list(UdfListOptions::default().with_code(true));
+        client.custom_command(&["GRAPH.UDF", "FLUSH"]).unwrap();
+        loaded.unwrap();
+        let listed = listed.unwrap();
+        assert_eq!(names_and_functions(&listed), [("lib", vec!["f"])]);
+        assert_eq!(listed[0].code.as_deref(), Some(SCRIPT_F));
+    }
+);
+
+#[cfg(feature = "sync")]
+blocking_test!(blocking_graph_udf_delete_removes_one_library, client, {
+    let _udfs = UDFS.blocking_lock();
+    client.custom_command(&["GRAPH.UDF", "FLUSH"]).unwrap();
+    for (library, script) in [("lib1", SCRIPT_F), ("lib2", SCRIPT_G)] {
+        client
+            .graph_udf_load(library, script, UdfLoadOptions::default())
+            .unwrap();
+    }
+    let deleted = client.graph_udf_delete("lib1");
+    let after = client.graph_udf_list(UdfListOptions::default());
+    client.custom_command(&["GRAPH.UDF", "FLUSH"]).unwrap();
+    deleted.unwrap();
+    assert_eq!(names_and_functions(&after.unwrap()), [("lib2", vec!["g"])]);
+});
+
+#[cfg(feature = "sync")]
+blocking_test!(blocking_graph_udf_flush_removes_every_library, client, {
+    let _udfs = UDFS.blocking_lock();
+    client.custom_command(&["GRAPH.UDF", "FLUSH"]).unwrap();
+    for (library, script) in [("lib1", SCRIPT_F), ("lib2", SCRIPT_G)] {
+        client
+            .graph_udf_load(library, script, UdfLoadOptions::default())
+            .unwrap();
+    }
+    let flushed = client.graph_udf_flush();
+    let after = client.graph_udf_list(UdfListOptions::default());
+    client.custom_command(&["GRAPH.UDF", "FLUSH"]).unwrap();
+    flushed.unwrap();
+    assert_eq!(after.unwrap(), []);
+});

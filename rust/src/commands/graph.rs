@@ -147,6 +147,25 @@
 //! # let _ = (graphs, timeout);
 //! # Ok(()) }
 //! ```
+//!
+//! The `graph_udf_*` methods load, list, delete and flush UDF libraries. A
+//! cluster client loads, deletes and flushes on every primary, and the call
+//! succeeds only when every primary did; when some fail, the others keep the
+//! change. It lists the libraries of one primary, chosen at random.
+//!
+//! ```rust,no_run
+//! use glide::{GraphCommands, UdfListOptions, UdfLoadOptions};
+//! # async fn demo(client: glide::GlideClusterClient) -> glide::ValkeyResult<()> {
+//! let script = "function hi() { return 'hi'; } falkor.register('hi', hi);";
+//! client
+//!     .graph_udf_load("mylib", script, UdfLoadOptions::default().replace(true))
+//!     .await?;
+//! for library in client.graph_udf_list(UdfListOptions::default()).await? {
+//!     println!("{}: {:?}", library.name, library.functions);
+//! }
+//! client.graph_udf_delete("mylib").await?;
+//! # Ok(()) }
+//! ```
 
 use crate::ValkeyFuture;
 use crate::ValkeyResult;
@@ -167,6 +186,7 @@ mod params;
 #[doc(hidden)]
 pub use admin::GraphAdminRequest;
 pub use admin::GraphConfigValue;
+pub use admin::{GraphUdfLibrary, UdfListOptions, UdfLoadOptions};
 pub use entities::{Edge, EdgeId, Node, NodeId, Path, Properties};
 #[doc(hidden)]
 pub use params::check_param_name;
@@ -425,6 +445,62 @@ pub trait GraphCommands: GraphDispatch + Sync {
         let reply = self.glide_graph_admin(request, Some(route)).await?;
         <()>::from_owned_valkey_value(reply)
     }
+
+    /// Loads a UDF library (`GRAPH.UDF LOAD`): `script`, JavaScript that
+    /// registers its functions with `falkor.register`. A cluster client loads
+    /// it on every primary. If any primary fails, the call fails, but the
+    /// primaries that loaded it keep it: load it again with
+    /// [`UdfLoadOptions::replace`] to bring them all to the same script.
+    ///
+    /// A library that exists without `replace`, or a script FalkorDB can't
+    /// load, fails with FalkorDB's error, which names the library. A library
+    /// name with a NUL byte, or named `REPLACE` (any case) without
+    /// `replace`, fails with a [`GlideError::Request`] before sending, as
+    /// FalkorDB would misread it.
+    async fn graph_udf_load(
+        &self,
+        library: &str,
+        script: &str,
+        options: UdfLoadOptions,
+    ) -> ValkeyResult<()> {
+        let request = GraphAdminRequest::udf_load(library, script, options)?;
+        <()>::from_owned_valkey_value(self.glide_graph_admin(request, None).await?)
+    }
+
+    /// Lists the UDF libraries (`GRAPH.UDF LIST`), in load order (a replaced
+    /// library moves to the end), from one primary of a cluster, chosen at
+    /// random. [`UdfListOptions`] filter by name and add the code.
+    ///
+    /// A filter glide-core can't send (a name with a NUL byte, or `WITHCODE`)
+    /// fails with a [`GlideError::Request`] before sending. After the reply,
+    /// one library whose name, function names or script aren't UTF-8 fails
+    /// the whole listing with a [`GlideError::Request`]: delete that library
+    /// or flush.
+    async fn graph_udf_list(&self, options: UdfListOptions) -> ValkeyResult<Vec<GraphUdfLibrary>> {
+        let request = GraphAdminRequest::udf_list(options)?;
+        admin::udf_libraries(self.glide_graph_admin(request, None).await?)
+    }
+
+    /// Deletes a UDF library (`GRAPH.UDF DELETE`), on every primary of a
+    /// cluster. A library that doesn't exist fails with FalkorDB's error,
+    /// which names the library. If any primary fails, the call fails, but the
+    /// others stay without the library: deleting it again then fails on
+    /// those. A name with a NUL byte fails with a [`GlideError::Request`]
+    /// before sending.
+    async fn graph_udf_delete(&self, library: &str) -> ValkeyResult<()> {
+        let request = GraphAdminRequest::udf_delete(library)?;
+        <()>::from_owned_valkey_value(self.glide_graph_admin(request, None).await?)
+    }
+
+    /// Deletes every UDF library (`GRAPH.UDF FLUSH`), on every primary of a
+    /// cluster. If any primary fails, the call fails, but the others stay
+    /// empty.
+    async fn graph_udf_flush(&self) -> ValkeyResult<()> {
+        let reply = self
+            .glide_graph_admin(GraphAdminRequest::udf_flush(), None)
+            .await?;
+        <()>::from_owned_valkey_value(reply)
+    }
 }
 
 impl<T: GraphDispatch + Sync + ?Sized> GraphCommands for T {}
@@ -537,6 +613,34 @@ pub trait GraphCommandsSync: GraphDispatchSync {
     ) -> ValkeyResult<()> {
         let request = GraphAdminRequest::config_set(name, value);
         <()>::from_owned_valkey_value(self.glide_graph_admin(request, Some(route))?)
+    }
+
+    /// Blocking [`GraphCommands::graph_udf_load`].
+    fn graph_udf_load(
+        &self,
+        library: &str,
+        script: &str,
+        options: UdfLoadOptions,
+    ) -> ValkeyResult<()> {
+        let request = GraphAdminRequest::udf_load(library, script, options)?;
+        <()>::from_owned_valkey_value(self.glide_graph_admin(request, None)?)
+    }
+
+    /// Blocking [`GraphCommands::graph_udf_list`].
+    fn graph_udf_list(&self, options: UdfListOptions) -> ValkeyResult<Vec<GraphUdfLibrary>> {
+        let request = GraphAdminRequest::udf_list(options)?;
+        admin::udf_libraries(self.glide_graph_admin(request, None)?)
+    }
+
+    /// Blocking [`GraphCommands::graph_udf_delete`].
+    fn graph_udf_delete(&self, library: &str) -> ValkeyResult<()> {
+        let request = GraphAdminRequest::udf_delete(library)?;
+        <()>::from_owned_valkey_value(self.glide_graph_admin(request, None)?)
+    }
+
+    /// Blocking [`GraphCommands::graph_udf_flush`].
+    fn graph_udf_flush(&self) -> ValkeyResult<()> {
+        <()>::from_owned_valkey_value(self.glide_graph_admin(GraphAdminRequest::udf_flush(), None)?)
     }
 }
 
