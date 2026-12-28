@@ -27,9 +27,9 @@ const MAX_DEPTH: usize = 100;
 /// `0.10000000149011612`. A list of `f32` is how a vector goes into a query:
 /// `vecf32($v)`.
 ///
-/// Like any recursive value, one nested tens of thousands of levels deep can
-/// overflow the stack when it is dropped, whether or not it is sent; a call
-/// refuses more than 100 levels.
+/// Like any recursive value, a value nested tens of thousands of levels deep
+/// can overflow the stack when it is dropped. A call refuses more than 100
+/// levels and frees a refused value with a loop.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum GraphParam {
@@ -141,7 +141,11 @@ impl GraphParam {
             Self::Integer(i) => core_graph::GraphParam::Integer(i),
             Self::Double(d) => core_graph::GraphParam::Double(d),
             Self::String(s) => core_graph::GraphParam::String(s),
-            Self::List(_) | Self::Map(_) if depth > MAX_DEPTH => return None,
+            Self::List(_) | Self::Map(_) if depth > MAX_DEPTH => {
+                self.drop_iteratively();
+                return None;
+            }
+            Self::Map(_) if depth > MAX_DEPTH => return None,
             Self::List(items) => core_graph::GraphParam::List(
                 items
                     .into_iter()
@@ -155,6 +159,19 @@ impl GraphParam {
                     .collect::<Option<_>>()?,
             ),
         })
+    }
+
+    /// Frees a refused value with a loop: dropped as usual, it takes a call
+    /// per level and can overflow the stack.
+    fn drop_iteratively(self) {
+        let mut pending = vec![self];
+        while let Some(value) = pending.pop() {
+            match value {
+                Self::List(items) => pending.extend(items),
+                Self::Map(entries) => pending.extend(entries.into_iter().map(|(_, value)| value)),
+                _ => {}
+            }
+        }
     }
 }
 
@@ -443,5 +460,22 @@ mod tests {
                 other => panic!("{depth}: expected a request error, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn a_value_nested_far_too_deep_is_freed_without_overflowing_the_stack() {
+        // Dropped as usual, 100,000 levels take a call each and overflow a
+        // 256 KiB stack, aborting the process.
+        let refused = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let deep =
+                    (0..100_000).fold(GraphParam::Null, |inner, _| GraphParam::List(vec![inner]));
+                GraphParams::new().param("deep", deep).into_core().is_err()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(refused);
     }
 }
