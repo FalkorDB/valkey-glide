@@ -707,6 +707,14 @@ def test_graph_range_index_keeps_its_properties_as_a_tuple():
     assert hash(from_list) == hash(from_tuple)
 
 
+def test_graph_unsupported_index_keeps_its_properties_as_a_tuple():
+    from_list = UnsupportedIndex("FULLTEXT", "NODE", "P", ["a", "b"])
+    from_tuple = UnsupportedIndex("FULLTEXT", "NODE", "P", ("a", "b"))
+    assert from_list.properties == ("a", "b")
+    assert from_list == from_tuple
+    assert hash(from_list) == hash(from_tuple)
+
+
 @pytest.mark.parametrize("entity", ["NODE", "EDGE"])
 def test_graph_hand_built_unsupported_range_index_is_refused_before_sending(entity):
     index = UnsupportedIndex("RANGE", entity, "L", ["p"])
