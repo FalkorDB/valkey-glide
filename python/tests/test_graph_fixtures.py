@@ -195,6 +195,25 @@ def test_graph_entities_copy_and_pickle(clone):
         assert clone(arg) == value
 
 
+@dataclasses.dataclass(frozen=True)
+class _TaggedNode(Node):
+    tag: str = ""
+
+
+@dataclasses.dataclass(frozen=True)
+class _SlottedNode(Node):
+    __slots__ = ("tag",)
+    tag: str
+
+
+@pytest.mark.parametrize("clone", [copy.copy, copy.deepcopy, pickle.loads])
+@pytest.mark.parametrize("cls", [_TaggedNode, _SlottedNode], ids=["dict", "slots"])
+def test_graph_entity_subclass_copy_and_pickle_keep_every_field(clone, cls):
+    node = cls(1, ["L"], {"a": 1}, "t")
+    arg = pickle.dumps(node) if clone is pickle.loads else node
+    assert clone(arg) == node
+
+
 def test_graph_one_node_path_is_truthy():
     path = GraphPath([_path().nodes[0]], [])
     assert path
