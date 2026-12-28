@@ -21,7 +21,8 @@
 //! are never marked, so they go out unchanged and keep their raw replies.
 //!
 //! The server-wide commands `GRAPH.LIST`, `GRAPH.CONFIG GET` and
-//! `GRAPH.CONFIG SET` take the same two ways in: their request types through
+//! `GRAPH.CONFIG SET`, and `GRAPH.UDF LOAD`, `LIST`, `DELETE` and `FLUSH`,
+//! take the same two ways in: their request types through
 //! `Client::send_command`, or a [`GraphAdminCommand`] through
 //! `Client::send_graph_admin_command`. Both return the same shaped reply,
 //! described in the `admin` module, and both take any route.
@@ -66,7 +67,7 @@ use redis::cluster_routing::RoutingInfo;
 use redis::{Cmd, RedisResult, Value, cmd};
 
 pub(crate) use admin::{
-    GraphAdminKind, check_admin_args, combine_admin_reply, per_node_routing,
+    GraphAdminKind, combine_admin_reply, per_node_routing, prepare_admin,
     refuse_queued_admin_reply, shape_admin_reply, typed_admin_command,
 };
 pub(crate) use decode::decode_reply;
@@ -465,6 +466,7 @@ mod tests {
             "graph.query",
             "GRAPH.LIST",
             "GRAPH.CONFIG",
+            "GRAPH.UDF",
         ] {
             assert!(RequestType::from_command_name(name).is_none(), "{name}");
         }
@@ -474,6 +476,10 @@ mod tests {
             RequestType::GraphList,
             RequestType::GraphConfigGet,
             RequestType::GraphConfigSet,
+            RequestType::GraphUdfLoad,
+            RequestType::GraphUdfList,
+            RequestType::GraphUdfDelete,
+            RequestType::GraphUdfFlush,
         ] {
             assert!(matches!(
                 request.compression_behavior(),
@@ -495,6 +501,10 @@ mod tests {
             (2203, RequestType::GraphList),
             (2204, RequestType::GraphConfigGet),
             (2205, RequestType::GraphConfigSet),
+            (2206, RequestType::GraphUdfLoad),
+            (2207, RequestType::GraphUdfList),
+            (2208, RequestType::GraphUdfDelete),
+            (2209, RequestType::GraphUdfFlush),
         ] {
             assert_eq!(request as u32, number);
             let from_protobuf = RequestType::from(
