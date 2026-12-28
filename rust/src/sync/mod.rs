@@ -283,6 +283,30 @@ macro_rules! impl_sync_graph_dispatch {
                     request,
                 ))
             }
+
+            fn glide_graph_create_constraint(
+                &self,
+                request: crate::commands::graph::ConstraintRequest,
+            ) -> ValkeyResult<crate::commands::graph::ConstraintStatus> {
+                runtime().block_on(
+                    crate::commands::graph::GraphDispatch::glide_graph_create_constraint(
+                        &self.inner,
+                        request,
+                    ),
+                )
+            }
+
+            fn glide_graph_drop_constraint(
+                &self,
+                request: crate::commands::graph::ConstraintRequest,
+            ) -> ValkeyResult<()> {
+                runtime().block_on(
+                    crate::commands::graph::GraphDispatch::glide_graph_drop_constraint(
+                        &self.inner,
+                        request,
+                    ),
+                )
+            }
         }
     };
 }

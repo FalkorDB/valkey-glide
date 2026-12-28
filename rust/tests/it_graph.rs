@@ -13,7 +13,9 @@
 
 #[cfg(feature = "sync")]
 use glide::GraphCommandsSync;
-use glide::commands::graph::{Entity, GraphIndex, Index, IndexStatus, Label};
+use glide::commands::graph::{
+    Constraint, ConstraintStatus, Entity, GraphConstraint, GraphIndex, Index, IndexStatus, Label,
+};
 #[cfg(feature = "sync")]
 use glide::sync::{SyncGlideClient, SyncGlideClusterClient};
 use glide::{
@@ -693,3 +695,222 @@ blocking_test!(blocking_graph_drop_index_removes_it, client, {
     dropped.unwrap();
     assert_eq!(listed.unwrap(), []);
 });
+
+// ---- Constraints -------------------------------------------------------------
+
+/// The constraint listing once FalkorDB has checked every constraint's data.
+async fn settled<C: GraphCommands>(client: &C, graph: &str) -> Vec<GraphConstraint> {
+    for _ in 0..100 {
+        let listed = client.graph_list_constraints(graph).await.unwrap();
+        if listed
+            .iter()
+            .all(|c| c.status != ConstraintStatus::UnderConstruction)
+        {
+            return listed;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("constraints still building on {graph}");
+}
+
+/// The listed constraints and their statuses.
+fn constraints(listed: &[GraphConstraint]) -> Vec<(&Constraint, &ConstraintStatus)> {
+    listed.iter().map(|l| (&l.constraint, &l.status)).collect()
+}
+
+graph_test!(graph_create_constraint_then_lists_operational, client, {
+    let graph = graph_name("constraint-create");
+    // A unique constraint needs its range index first.
+    client
+        .graph_create_index(&graph, Index::range(node!("Person"), props!["email"]))
+        .await
+        .unwrap();
+    let unique = Constraint::unique(node!("Person"), props!["email"]);
+    let created = client.graph_create_constraint(&graph, &unique).await;
+    let listed = settled(&client, &graph).await;
+    delete(&client, &graph).await;
+    created.unwrap();
+    assert_eq!(
+        constraints(&listed),
+        [(&unique, &ConstraintStatus::Operational)]
+    );
+});
+
+graph_test!(graph_a_listed_constraint_drops_as_is, client, {
+    let graph = graph_name("constraint-drop");
+    let mandatory = Constraint::mandatory(edge!("KNOWS"), props!["since", "weight"]);
+    client
+        .graph_create_constraint(&graph, mandatory)
+        .await
+        .unwrap();
+    let listed = settled(&client, &graph).await;
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    let dropped = client.graph_drop_constraint(&graph, &listed[0]).await;
+    let after = client.graph_list_constraints(&graph).await;
+    delete(&client, &graph).await;
+    dropped.unwrap();
+    assert_eq!(after.unwrap(), []);
+});
+
+graph_test!(
+    graph_dropping_a_missing_constraint_is_falkordbs_error,
+    client,
+    {
+        let graph = graph_name("constraint-drop-missing");
+        let mandatory = Constraint::mandatory(node!("P"), props!["a"]);
+        let refused = client.graph_drop_constraint(&graph, mandatory).await;
+        assert!(
+            matches!(&refused, Err(GlideError::Request(_))),
+            "{refused:?}"
+        );
+        // On a missing graph the drop creates nothing.
+        let exists = client.custom_command(&["EXISTS", graph.as_str()]).await;
+        assert_eq!(exists.unwrap(), ValkeyValue::Int(0));
+    }
+);
+
+graph_test!(
+    graph_a_unique_constraint_without_its_index_is_falkordbs_error,
+    client,
+    {
+        let graph = graph_name("constraint-no-index");
+        // The graph exists first, so the test doesn't depend on whether
+        // FalkorDB leaves a graph behind after the failed create.
+        client
+            .graph_query(
+                &graph,
+                "CREATE (:Person {email: 'a'})",
+                GraphQueryOptions::default(),
+            )
+            .await
+            .unwrap();
+        let unique = Constraint::unique(node!("Person"), props!["email"]);
+        let refused = client.graph_create_constraint(&graph, unique).await;
+        delete(&client, &graph).await;
+        assert!(
+            matches!(&refused, Err(GlideError::Request(m)) if m.contains("supporting exact-match index")),
+            "{refused:?}"
+        );
+    }
+);
+
+graph_test!(
+    graph_a_constraint_without_properties_is_refused_before_sending,
+    client,
+    {
+        let graph = graph_name("constraint-refused");
+        let empty = Constraint::mandatory(node!("P"), []);
+        let refused = client.graph_create_constraint(&graph, empty).await;
+        assert!(
+            matches!(&refused, Err(GlideError::Request(m)) if m.contains("needs at least one property")),
+            "{refused:?}"
+        );
+        // A create that reached the server would have created the graph.
+        let exists = client.custom_command(&["EXISTS", graph.as_str()]).await;
+        assert_eq!(exists.unwrap(), ValkeyValue::Int(0));
+    }
+);
+
+graph_test!(
+    graph_a_constraint_the_data_breaks_lists_as_failed,
+    client,
+    {
+        let graph = graph_name("constraint-failed");
+        client
+            .graph_query(
+                &graph,
+                "CREATE (:L {a: 1}), (:L)",
+                GraphQueryOptions::default(),
+            )
+            .await
+            .unwrap();
+        let mandatory = Constraint::mandatory(node!("L"), props!["a"]);
+        let created = client.graph_create_constraint(&graph, &mandatory).await;
+        let listed = settled(&client, &graph).await;
+        delete(&client, &graph).await;
+        // Pending, though the data fails it.
+        assert_eq!(created.unwrap(), ConstraintStatus::Pending);
+        assert_eq!(
+            constraints(&listed),
+            [(&mandatory, &ConstraintStatus::Failed)]
+        );
+    }
+);
+
+graph_test!(
+    graph_listing_the_constraints_of_a_missing_graph_fails,
+    client,
+    {
+        let graph = graph_name("constraint-missing");
+        let listed = client.graph_list_constraints(&graph).await;
+        assert!(
+            matches!(&listed, Err(GlideError::Request(m)) if m.contains("empty key")),
+            "{listed:?}"
+        );
+    }
+);
+
+/// The blocking constraint listing once FalkorDB has checked the data.
+#[cfg(feature = "sync")]
+fn settled_sync<C: GraphCommandsSync>(client: &C, graph: &str) -> Vec<GraphConstraint> {
+    for _ in 0..100 {
+        let listed = client.graph_list_constraints(graph).unwrap();
+        if listed
+            .iter()
+            .all(|c| c.status != ConstraintStatus::UnderConstruction)
+        {
+            return listed;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("constraints still building on {graph}");
+}
+
+#[cfg(feature = "sync")]
+blocking_test!(
+    blocking_graph_create_constraint_then_list_shows_it,
+    client,
+    {
+        let graph = graph_name("sync-constraint-create");
+        let mandatory = Constraint::mandatory(node!("P"), props!["a"]);
+        let created = client.graph_create_constraint(&graph, &mandatory);
+        let listed = settled_sync(&client, &graph);
+        client
+            .custom_command(&["GRAPH.DELETE", graph.as_str()])
+            .unwrap();
+        assert_eq!(created.unwrap(), ConstraintStatus::Pending);
+        assert_eq!(
+            constraints(&listed),
+            [(&mandatory, &ConstraintStatus::Operational)]
+        );
+    }
+);
+
+#[cfg(feature = "sync")]
+blocking_test!(blocking_graph_drop_constraint_removes_it, client, {
+    let graph = graph_name("sync-constraint-drop");
+    let mandatory = Constraint::mandatory(edge!("T"), props!["w"]);
+    client.graph_create_constraint(&graph, &mandatory).unwrap();
+    let dropped = client.graph_drop_constraint(&graph, &mandatory);
+    let listed = client.graph_list_constraints(&graph);
+    client
+        .custom_command(&["GRAPH.DELETE", graph.as_str()])
+        .unwrap();
+    dropped.unwrap();
+    assert_eq!(listed.unwrap(), []);
+});
+
+#[cfg(feature = "sync")]
+blocking_test!(
+    blocking_graph_dropping_a_missing_constraint_is_falkordbs_error,
+    client,
+    {
+        let graph = graph_name("sync-constraint-drop-missing");
+        let mandatory = Constraint::mandatory(node!("P"), props!["a"]);
+        let refused = client.graph_drop_constraint(&graph, mandatory);
+        assert!(
+            matches!(&refused, Err(GlideError::Request(_))),
+            "{refused:?}"
+        );
+    }
+);
