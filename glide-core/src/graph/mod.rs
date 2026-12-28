@@ -20,6 +20,14 @@
 //! (plus 0.5 s) instead of its request timeout. Raw `GRAPH.*` custom commands
 //! are never marked, so they go out unchanged and keep their raw replies.
 //!
+//! Index calls are typed queries too. Rust callers build an [`Index`] and
+//! send [`Index::create_query`] or [`Index::drop_query`], and list them with
+//! [`list_indices_query`] and [`list_indices`]; the bindings send
+//! `GraphCreateIndex`, `GraphDropIndex` and `GraphListIndices` with tokens
+//! that core turns into the same queries (the `ddl` module). Only range
+//! indexes can be created and dropped so far; full-text, vector and CCH
+//! indexes come later.
+//!
 //! # Limits
 //!
 //! - Typed calls can't be batched or sent on a scoped connection yet; raw
@@ -36,6 +44,7 @@
 //!   the tagged form from them: one extra allocation per cell. An in-place
 //!   conversion could replace it later without changing the tagged form.
 
+mod ddl;
 mod decode;
 mod error;
 mod params;
@@ -47,15 +56,20 @@ use std::time::Duration;
 use redis::cluster_routing::RoutingInfo;
 use redis::{Cmd, RedisResult, Value, cmd};
 
+pub(crate) use ddl::IndexCall;
 pub(crate) use decode::decode_reply;
 pub(crate) use error::{GraphError, GraphResult, UnsupportedPlace};
 pub(crate) use params::hide_parameter_values;
 
+pub use ddl::{
+    Entity, GraphIndex, Index, IndexStatus, RangeIndex, UnsupportedIndex, list_indices,
+    list_indices_query,
+};
 /// Decodes a compact `GRAPH.QUERY` or `GRAPH.RO_QUERY` reply, as the graph
 /// hook does. Public only for the shared fixture tests; not a stable API.
 #[doc(hidden)]
 pub use decode::decode_query_reply;
-pub use params::{GraphParam, GraphParams};
+pub use params::{GraphParam, GraphParams, Label, PropKey, RelType};
 pub use value::{
     GRAPH_REPLY_FORMAT_VERSION, GraphMap, GraphReply, GraphStatistics, GraphString, GraphValue,
 };
@@ -128,6 +142,17 @@ impl GraphQuery {
             params: GraphParams::default(),
             server_timeout: None,
         })
+    }
+
+    /// A query whose text the caller has checked with `check_text`.
+    fn unchecked(kind: GraphQueryKind, graph: Vec<u8>, query: Vec<u8>) -> Self {
+        GraphQuery {
+            kind,
+            graph,
+            query,
+            params: GraphParams::default(),
+            server_timeout: None,
+        }
     }
 
     /// The query with `params`, sent in FalkorDB's `CYPHER` prefix.
@@ -269,6 +294,17 @@ fn check_text(graph: &[u8], query: &[u8]) -> GraphResult<()> {
     Ok(())
 }
 
+/// Refuses a multi-node route: it would merge the nodes' replies into a form
+/// that isn't a query reply.
+fn check_single_node(routing: Option<&RoutingInfo>) -> GraphResult<()> {
+    if matches!(routing, Some(RoutingInfo::MultiNode(_))) {
+        return Err(argument_error(
+            "a graph query goes to one node; route it to a single node",
+        ));
+    }
+    Ok(())
+}
+
 /// Checks a marked command from the bindings and turns it into the server
 /// command.
 ///
@@ -289,11 +325,7 @@ pub(crate) fn prepare(cmd: &mut Cmd, routing: Option<&RoutingInfo>) -> GraphResu
         .filter(|_| cmd.is_typed_graph_call())
         .and_then(GraphQueryKind::from_command_name)
         .ok_or_else(|| argument_error("not a typed graph command"))?;
-    if matches!(routing, Some(RoutingInfo::MultiNode(_))) {
-        return Err(argument_error(
-            "a graph query goes to one node; route it to a single node",
-        ));
-    }
+    check_single_node(routing)?;
     let args = cmd.args_iter().len() - 1;
     let (Some(graph), Some(query)) = (cmd.arg_idx(1), cmd.arg_idx(2)) else {
         return Err(argument_error(format!(
@@ -433,10 +465,23 @@ mod tests {
         // `from_command_name` knows, so graph names must stay out of it.
         use crate::compression::CommandCompressionBehavior;
         use crate::request_type::RequestType;
-        for name in ["GRAPH.QUERY", "GRAPH.RO_QUERY", "graph.query"] {
+        for name in [
+            "GRAPH.QUERY",
+            "GRAPH.RO_QUERY",
+            "graph.query",
+            "GRAPH.CREATE_INDEX",
+            "GRAPH.DROP_INDEX",
+            "GRAPH.LIST_INDICES",
+        ] {
             assert!(RequestType::from_command_name(name).is_none(), "{name}");
         }
-        for request in [RequestType::GraphQuery, RequestType::GraphRoQuery] {
+        for request in [
+            RequestType::GraphQuery,
+            RequestType::GraphRoQuery,
+            RequestType::GraphCreateIndex,
+            RequestType::GraphDropIndex,
+            RequestType::GraphListIndices,
+        ] {
             assert!(matches!(
                 request.compression_behavior(),
                 CommandCompressionBehavior::NoCompression
@@ -454,6 +499,9 @@ mod tests {
         for (number, request) in [
             (2201, RequestType::GraphQuery),
             (2202, RequestType::GraphRoQuery),
+            (2210, RequestType::GraphCreateIndex),
+            (2211, RequestType::GraphDropIndex),
+            (2212, RequestType::GraphListIndices),
         ] {
             assert_eq!(request as u32, number);
             let from_protobuf = RequestType::from(

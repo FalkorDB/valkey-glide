@@ -464,7 +464,72 @@ fn integer_len(i: i64) -> usize {
             .map_or(1, |d| d as usize + 1)
 }
 
-fn write_name(name: &str, out: &mut Vec<u8>) {
+/// Defines a checked schema name type, written in backticks like a parameter
+/// name.
+macro_rules! schema_name {
+    ($(#[$doc:meta])* $name:ident, $what:literal) => {
+        $(#[$doc])*
+        ///
+        /// Checked when built: not empty, and no backtick (Cypher can't escape
+        /// one) or NUL byte. A name in a listed index is kept as FalkorDB
+        /// sent it, and checked when that index is created or dropped. Its
+        /// field is private.
+        #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+        pub struct $name(String);
+
+        impl $name {
+            #[doc = concat!("The ", $what, " `name`.")]
+            ///
+            /// # Errors
+            ///
+            /// `ClientError` for an empty name or one with a backtick or a NUL
+            /// byte. This error never shows the name; FalkorDB's own errors
+            /// pass through unchanged and can name it.
+            pub fn new(name: impl Into<String>) -> RedisResult<Self> {
+                Ok(Self::checked(name.into())?)
+            }
+
+            pub(crate) fn checked(name: String) -> GraphResult<Self> {
+                check_name(&name).map_err(|m| invalid(format!("{}: {m}", $what)))?;
+                Ok($name(name))
+            }
+
+            /// A name as FalkorDB lists it, kept as sent: creating or
+            /// dropping an index checks it again.
+            pub(crate) fn unchecked(name: String) -> Self {
+                $name(name)
+            }
+
+            /// Checks a name built by `unchecked`.
+            pub(crate) fn check(&self) -> GraphResult<()> {
+                check_name(&self.0).map_err(|m| invalid(format!("{}: {m}", $what)))
+            }
+
+            /// The name, as given.
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+    };
+}
+
+schema_name!(
+    /// A node label in an index.
+    Label,
+    "label"
+);
+schema_name!(
+    /// A relationship type in an index.
+    RelType,
+    "relationship type"
+);
+schema_name!(
+    /// A property key in an index.
+    PropKey,
+    "property key"
+);
+
+pub(crate) fn write_name(name: &str, out: &mut Vec<u8>) {
     out.push(b'`');
     out.extend_from_slice(name.as_bytes());
     out.push(b'`');
