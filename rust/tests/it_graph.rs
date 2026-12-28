@@ -13,13 +13,17 @@
 
 #[cfg(feature = "sync")]
 use glide::GraphCommandsSync;
+use glide::commands::graph::{Entity, GraphIndex, Index, IndexStatus, Label};
 #[cfg(feature = "sync")]
 use glide::sync::{SyncGlideClient, SyncGlideClusterClient};
 use glide::{
     CustomCommand, GlideClient, GlideClientConfiguration, GlideClusterClient,
     GlideClusterClientConfiguration, GlideError, ProtocolVersion, ValkeyValue,
 };
-use glide::{GraphCommands, GraphParam, GraphParams, GraphQueryOptions, GraphValue, params};
+use glide::{
+    GraphCommands, GraphParam, GraphParams, GraphQueryOptions, GraphValue, edge, node, params,
+    props,
+};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -549,4 +553,143 @@ blocking_test!(blocking_refusals_are_request_errors, client, {
         GraphQueryOptions::default().server_timeout(Duration::ZERO),
     );
     assert!(matches!(zero, Err(GlideError::Request(_))), "{zero:?}");
+});
+
+// ---- Range indexes -----------------------------------------------------------
+
+/// The listed indexes, without their status and info.
+fn indexes(listed: &[GraphIndex]) -> Vec<&Index> {
+    listed.iter().map(|l| &l.index).collect()
+}
+
+graph_test!(graph_create_index_then_list_shows_it, client, {
+    let graph = graph_name("index-create");
+    // A runtime name that needs quoting, and a property after another.
+    let label = Label::new(String::from("Ünï Label")).unwrap();
+    let index = Index::range(Entity::node(label), props!["name", "age"]);
+    let created = client.graph_create_index(&graph, &index).await;
+    let listed = client.graph_list_indices(&graph).await;
+    delete(&client, &graph).await;
+    created.unwrap();
+    let listed = listed.unwrap();
+    assert_eq!(indexes(&listed), [&Index::from(index)]);
+    // An index on an empty graph is built at once.
+    assert_eq!(listed[0].status, IndexStatus::Operational);
+    assert!(matches!(listed[0].info, GraphValue::Map(_)), "{listed:?}");
+});
+
+graph_test!(graph_create_index_on_an_edge, client, {
+    let graph = graph_name("index-edge");
+    let index = Index::range(edge!("KNOWS"), props!["since"]);
+    let created = client.graph_create_index(&graph, index.clone()).await;
+    let listed = client.graph_list_indices(&graph).await;
+    delete(&client, &graph).await;
+    created.unwrap();
+    assert_eq!(indexes(&listed.unwrap()), [&Index::from(index)]);
+});
+
+graph_test!(graph_drop_index_removes_it, client, {
+    let graph = graph_name("index-drop");
+    let index = Index::range(node!("P"), props!["a"]);
+    client.graph_create_index(&graph, &index).await.unwrap();
+    // A borrowed `Index`, as a caller keeping one would pass it.
+    let kept = Index::from(index);
+    let dropped = client.graph_drop_index(&graph, &kept).await;
+    let listed = client.graph_list_indices(&graph).await;
+    delete(&client, &graph).await;
+    dropped.unwrap();
+    assert_eq!(listed.unwrap(), [], "{kept:?} is still listed");
+});
+
+graph_test!(graph_a_listed_index_drops_as_is, client, {
+    let graph = graph_name("index-listed");
+    // Two creates; the listing holds both properties in one index.
+    for key in [props!["a"], props!["b"]] {
+        client
+            .graph_create_index(&graph, Index::range(node!("P"), key))
+            .await
+            .unwrap();
+    }
+    let listed = client.graph_list_indices(&graph).await.unwrap();
+    let dropped = client.graph_drop_index(&graph, &listed[0]).await;
+    let after = client.graph_list_indices(&graph).await;
+    delete(&client, &graph).await;
+    assert_eq!(
+        indexes(&listed),
+        [&Index::from(Index::range(node!("P"), props!["a", "b"]))]
+    );
+    dropped.unwrap();
+    assert_eq!(after.unwrap(), []);
+});
+
+graph_test!(graph_a_duplicate_index_create_is_falkordbs_error, client, {
+    let graph = graph_name("index-duplicate");
+    let index = Index::range(node!("P"), props!["a"]);
+    client.graph_create_index(&graph, &index).await.unwrap();
+    let again = client.graph_create_index(&graph, &index).await;
+    delete(&client, &graph).await;
+    assert!(
+        matches!(&again, Err(GlideError::Request(m)) if m.contains("already indexed")),
+        "{again:?}"
+    );
+});
+
+graph_test!(
+    graph_a_listed_fulltext_index_is_refused_before_sending,
+    client,
+    {
+        let graph = graph_name("index-fulltext");
+        client
+            .graph_query(
+                &graph,
+                "CREATE FULLTEXT INDEX FOR (d:Doc) ON (d.text)",
+                GraphQueryOptions::default(),
+            )
+            .await
+            .unwrap();
+        let listed = client.graph_list_indices(&graph).await.unwrap();
+        let refused = client.graph_drop_index(&graph, &listed[0]).await;
+        let after = client.graph_list_indices(&graph).await;
+        delete(&client, &graph).await;
+        let Index::Unsupported(fulltext) = &listed[0].index else {
+            panic!("an unsupported index, got {listed:?}");
+        };
+        assert_eq!(
+            (fulltext.kind(), fulltext.name(), fulltext.properties()),
+            ("FULLTEXT", "Doc", ["text".to_string()].as_slice())
+        );
+        assert!(
+            matches!(&refused, Err(GlideError::Request(m))
+                if m.contains("a FULLTEXT index can't be created or dropped") && !m.contains("Doc")),
+            "{refused:?}"
+        );
+        assert_eq!(after.unwrap(), listed, "still there");
+    }
+);
+
+#[cfg(feature = "sync")]
+blocking_test!(blocking_graph_create_index_then_list_shows_it, client, {
+    let graph = graph_name("sync-index-create");
+    let index = Index::range(node!("P"), props!["a"]);
+    let created = client.graph_create_index(&graph, &index);
+    let listed = client.graph_list_indices(&graph);
+    client
+        .custom_command(&["GRAPH.DELETE", graph.as_str()])
+        .unwrap();
+    created.unwrap();
+    assert_eq!(indexes(&listed.unwrap()), [&Index::from(index)]);
+});
+
+#[cfg(feature = "sync")]
+blocking_test!(blocking_graph_drop_index_removes_it, client, {
+    let graph = graph_name("sync-index-drop");
+    let index = Index::range(edge!("T"), props!["w"]);
+    client.graph_create_index(&graph, &index).unwrap();
+    let dropped = client.graph_drop_index(&graph, &index);
+    let listed = client.graph_list_indices(&graph);
+    client
+        .custom_command(&["GRAPH.DELETE", graph.as_str()])
+        .unwrap();
+    dropped.unwrap();
+    assert_eq!(listed.unwrap(), []);
 });

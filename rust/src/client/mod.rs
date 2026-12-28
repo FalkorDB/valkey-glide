@@ -587,6 +587,21 @@ macro_rules! impl_graph_dispatch {
                     crate::commands::graph::GraphResult::from_core(reply)
                 })
             }
+
+            fn glide_graph_reply<'a>(
+                &'a self,
+                request: crate::commands::graph::GraphRequest,
+            ) -> ValkeyFuture<'a, crate::commands::graph::CoreGraphReply> {
+                let mut client = self.inner.clone();
+                let query = request.into_query();
+                Box::pin(async move {
+                    let reply = client
+                        .send_graph_command(&query, None)
+                        .await
+                        .map_err(GlideError::from_redis_error)?;
+                    Ok(crate::commands::graph::CoreGraphReply::new(reply))
+                })
+            }
         }
     };
 }

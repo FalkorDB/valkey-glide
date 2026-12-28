@@ -83,6 +83,36 @@
 //!
 //! Graph queries can't be added to a pipeline yet; send raw `GRAPH.*`
 //! commands there.
+//!
+//! [`GraphCommands::graph_create_index`], [`GraphCommands::graph_drop_index`]
+//! and [`GraphCommands::graph_list_indices`] manage range indexes. Labels,
+//! relationship types and property keys are checked names: [`node!`](crate::node),
+//! [`edge!`](crate::edge), [`prop!`](crate::prop) and [`props!`](crate::props)
+//! check literal names at compile time, and [`Label::new`], [`RelType::new`]
+//! and [`PropKey::new`] names known only at run time. Full-text, vector and
+//! CCH indexes come in a later version; the listing shows full-text and
+//! vector indexes as [`Index::Unsupported`].
+//!
+//! ```rust,no_run
+//! use glide::commands::graph::GraphCommands;
+//! use glide::commands::graph::{Entity, Index, Label, PropKey};
+//! use glide::{node, props};
+//! # async fn demo(client: glide::GlideClient, user_label: String) -> glide::ValkeyResult<()> {
+//! client
+//!     .graph_create_index("social", Index::range(node!("Person"), props!["name", "age"]))
+//!     .await?;
+//! let on = Entity::node(Label::new(user_label)?);
+//! client
+//!     .graph_create_index("social", Index::range(on, [PropKey::new("email")?]))
+//!     .await?;
+//! for listed in client.graph_list_indices("social").await? {
+//!     println!("{:?}: {:?}", listed.index, listed.status);
+//!     if let Index::Range(_) = listed.index {
+//!         client.graph_drop_index("social", &listed).await?; // a listed index drops as is
+//!     }
+//! }
+//! # Ok(()) }
+//! ```
 
 use crate::ValkeyFuture;
 use crate::ValkeyResult;
@@ -93,7 +123,11 @@ use glide_core::graph::{GraphQuery, GraphQueryKind};
 use std::collections::HashMap;
 use std::time::Duration;
 
+mod index;
 mod params;
+pub use index::{
+    Entity, GraphIndex, Index, IndexStatus, Label, PropKey, RangeIndex, RelType, UnsupportedIndex,
+};
 #[doc(hidden)]
 pub use params::check_param_name;
 pub use params::{GraphParam, GraphParams};
@@ -105,6 +139,9 @@ pub use params::{GraphParam, GraphParams};
 #[sealed::sealed(pub(crate))]
 pub trait GraphDispatch {
     fn glide_graph_command<'a>(&'a self, request: GraphRequest) -> ValkeyFuture<'a, GraphResult>;
+    /// Sends the request and returns core's reply undecoded: the index
+    /// listing reads it with core's own reader, and create and drop discard it.
+    fn glide_graph_reply<'a>(&'a self, request: GraphRequest) -> ValkeyFuture<'a, CoreGraphReply>;
 }
 
 /// A typed graph request: glide-core's `GraphQuery`, already checked (no NUL
@@ -129,14 +166,7 @@ impl GraphRequest {
             params,
             server_timeout,
         } = options;
-        // A `ToSingleValkeyArg` writes exactly one argument; refuse rather
-        // than send an empty name if an implementation breaks that.
-        let mut args = graph.to_valkey_args().into_iter();
-        let (Some(graph), None) = (args.next(), args.next()) else {
-            return Err(GlideError::Request(
-                "a graph name must be exactly one argument".into(),
-            ));
-        };
+        let graph = single_arg(graph)?;
         let mut query =
             GraphQuery::new(kind, graph, query).map_err(GlideError::from_redis_error)?;
         if !params.is_empty() {
@@ -150,8 +180,66 @@ impl GraphRequest {
         Ok(GraphRequest { query })
     }
 
+    /// The query that creates `index` on `graph`. Core checks the index and
+    /// the graph name, refusing an unsupported index.
+    fn create_index<K: ToSingleValkeyArg>(graph: K, index: Index) -> ValkeyResult<Self> {
+        let graph = single_arg(graph)?;
+        let query = index.into_core()?.create_query(graph);
+        Ok(GraphRequest {
+            query: query.map_err(GlideError::from_redis_error)?,
+        })
+    }
+
+    /// The query that drops `index` from `graph`, checked as
+    /// [`Self::create_index`] checks it.
+    fn drop_index<K: ToSingleValkeyArg>(graph: K, index: Index) -> ValkeyResult<Self> {
+        let graph = single_arg(graph)?;
+        let query = index.into_core()?.drop_query(graph);
+        Ok(GraphRequest {
+            query: query.map_err(GlideError::from_redis_error)?,
+        })
+    }
+
+    /// The query that lists `graph`'s indexes.
+    fn list_indices<K: ToSingleValkeyArg>(graph: K) -> ValkeyResult<Self> {
+        let query = glide_core::graph::list_indices_query(single_arg(graph)?)
+            .map_err(GlideError::from_redis_error)?;
+        Ok(GraphRequest { query })
+    }
+
     pub(crate) fn into_query(self) -> GraphQuery {
         self.query
+    }
+}
+
+/// The one argument a graph name writes. A `ToSingleValkeyArg` writes exactly
+/// one; refuse rather than send an empty name if an implementation breaks
+/// that.
+fn single_arg<K: ToSingleValkeyArg>(graph: K) -> ValkeyResult<Vec<u8>> {
+    let mut args = graph.to_valkey_args().into_iter();
+    let (Some(graph), None) = (args.next(), args.next()) else {
+        return Err(GlideError::Request(
+            "a graph name must be exactly one argument".into(),
+        ));
+    };
+    Ok(graph)
+}
+
+/// glide-core's reply, undecoded, for [`GraphDispatch::glide_graph_reply`].
+/// Its field is private, so no glide-core type is in the public API.
+#[doc(hidden)]
+pub struct CoreGraphReply(glide_core::graph::GraphReply);
+
+impl CoreGraphReply {
+    pub(crate) fn new(reply: glide_core::graph::GraphReply) -> Self {
+        CoreGraphReply(reply)
+    }
+
+    /// The listing, read by core and converted to this crate's types.
+    fn into_indexes(self) -> ValkeyResult<Vec<GraphIndex>> {
+        let listed =
+            glide_core::graph::list_indices(self.0).map_err(GlideError::from_redis_error)?;
+        index::indexes_from_core(listed)
     }
 }
 
@@ -242,6 +330,60 @@ pub trait GraphCommands: GraphDispatch + Sync {
         )?)
         .await
     }
+
+    /// Creates an index on `graph` (`CREATE INDEX` through `GRAPH.QUERY`),
+    /// creating the graph if it doesn't exist. FalkorDB creates the index of
+    /// every property, or none: one that exists already fails the call with
+    /// FalkorDB's error, which can name the label and the properties. It
+    /// returns before the index is built; [`Self::graph_list_indices`] shows
+    /// its progress.
+    ///
+    /// Refused before sending, with a [`GlideError::Request`] that gives
+    /// positions and never names: a range index with no properties or one
+    /// given twice, a listed name that can't be written, an
+    /// [`Index::Unsupported`], or a graph name with a NUL byte.
+    async fn graph_create_index<K: ToSingleValkeyArg + Send>(
+        &self,
+        graph: K,
+        index: impl Into<Index> + Send,
+    ) -> ValkeyResult<()> {
+        let request = GraphRequest::create_index(graph, index.into())?;
+        self.glide_graph_reply(request).await.map(drop)
+    }
+
+    /// Drops an index from `graph` (`DROP INDEX` through `GRAPH.QUERY`).
+    /// FalkorDB drops the index of every property, or none: one without an
+    /// index fails the call with FalkorDB's error. A listed index drops as
+    /// is, `client.graph_drop_index(graph, &listed)`, and holds every range
+    /// index on its label or type. On a graph that doesn't exist the call
+    /// fails, and FalkorDB 6.4 still creates the graph, empty.
+    ///
+    /// Refused before sending as [`Self::graph_create_index`] refuses.
+    async fn graph_drop_index<K: ToSingleValkeyArg + Send>(
+        &self,
+        graph: K,
+        index: impl Into<Index> + Send,
+    ) -> ValkeyResult<()> {
+        let request = GraphRequest::drop_index(graph, index.into())?;
+        self.glide_graph_reply(request).await.map(drop)
+    }
+
+    /// Lists `graph`'s indexes (`CALL db.indexes()` through
+    /// `GRAPH.RO_QUERY`): one [`GraphIndex`] per label or type and kind. An
+    /// index this client can't create or drop yet (full-text, vector) is
+    /// listed as [`Index::Unsupported`]. A graph that doesn't exist fails
+    /// with FalkorDB's error, and isn't created. It follows the client's
+    /// read-from setting, so a replica may not list an index just created.
+    ///
+    /// A reply this client can't read fails with a [`GlideError::Request`]
+    /// that never shows a name (core's errors give the row's position).
+    async fn graph_list_indices<K: ToSingleValkeyArg + Send>(
+        &self,
+        graph: K,
+    ) -> ValkeyResult<Vec<GraphIndex>> {
+        let request = GraphRequest::list_indices(graph)?;
+        self.glide_graph_reply(request).await?.into_indexes()
+    }
 }
 
 impl<T: GraphDispatch + Sync + ?Sized> GraphCommands for T {}
@@ -253,6 +395,8 @@ impl<T: GraphDispatch + Sync + ?Sized> GraphCommands for T {}
 #[sealed::sealed(pub(crate))]
 pub trait GraphDispatchSync {
     fn glide_graph_command(&self, request: GraphRequest) -> ValkeyResult<GraphResult>;
+    /// Blocking [`GraphDispatch::glide_graph_reply`].
+    fn glide_graph_reply(&self, request: GraphRequest) -> ValkeyResult<CoreGraphReply>;
 }
 
 /// FalkorDB graph commands on the blocking clients: [`GraphCommands`]
@@ -288,6 +432,32 @@ pub trait GraphCommandsSync: GraphDispatchSync {
             query,
             options,
         )?)
+    }
+
+    /// Blocking [`GraphCommands::graph_create_index`].
+    fn graph_create_index<K: ToSingleValkeyArg>(
+        &self,
+        graph: K,
+        index: impl Into<Index>,
+    ) -> ValkeyResult<()> {
+        self.glide_graph_reply(GraphRequest::create_index(graph, index.into())?)
+            .map(drop)
+    }
+
+    /// Blocking [`GraphCommands::graph_drop_index`].
+    fn graph_drop_index<K: ToSingleValkeyArg>(
+        &self,
+        graph: K,
+        index: impl Into<Index>,
+    ) -> ValkeyResult<()> {
+        self.glide_graph_reply(GraphRequest::drop_index(graph, index.into())?)
+            .map(drop)
+    }
+
+    /// Blocking [`GraphCommands::graph_list_indices`].
+    fn graph_list_indices<K: ToSingleValkeyArg>(&self, graph: K) -> ValkeyResult<Vec<GraphIndex>> {
+        self.glide_graph_reply(GraphRequest::list_indices(graph)?)?
+            .into_indexes()
     }
 }
 
