@@ -65,13 +65,14 @@ pub fn decode_query_reply(reply: Value) -> RedisResult<GraphReply> {
 /// `report` runs after the rows decode, with how the schema element counts
 /// for the cache: a hit, or a miss with the names to store (see
 /// [`resolve_names`]). A schema element that doesn't read or resolve
-/// reports nothing. A reply holding a server error still counts but stores
-/// nothing, as the RFC says; a reply that fails only because this client
-/// can't decode a row (a point, say) still stores its names, so the cache
-/// doesn't keep a stale hash. The connection fails a reply holding a server
-/// error anywhere before it gets here (`Value::extract_error`), so the
-/// decoder meets one only in a value passed to it directly, and reports the
-/// first error it reaches.
+/// reports nothing. A reply that fails only because this client can't
+/// decode a row (a point, say) still stores its names, so the cache doesn't
+/// keep a stale hash. The connection fails a reply holding a server error
+/// anywhere before it gets here (`Value::extract_error`), so through a
+/// client such a reply counts as neither hit nor miss. The decoder meets one
+/// only in a value passed to it directly: an error in a row then still
+/// counts but stores nothing, as the RFC says; an error element at the top
+/// level reports nothing. Either way it returns the first error it reaches.
 pub(crate) fn decode_reply(
     reply: Value,
     schema_required: bool,

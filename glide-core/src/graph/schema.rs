@@ -351,10 +351,11 @@ impl GraphSchemaCacheMetrics {
     /// the cached hash was stale), or a hash of 0 for a graph without names
     /// when the query sent no hash or a stale one.
     ///
-    /// A reply holding a server error in a row still counts as a hit or a
-    /// miss, but stores nothing. A reply whose schema element fails to read
-    /// or resolve, such as a hash alone that differs from the one sent, counts
-    /// as neither.
+    /// A reply holding a server error fails the call before it is decoded,
+    /// so it counts as neither. Nor does a reply whose schema element fails to
+    /// read or resolve, such as a hash alone that differs from the one sent.
+    /// A graph without names that this client never cached is a miss on every
+    /// query, since there is nothing to store.
     pub fn misses(&self) -> u64 {
         self.misses
     }
@@ -1004,6 +1005,10 @@ mod tests {
     #[test]
     fn a_huge_capacity_is_not_allocated_up_front() {
         let cache = SchemaCache::with_capacity(NonZeroUsize::new(u32::MAX as usize).unwrap());
+        // The LRU itself is unbounded, so it reserves no table; `offer`
+        // enforces the capacity. Checked directly because a failed
+        // allocation aborts only on a machine without that much memory.
+        assert_eq!(cache.lock().cap(), NonZeroUsize::MAX);
         for graph in [b"g0", b"g1", b"g2"] {
             cache.put_new(0, graph, hashed(1));
         }
