@@ -37,7 +37,9 @@ additionally accepts a `Route` on command variants (via dedicated
 Typed graph queries take a second path, the sealed, doc-hidden `GraphDispatch`
 trait: glide-core builds the `GRAPH.*` command from a `GraphQuery` and decodes
 the compact reply itself (`Client::send_graph_command`), so they don't go
-through `CommandExecutor`. Neither path's types reach the public API: no
+through `CommandExecutor`. The blocking clients reach it through the sealed
+`GraphDispatchSync`, which runs `GraphDispatch` on the sync runtime, as
+`ScriptInvokeSync` does. Neither path's types reach the public API: no
 `glide_*` or `redis` type appears in a public signature, and the `public-api`
 job in `rust.yml` fails the build when one does.
 

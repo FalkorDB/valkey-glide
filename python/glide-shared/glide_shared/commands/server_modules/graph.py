@@ -7,8 +7,9 @@ reply into a versioned tagged form, `[1, columns, rows, statistics]`, with each
 cell a `[tag, payload]` pair. This module turns that into Python values.
 """
 
-from dataclasses import dataclass
-from typing import Any, Dict, Iterator, List
+from dataclasses import dataclass, fields
+from itertools import islice
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple
 
 from glide_shared.constants import TEncodable
 from glide_shared.exceptions import RequestError
@@ -23,10 +24,18 @@ _INTEGER = 3
 _BOOLEAN = 4
 _DOUBLE = 5
 _LIST = 6
+_EDGE = 7
+_NODE = 8
+_PATH = 9
 _MAP = 10
 
 # The tags whose payload is already the Python value: None, int, bool, float.
 _AS_SENT = frozenset((_NULL, _INTEGER, _BOOLEAN, _DOUBLE))
+
+# Parameters nest at most this deep. glide-core refuses the level past it with
+# this same message; the encoder stops one level later still, so that a list
+# holding itself can't recurse forever.
+_MAX_PARAM_DEPTH = 100
 
 _COUNTERS = (
     "labels_added",
@@ -60,14 +69,149 @@ class _GraphRequest:
             raise ValueError("not a graph request type")
 
     @classmethod
-    def query(cls, graph: TEncodable, query: str) -> "_GraphRequest":
-        """`GRAPH.QUERY graph query`."""
-        return cls(RequestType.GraphQuery, [graph, query])
+    def query(
+        cls,
+        graph: TEncodable,
+        query: str,
+        params: Optional[Mapping[str, Any]] = None,
+        server_timeout: Optional[int] = None,
+    ) -> "_GraphRequest":
+        """`GRAPH.QUERY graph query`, with glide-core's tokens for the options."""
+        return cls(
+            RequestType.GraphQuery, _request_args(graph, query, params, server_timeout)
+        )
 
     @classmethod
-    def ro_query(cls, graph: TEncodable, query: str) -> "_GraphRequest":
-        """`GRAPH.RO_QUERY graph query`."""
-        return cls(RequestType.GraphRoQuery, [graph, query])
+    def ro_query(
+        cls,
+        graph: TEncodable,
+        query: str,
+        params: Optional[Mapping[str, Any]] = None,
+        server_timeout: Optional[int] = None,
+    ) -> "_GraphRequest":
+        """`GRAPH.RO_QUERY graph query`, with glide-core's tokens for the options."""
+        return cls(
+            RequestType.GraphRoQuery,
+            _request_args(graph, query, params, server_timeout),
+        )
+
+
+def _request_args(
+    graph: TEncodable,
+    query: str,
+    params: Optional[Mapping[str, Any]],
+    server_timeout: Optional[int],
+) -> List[TEncodable]:
+    """The graph, the query, then glide-core's tokens for the options."""
+    args: List[TEncodable] = [graph, query]
+    if server_timeout is not None:
+        # bool is an int; refuse it rather than send TIMEOUT 1.
+        if type(server_timeout) is bool or not isinstance(server_timeout, int):
+            raise TypeError(
+                "server_timeout must be an int (milliseconds), got "
+                f"{type(server_timeout).__name__}"
+            )
+        args += ["TIMEOUT", _int_text(server_timeout, "the server timeout")]
+    if params is not None:
+        _encode_params(params, args)
+    return args
+
+
+def _encode_params(params: Mapping[str, Any], out: List[TEncodable]) -> None:
+    """Appends one `PARAM name <value>` group per parameter, in glide-core's
+    internal token form. Types are checked here, and nesting so that a list
+    holding itself can't recurse forever; glide-core checks names and values
+    (NaN, integer range, duplicates, nesting) and refuses by position. Errors
+    never hold a value."""
+    if not isinstance(params, Mapping):
+        raise TypeError(
+            f"params must be a mapping of names to values, got {type(params).__name__}"
+        )
+    for position, (name, value) in enumerate(params.items(), 1):
+        if not isinstance(name, str):
+            raise TypeError(
+                f"graph parameter {position}: the name must be a str, "
+                f"got {type(name).__name__}"
+            )
+        out += ["PARAM", _utf8(name, position, "the name")]
+        _encode_param(value, out, position, 0)
+
+
+def _utf8(text: str, position: int, what: str) -> bytes:
+    # Encoded here so a lone surrogate fails with the parameter's position and
+    # without the text: a UnicodeEncodeError keeps the whole string in its
+    # `object` attribute. The TypeError is raised after the handler, so the
+    # UnicodeEncodeError isn't kept as its `__context__` either.
+    try:
+        return str.encode(text, "utf-8")  # the value, never a subclass's override
+    except UnicodeEncodeError:
+        pass
+    raise TypeError(f"graph parameter {position}: {what} must be valid UTF-8")
+
+
+def _int_text(value: int, what: str) -> str:
+    try:
+        return int.__repr__(value)
+    except ValueError:  # Python's digit limit: far outside the 64-bit range
+        raise RequestError(f"{what} is malformed or outside the 64-bit range") from None
+
+
+def _encode_param(value: Any, out: List[TEncodable], position: int, depth: int) -> None:
+    kind = type(value)
+    # Exact types first: the common case, without the isinstance chain.
+    if kind is str:
+        out += ["S", _utf8(value, position, "a str")]
+    elif kind is int:
+        out += ["I", _int_text(value, f"parameter {position}: an integer")]
+    elif kind is float:
+        out += ["D", repr(value)]
+    elif value is None:
+        out.append("N")
+    elif isinstance(value, bool):  # before int: every bool is an int
+        out += ["B", "1" if value else "0"]
+    # Subclasses (IntEnum, numpy-like) by their value: the base type's own
+    # methods, never an override of __str__, __repr__, __int__ or __float__.
+    elif isinstance(value, int):
+        out += ["I", _int_text(value, f"parameter {position}: an integer")]
+    elif isinstance(value, float):
+        out += ["D", float.__repr__(value)]
+    elif isinstance(value, str):
+        out += ["S", _utf8(value, position, "a str")]
+    elif isinstance(value, (list, tuple, Mapping)):
+        _encode_container(value, out, position, depth)
+    else:
+        raise TypeError(
+            f"graph parameter {position}: {type(value).__name__} can't be sent; "
+            "use None, bool, int, float, str, list, tuple or a mapping with str keys"
+        )
+
+
+def _encode_container(
+    value: Any, out: List[TEncodable], position: int, depth: int
+) -> None:
+    if depth > _MAX_PARAM_DEPTH:
+        raise RequestError(
+            f"parameter {position}: a list or map is nested more than "
+            f"{_MAX_PARAM_DEPTH} levels"
+        )
+    # Snapshot first, so the count written always matches the items that
+    # follow, even if the container changes or its len() is wrong.
+    if isinstance(value, Mapping):
+        entries = list(value.items())
+        out += ["M", str(len(entries))]
+        for key, item in entries:
+            if not isinstance(key, str):
+                raise TypeError(
+                    f"graph parameter {position}: a map key must be a str, "
+                    f"got {type(key).__name__}"
+                )
+            out.append(_utf8(key, position, "a map key"))
+            _encode_param(item, out, position, depth + 1)
+    else:
+        items = list(value)
+        out += ["L", str(len(items))]
+        for item in items:
+            _encode_param(item, out, position, depth + 1)
 
 
 class GraphStatistics:
@@ -120,16 +264,94 @@ class GraphStatistics:
         return f"GraphStatistics({self.lines!r})"
 
 
+class _FrozenSlots:
+    """Copy and pickle support for the frozen, slotted entities: the default
+    restores slots with `setattr`, which a frozen dataclass refuses. The state
+    is every dataclass field, so a dataclass subclass keeps its own fields and
+    its parents' (`__slots__` names only the class's own)."""
+
+    __slots__: Tuple[str, ...] = ()
+
+    def __getstate__(self) -> Tuple[Any, ...]:
+        return tuple(getattr(self, f.name) for f in fields(self))  # type: ignore[arg-type]
+
+    def __setstate__(self, state: Tuple[Any, ...]) -> None:
+        for f, value in zip(fields(self), state):  # type: ignore[arg-type]
+            object.__setattr__(self, f.name, value)
+
+
+@dataclass(frozen=True)
+class Node(_FrozenSlots):
+    """A graph node.
+
+    `properties` keeps the graph's property-key order: the order in which each
+    key first appeared anywhere in the graph, not the order the query wrote
+    them. The server reuses the IDs of deleted nodes. Nodes compare by value;
+    they aren't hashable (their fields are a list and a dict).
+    """
+
+    # Slots without defaults work on every supported Python (`slots=True`
+    # needs 3.10): 56 bytes a node instead of 144.
+    __slots__ = ("id", "labels", "properties")
+
+    #: The node's ID, which a query can match with `id(n) = $id`.
+    id: int
+    #: The node's labels.
+    labels: List[str]
+    #: The node's properties, by name.
+    properties: Dict[str, Any]
+
+
+@dataclass(frozen=True)
+class Edge(_FrozenSlots):
+    """A graph edge (a relationship), from `source` to `destination`, the
+    IDs of its nodes. `properties` keeps the graph's property-key order, as a
+    node's do. Edges compare by value and aren't hashable."""
+
+    __slots__ = ("id", "relationship_type", "source", "destination", "properties")
+
+    #: The edge's ID, which a query can match with `id(r) = $id`.
+    id: int
+    #: The edge's relationship type.
+    relationship_type: str
+    #: The ID of the node the edge starts at.
+    source: int
+    #: The ID of the node the edge ends at.
+    destination: int
+    #: The edge's properties, by name.
+    properties: Dict[str, Any]
+
+
+@dataclass(frozen=True)
+class Path(_FrozenSlots):
+    """A path: `nodes`, joined by `edges`, one fewer. Edge `i` joins nodes `i`
+    and `i + 1`, in either direction: a path can follow an edge backwards.
+    Paths compare by value and aren't hashable."""
+
+    __slots__ = ("nodes", "edges")
+
+    #: The path's nodes, in order.
+    nodes: List[Node]
+    #: The path's edges, in order.
+    edges: List[Edge]
+
+    def segments(self) -> Iterator[Tuple[Node, Edge, Node]]:
+        """Each edge with the nodes it joins in the path:
+        `(nodes[i], edges[i], nodes[i + 1])`."""
+        return zip(self.nodes, self.edges, islice(self.nodes, 1, None))
+
+
 class GraphResult:
     """A query result: column names, rows and statistics.
 
-    Values are `None`, `str`, `int`, `bool`, `float`, `list` and `dict` (a dict
-    keeps the server's key order). Every row is converted before the query
-    call returns. Iterating a result iterates `rows`. A result is always
-    truthy, even with no rows: count rows with `len(result.rows)`.
+    Values are `None`, `str`, `int`, `bool`, `float`, `list`, `dict` (a dict
+    keeps the server's key order), `Node`, `Edge` and `Path`. Every row is
+    converted before the query call returns. Iterating a result iterates
+    `rows`. A result is always truthy, even with no rows: count rows with
+    `len(result.rows)`.
 
     A query that returns a value this client version can't decode, such as a
-    node, fails when it is called, with a `RequestError` naming the row and
+    point, fails when it is called, with a `RequestError` naming the row and
     column by position (from 1). Errors never quote values or column names,
     which can hold user data.
 
@@ -183,8 +405,55 @@ def _decode(tag: Any, payload: Any) -> Any:
     if tag == _LIST:
         return [_decode(*cell) for cell in payload]
     if tag == _MAP:
-        return {key.decode(): _decode(*cell) for key, cell in payload.items()}
+        return _properties(payload)
+    if tag == _NODE:
+        return _node(payload)
+    if tag == _EDGE:
+        return _edge(payload)
+    if tag == _PATH:
+        nodes, edges = payload
+        return Path(
+            [_node(_payload(cell, _NODE)) for cell in nodes],
+            [_edge(_payload(cell, _EDGE)) for cell in edges],
+        )
     raise _UnknownTag(tag)
+
+
+def _properties(payload: Any) -> Dict[str, Any]:
+    return {key.decode(): _decode(*cell) for key, cell in payload.items()}
+
+
+def _node(payload: Any) -> Node:
+    node_id, labels, properties = payload
+    return Node(
+        _int(node_id), [label.decode() for label in labels], _properties(properties)
+    )
+
+
+def _edge(payload: Any) -> Edge:
+    edge_id, relationship_type, source, destination, properties = payload
+    return Edge(
+        _int(edge_id),
+        relationship_type.decode(),
+        _int(source),
+        _int(destination),
+        _properties(properties),
+    )
+
+
+def _int(value: Any) -> int:
+    # Exact, so that `True` isn't taken for an ID.
+    if type(value) is not int:
+        raise TypeError
+    return value
+
+
+def _payload(cell: Any, tag: int) -> Any:
+    """The payload of a path's node or edge cell, which must have `tag`."""
+    cell_tag, payload = cell
+    if cell_tag != tag:
+        raise TypeError
+    return payload
 
 
 def _decode_query_reply(reply: Any) -> GraphResult:

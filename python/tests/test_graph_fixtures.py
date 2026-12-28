@@ -2,15 +2,23 @@
 """Decodes glide-core's shared graph reply fixtures with the Python converter,
 so it can't drift from core's tagged form or from the other bindings."""
 
+import copy
 import dataclasses
 import json
 import math
+import pickle
+from enum import IntEnum
 from pathlib import Path
 from typing import Any
 
 import pytest
 from glide_shared.commands.server_modules.graph import (
+    Edge,
     GraphResult,
+    Node,
+)
+from glide_shared.commands.server_modules.graph import Path as GraphPath
+from glide_shared.commands.server_modules.graph import (
     _decode_query_reply,
     _GraphRequest,
 )
@@ -25,9 +33,7 @@ FIXTURES = (
 def _load_fixtures() -> dict:
     # Every fixture file, so one added for a new value type reaches this decoder
     # without a change here.
-    # Nodes, edges and paths (query_entities.json) decode in this binding from
-    # the next change on; core decodes them already.
-    files = sorted(p for p in FIXTURES.glob("*.json") if p.stem != "query_entities")
+    files = sorted(FIXTURES.glob("*.json"))
     assert files, f"no graph fixtures in {FIXTURES}"
     merged: dict = {"cases": [], "tagged_errors": []}
     for path in files:
@@ -63,9 +69,45 @@ def to_python(typed: Any) -> Any:
     raise AssertionError(f"unknown typed value kind {kind}")
 
 
+def same_node(actual: Any, expected: dict) -> bool:
+    return (
+        isinstance(actual, Node)
+        and same(actual.id, expected["id"])
+        and same(actual.labels, expected["labels"])
+        and same(actual.properties, expected["properties"])
+    )
+
+
+def same_edge(actual: Any, expected: dict) -> bool:
+    return (
+        isinstance(actual, Edge)
+        and same(actual.id, expected["id"])
+        and same(actual.relationship_type, expected["type"])
+        and same(actual.source, expected["source"])
+        and same(actual.destination, expected["destination"])
+        and same(actual.properties, expected["properties"])
+    )
+
+
 def same(actual: Any, expected: Any) -> bool:
     """Equal values of the same types: 1 and 1.0 and True differ here. An
-    expected non-finite double is {"double": "inf"} (or "-inf", "nan")."""
+    expected non-finite double is {"double": "inf"} (or "-inf", "nan"),
+    and an entity is {"node": …}, {"edge": …} or {"path": …} (see the
+    fixtures' README)."""
+    if isinstance(actual, Node):
+        return isinstance(expected, dict) and same_node(actual, expected["node"])
+    if isinstance(actual, Edge):
+        return isinstance(expected, dict) and same_edge(actual, expected["edge"])
+    if isinstance(actual, GraphPath):
+        if not isinstance(expected, dict):
+            return False
+        path = expected["path"]
+        return (
+            len(actual.nodes) == len(path["nodes"])
+            and len(actual.edges) == len(path["edges"])
+            and all(same_node(a, e) for a, e in zip(actual.nodes, path["nodes"]))
+            and all(same_edge(a, e) for a, e in zip(actual.edges, path["edges"]))
+        )
     if isinstance(expected, dict) and set(expected) == {"double"}:
         expected = float(expected["double"])
         if math.isnan(expected):
@@ -115,6 +157,88 @@ def test_graph_maps_keep_the_server_key_order():
     (case,) = [c for c in CASES["cases"] if c["name"].endswith("/collections")]
     m = _decode_query_reply(to_python(case["tagged"])).rows[0][2]
     assert list(m) == ["b", "a", "n"]
+
+
+def test_graph_properties_keep_the_graph_key_order():
+    # Keys z, a, q were created in that order, before node B set a, q, z.
+    (case,) = [
+        c for c in CASES["cases"] if c["name"].endswith("/properties_in_key_order")
+    ]
+    node = _decode_query_reply(to_python(case["tagged"])).rows[0][0]
+    assert list(node.properties) == ["z", "a", "q"]
+
+
+def _path() -> GraphPath:
+    (case,) = [c for c in CASES["cases"] if c["name"].endswith("entities/path")]
+    return _decode_query_reply(to_python(case["tagged"])).rows[0][0]
+
+
+def test_graph_path_segments_pair_each_edge_with_its_nodes():
+    path = _path()
+    assert list(path.segments()) == [(path.nodes[0], path.edges[0], path.nodes[1])]
+
+
+def test_graph_entities_compare_by_value_and_are_frozen():
+    assert _path() == _path()
+    node = _path().nodes[0]
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        node.id = 5  # type: ignore[misc]
+    assert not hasattr(node, "__dict__")
+
+
+@pytest.mark.parametrize("clone", [copy.copy, copy.deepcopy, pickle.loads])
+def test_graph_entities_copy_and_pickle(clone):
+    path = _path()
+    for value in [path, path.nodes[0], path.edges[0]]:
+        arg = pickle.dumps(value) if clone is pickle.loads else value
+        assert clone(arg) == value
+
+
+@dataclasses.dataclass(frozen=True)
+class _TaggedNode(Node):
+    tag: str = ""
+
+
+@dataclasses.dataclass(frozen=True)
+class _SlottedNode(Node):
+    __slots__ = ("tag",)
+    tag: str
+
+
+@pytest.mark.parametrize("clone", [copy.copy, copy.deepcopy, pickle.loads])
+@pytest.mark.parametrize("cls", [_TaggedNode, _SlottedNode], ids=["dict", "slots"])
+def test_graph_entity_subclass_copy_and_pickle_keep_every_field(clone, cls):
+    node = cls(1, ["L"], {"a": 1}, "t")
+    arg = pickle.dumps(node) if clone is pickle.loads else node
+    assert clone(arg) == node
+
+
+def test_graph_one_node_path_is_truthy():
+    path = GraphPath([_path().nodes[0]], [])
+    assert path
+    assert list(path.segments()) == []
+
+
+def _node_cell(node_id: Any) -> list:
+    return [8, [node_id, [b"A"], {}]]
+
+
+@pytest.mark.parametrize(
+    "cell",
+    [
+        pytest.param(_node_cell(True), id="node-id-a-bool"),
+        pytest.param([8, [0, [b"A"]]], id="node-missing-properties"),
+        pytest.param([7, [0, b"R", 0, 1]], id="edge-missing-properties"),
+        pytest.param([7, [0, b"R", False, 1, {}]], id="edge-source-a-bool"),
+        pytest.param([9, [[[7, [0, b"R", 0, 1, {}]]], []]], id="path-edge-as-node"),
+        pytest.param([9, [[_node_cell(0)], [_node_cell(1)]]], id="path-node-as-edge"),
+        # A well-formed node, but tagged as an edge: only the tag check fails it.
+        pytest.param([9, [[[7, [0, [b"A"], {}]]], []]], id="path-node-tagged-edge"),
+    ],
+)
+def test_graph_malformed_entity_is_one_request_error(cell):
+    with pytest.raises(RequestError, match="^malformed graph reply$"):
+        _decode_query_reply([1, [b"c"], [[cell]], statistics()])
 
 
 def statistics(**values: Any) -> dict:
@@ -256,3 +380,158 @@ def test_graph_non_integer_format_version_is_not_echoed():
         with pytest.raises(RequestError) as raised:
             _decode_query_reply([version, [], [], statistics()])
         assert "user_secret_value" not in str(raised.value)
+
+
+def test_graph_request_writes_options_as_core_tokens():
+    request = _GraphRequest.query(
+        "g",
+        "RETURN $a",
+        params={
+            "n": None,
+            "t": True,
+            "f": False,
+            "i": -42,
+            "d": 1.0,
+            "s": "x",
+            "l": [1, ("a", None)],
+            "m": {"k": {"z": 0.5}},
+        },
+        server_timeout=1500,
+    )
+    assert request.request_type == RequestType.GraphQuery
+    assert request.args == [
+        "g",
+        "RETURN $a",
+        "TIMEOUT", "1500",
+        "PARAM", b"n", "N",
+        "PARAM", b"t", "B", "1",
+        "PARAM", b"f", "B", "0",
+        "PARAM", b"i", "I", "-42",
+        "PARAM", b"d", "D", "1.0",
+        "PARAM", b"s", "S", b"x",
+        "PARAM", b"l", "L", "2", "I", "1", "L", "2", "S", b"a", "N",
+        "PARAM", b"m", "M", "1", b"k", "M", "1", b"z", "D", "0.5",
+    ]  # fmt: skip
+    ro = _GraphRequest.ro_query("g", "RETURN 1", params={})
+    assert (ro.request_type, ro.args) == (RequestType.GraphRoQuery, ["g", "RETURN 1"])
+    ro = _GraphRequest.ro_query("g", "RETURN $a", params={"a": 1}, server_timeout=5)
+    assert ro.args == ["g", "RETURN $a", "TIMEOUT", "5", "PARAM", b"a", "I", "1"]
+
+
+def test_graph_request_writes_doubles_in_their_round_trip_form():
+    for value in (0.1, 1e300, -0.0, 5e-324, math.inf, math.nan):
+        args = _GraphRequest.query("g", "RETURN $d", params={"d": value}).args
+        assert args[-1] == repr(value)
+
+
+def test_graph_request_encodes_subclasses_by_value():
+    class Level(IntEnum):
+        HIGH = 3
+
+    class Shown(float):
+        def __repr__(self) -> str:
+            return "bad"
+
+    class Ms(int):
+        def __str__(self) -> str:
+            return "bad"
+
+        def __int__(self) -> int:
+            return 99
+
+    class Text(str):
+        def __str__(self) -> str:
+            return "bad"
+
+    args = _GraphRequest.query(
+        "g",
+        "RETURN 1",
+        params={"e": Level.HIGH, "m": Ms(9), "f": Shown(1.5), "t": Text("x")},
+        server_timeout=Ms(7),
+    ).args
+    assert args == ["g", "RETURN 1", "TIMEOUT", "7", "PARAM", b"e", "I", "3", "PARAM", b"m", "I", "9",
+                    "PARAM", b"f", "D", "1.5", "PARAM", b"t", "S", b"x"]  # fmt: skip
+
+
+def test_graph_request_refuses_huge_ints_as_core_would():
+    for params, timeout in [({"x": 10**5000}, None), (None, 10**5000)]:
+        with pytest.raises(RequestError, match="outside the 64-bit range") as info:
+            _GraphRequest.query("g", "RETURN 1", params=params, server_timeout=timeout)
+        assert info.value.__cause__ is None and info.value.__suppress_context__
+
+
+def test_graph_request_counts_what_it_writes():
+    class WrongLen(dict):
+        def __len__(self) -> int:
+            return 2
+
+    args = _GraphRequest.query(
+        "g", "RETURN 1", params={"a": WrongLen(x=1), "b": "s"}
+    ).args
+    assert args[2:] == [
+        "PARAM",
+        b"a",
+        "M",
+        "1",
+        b"x",
+        "I",
+        "1",
+        "PARAM",
+        b"b",
+        "S",
+        b"s",
+    ]
+
+
+def test_graph_request_refuses_invalid_utf8_without_the_text():
+    secret = "secret-value-7f3a\ud800"
+    for params, what in [
+        ({"p": secret}, "a str"),
+        ({"p": {secret: 1}}, "a map key"),
+        ({secret: 1}, "the name"),
+    ]:
+        with pytest.raises(TypeError) as info:
+            _GraphRequest.query("g", "RETURN 1", params=params)
+        assert str(info.value) == f"graph parameter 1: {what} must be valid UTF-8"
+        # Nothing chained: a UnicodeEncodeError would hold the text.
+        assert info.value.__cause__ is None and info.value.__context__ is None
+
+
+def test_graph_request_refuses_types_it_cannot_encode_without_the_value():
+    secret = "secret-value-7f3a"
+    for params, expected in [
+        ({"p": b"secret-value-7f3a"}, "graph parameter 1: bytes can't be sent"),
+        ({"a": 1, "p": {secret}}, "graph parameter 2: set can't be sent"),
+        ({"p": [object()]}, "graph parameter 1: object can't be sent"),
+        ({1: secret}, "graph parameter 1: the name must be a str, got int"),
+        ({"p": {2: secret}}, "graph parameter 1: a map key must be a str, got int"),
+        ([("p", secret)], "params must be a mapping"),
+    ]:
+        with pytest.raises(TypeError) as info:
+            _GraphRequest.query("g", "RETURN 1", params=params)  # type: ignore[arg-type]
+        assert expected in str(info.value)
+        assert secret not in str(info.value)
+
+
+def test_graph_request_checks_the_server_timeout_type_only():
+    for bad in (True, 1.5, "100"):
+        with pytest.raises(TypeError, match="server_timeout must be an int"):
+            _GraphRequest.query("g", "RETURN 1", server_timeout=bad)  # type: ignore[arg-type]
+    # Range checks are glide-core's: these are sent, and core refuses them.
+    for value in (0, -1, 2**70):
+        args = _GraphRequest.query("g", "RETURN 1", server_timeout=value).args
+        assert args[2:] == ["TIMEOUT", str(value)]
+
+
+def test_graph_request_leaves_nesting_to_core_and_stops_runaway_recursion():
+    value: Any = None
+    for _ in range(101):  # one level past core's limit: core refuses it
+        value = [value]
+    args = _GraphRequest.query("g", "RETURN $p", params={"p": value}).args
+    assert args.count("L") == 101
+    with pytest.raises(RequestError, match="parameter 1: .*nested more than 100"):
+        _GraphRequest.query("g", "RETURN $p", params={"p": [value]})
+    looped: list = []
+    looped.append(looped)
+    with pytest.raises(RequestError, match="^parameter 1: .*nested more than 100"):
+        _GraphRequest.query("g", "RETURN $p", params={"p": looped})

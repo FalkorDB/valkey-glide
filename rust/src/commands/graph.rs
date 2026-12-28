@@ -28,12 +28,51 @@
 //! keep FalkorDB's raw replies.
 //!
 //! This version decodes null, string, integer, boolean, double, list and map
-//! values. A query that returns a node, an edge, a path, a point, a vector or
-//! a temporal value fails with a [`GlideError::Request`] that gives the
-//! cell's row and column by position, counting from 1 (`row 1, column 2`
-//! is `get(1)` of the first row). The query still runs on the server, so
-//! a write is applied even when its result can't be decoded: return
-//! properties (`n.name`) rather than the node itself.
+//! values, and nodes, edges and paths ([`Node`], [`Edge`], [`Path`]), with
+//! their labels, relationship types and property names. A node's or an
+//! edge's properties come in the graph's property-key order, the order in
+//! which each key first appeared in the graph, not the order the query wrote
+//! them. The server reuses the IDs of deleted entities.
+//!
+//! ```rust,no_run
+//! use glide::commands::graph::{GraphCommands, GraphQueryOptions, Node, Path};
+//! use glide::params;
+//! # async fn demo(client: glide::GlideClient) -> glide::ValkeyResult<()> {
+//! let res = client
+//!     .graph_ro_query(
+//!         "social",
+//!         "MATCH p = (a:Person)-[:KNOWS]->(b) RETURN a, p",
+//!         GraphQueryOptions::default(),
+//!     )
+//!     .await?;
+//! for row in &res {
+//!     let a: Node = row.get("a")?;
+//!     let name: Option<String> = a.get("name")?;
+//!     let path: Path = row.get("p")?;
+//!     for (from, edge, to) in path.segments() {
+//!         println!("{} -[{}]- {}", from.id, edge.relationship_type, to.id);
+//!     }
+//!     // An ID is an integer parameter.
+//!     let again = client
+//!         .graph_ro_query(
+//!             "social",
+//!             "MATCH (n) WHERE id(n) = $id RETURN n",
+//!             GraphQueryOptions::default().params(params! { "id" => a.id }),
+//!         )
+//!         .await?;
+//! #   let _ = (name, again);
+//! }
+//! # Ok(()) }
+//! ```
+//!
+//! A query that returns a point, a vector or a temporal value fails with a
+//! [`GlideError::Request`] that gives the cell's row and column by position,
+//! counting from 1 (`row 1, column 2` is `get(1)` of the first row). The
+//! query still runs on the server, so a write is applied even when its
+//! result can't be decoded: return the value's parts (`p.latitude`) instead.
+//!
+//! Typed graph calls need FalkorDB 6.2.0 or later; on an older server they
+//! fail with "server does not support SCHEMA_HASH" after the query ran.
 //!
 //! GLIDE's reply parser caps a reply at 100 nested RESP levels, and a list or
 //! map in the compact reply takes two, so a value can nest at most 48 lists
@@ -41,10 +80,38 @@
 //! [`GlideError::Request`], after the query has run on the server, so sending
 //! it again runs it again.
 //!
-//! Every call waits for the client's request timeout. A
-//! longer query fails with a [`GlideError::Timeout`] while it keeps running on
-//! the server, so a write's outcome is then unknown; use a client with a
-//! larger request timeout for long queries.
+//! Parameters go in [`GraphQueryOptions::params`], built with
+//! [`params!`](crate::params) or [`GraphParams`], and are referred to as
+//! `$name` in the query. They are checked when the call is made, before
+//! anything is sent: a name or value FalkorDB can't take fails with a
+//! [`GlideError::Request`] that never holds the value. A FalkorDB syntax
+//! error shows the query with `CYPHER … ` in place of the parameters, so it
+//! doesn't quote their values.
+//!
+//! ```rust,no_run
+//! use glide::commands::graph::{GraphCommands, GraphQueryOptions};
+//! use glide::params;
+//! # async fn demo(client: glide::GlideClient) -> glide::ValkeyResult<()> {
+//! let res = client
+//!     .graph_ro_query(
+//!         "social",
+//!         "MATCH (p:Person {name: $name}) RETURN p.age",
+//!         GraphQueryOptions::default().params(params! { "name" => "Alice" }),
+//!     )
+//!     .await?;
+//! # Ok(()) }
+//! ```
+//!
+//! Without [`GraphQueryOptions::server_timeout`] a call waits for the
+//! client's request timeout. With it, FalkorDB stops a read that runs
+//! longer, and the call fails with FalkorDB's error, a
+//! [`GlideError::Request`]; the client waits for that timeout plus 0.5 s
+//! instead of its request timeout. A query
+//! that outlasts the client's wait fails with a [`GlideError::Timeout`] while
+//! it keeps running on the server, so a write's outcome is then unknown.
+//! FalkorDB enforces a write's server timeout only when the server sets
+//! `TIMEOUT_DEFAULT` or `TIMEOUT_MAX`, so a write can still commit after the
+//! client gave up.
 //!
 //! While a raw `MULTI` is open on the client, a graph call fails, normally
 //! before it is sent. If the client missed the `MULTI` and the server queued
@@ -63,6 +130,14 @@ use crate::write::ToSingleValkeyArg;
 use async_trait::async_trait;
 use glide_core::graph::{GraphQuery, GraphQueryKind};
 use std::collections::HashMap;
+use std::time::Duration;
+
+mod entities;
+mod params;
+pub use entities::{Edge, EdgeId, Node, NodeId, Path, Properties};
+#[doc(hidden)]
+pub use params::check_param_name;
+pub use params::{GraphParam, GraphParams};
 
 /// Sends a typed graph request to glide-core's `Client::send_graph_command`
 /// and converts the decoded reply into this crate's types; no `Cmd` is built.
@@ -88,7 +163,13 @@ impl GraphRequest {
         kind: GraphQueryKind,
         graph: K,
         query: &str,
+        options: GraphQueryOptions,
     ) -> ValkeyResult<Self> {
+        // Destructured so that a new option fails to compile until it is sent.
+        let GraphQueryOptions {
+            params,
+            server_timeout,
+        } = options;
         // A `ToSingleValkeyArg` writes exactly one argument; refuse rather
         // than send an empty name if an implementation breaks that.
         let mut args = graph.to_valkey_args().into_iter();
@@ -97,9 +178,17 @@ impl GraphRequest {
                 "a graph name must be exactly one argument".into(),
             ));
         };
-        GraphQuery::new(kind, graph, query)
-            .map(|query| GraphRequest { query })
-            .map_err(GlideError::from_redis_error)
+        let mut query =
+            GraphQuery::new(kind, graph, query).map_err(GlideError::from_redis_error)?;
+        if !params.is_empty() {
+            query = query.with_params(params.into_core()?);
+        }
+        if let Some(timeout) = server_timeout {
+            query = query
+                .with_server_timeout(timeout)
+                .map_err(GlideError::from_redis_error)?;
+        }
+        Ok(GraphRequest { query })
     }
 
     pub(crate) fn into_query(self) -> GraphQuery {
@@ -108,16 +197,48 @@ impl GraphRequest {
 }
 
 /// Options for [`GraphCommands::graph_query`] and
-/// [`GraphCommands::graph_ro_query`]. It has no options yet. Build it with
-/// `GraphQueryOptions::default()`; options will be set through methods, so
-/// adding one doesn't break callers. A struct literal doesn't compile:
+/// [`GraphCommands::graph_ro_query`]. Start from
+/// `GraphQueryOptions::default()` and set options with its methods, so adding
+/// an option later doesn't break callers:
+///
+/// ```
+/// use glide::{GraphQueryOptions, params};
+/// use std::time::Duration;
+/// let options = GraphQueryOptions::default()
+///     .params(params! { "name" => "Alice" })
+///     .server_timeout(Duration::from_secs(1));
+/// ```
+///
+/// A struct literal doesn't compile:
 ///
 /// ```compile_fail
 /// let options = glide::GraphQueryOptions {};
 /// ```
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
-pub struct GraphQueryOptions {}
+pub struct GraphQueryOptions {
+    params: GraphParams,
+    server_timeout: Option<Duration>,
+}
+
+impl GraphQueryOptions {
+    /// The query's parameters, referred to as `$name` in the query. They
+    /// replace any set before.
+    pub fn params(mut self, params: GraphParams) -> Self {
+        self.params = params;
+        self
+    }
+
+    /// FalkorDB's `TIMEOUT` for the query, in whole milliseconds rounded up.
+    /// The client then waits for it plus 0.5 s instead of its request
+    /// timeout. A zero timeout, or one over `u64::MAX` milliseconds, fails
+    /// the call with a [`GlideError::Request`]. FalkorDB enforces a write's
+    /// timeout only when the server sets `TIMEOUT_DEFAULT` or `TIMEOUT_MAX`.
+    pub fn server_timeout(mut self, timeout: Duration) -> Self {
+        self.server_timeout = Some(timeout);
+        self
+    }
+}
 
 /// FalkorDB graph commands.
 ///
@@ -136,10 +257,13 @@ pub trait GraphCommands: GraphDispatch + Sync {
         query: &str,
         options: GraphQueryOptions,
     ) -> ValkeyResult<GraphResult> {
-        // Destructured so that a new option fails to compile until it is sent.
-        let GraphQueryOptions {} = options;
-        self.glide_graph_command(GraphRequest::new(GraphQueryKind::Query, graph, query)?)
-            .await
+        self.glide_graph_command(GraphRequest::new(
+            GraphQueryKind::Query,
+            graph,
+            query,
+            options,
+        )?)
+        .await
     }
 
     /// Runs a read-only Cypher query on `graph` (`GRAPH.RO_QUERY`). It follows
@@ -151,13 +275,65 @@ pub trait GraphCommands: GraphDispatch + Sync {
         query: &str,
         options: GraphQueryOptions,
     ) -> ValkeyResult<GraphResult> {
-        let GraphQueryOptions {} = options;
-        self.glide_graph_command(GraphRequest::new(GraphQueryKind::RoQuery, graph, query)?)
-            .await
+        self.glide_graph_command(GraphRequest::new(
+            GraphQueryKind::RoQuery,
+            graph,
+            query,
+            options,
+        )?)
+        .await
     }
 }
 
 impl<T: GraphDispatch + Sync + ?Sized> GraphCommands for T {}
+
+/// Blocking counterpart of [`GraphDispatch`], implemented by
+/// [`crate::sync::SyncGlideClient`] and [`crate::sync::SyncGlideClusterClient`].
+#[cfg(feature = "sync")]
+#[doc(hidden)]
+#[sealed::sealed(pub(crate))]
+pub trait GraphDispatchSync {
+    fn glide_graph_command(&self, request: GraphRequest) -> ValkeyResult<GraphResult>;
+}
+
+/// FalkorDB graph commands on the blocking clients: [`GraphCommands`]
+/// without `async`. Like every blocking method, they panic when called
+/// inside a Tokio runtime.
+#[cfg(feature = "sync")]
+pub trait GraphCommandsSync: GraphDispatchSync {
+    /// Blocking [`GraphCommands::graph_query`].
+    fn graph_query<K: ToSingleValkeyArg>(
+        &self,
+        graph: K,
+        query: &str,
+        options: GraphQueryOptions,
+    ) -> ValkeyResult<GraphResult> {
+        self.glide_graph_command(GraphRequest::new(
+            GraphQueryKind::Query,
+            graph,
+            query,
+            options,
+        )?)
+    }
+
+    /// Blocking [`GraphCommands::graph_ro_query`].
+    fn graph_ro_query<K: ToSingleValkeyArg>(
+        &self,
+        graph: K,
+        query: &str,
+        options: GraphQueryOptions,
+    ) -> ValkeyResult<GraphResult> {
+        self.glide_graph_command(GraphRequest::new(
+            GraphQueryKind::RoQuery,
+            graph,
+            query,
+            options,
+        )?)
+    }
+}
+
+#[cfg(feature = "sync")]
+impl<T: GraphDispatchSync + ?Sized> GraphCommandsSync for T {}
 
 /// One decoded value of a graph reply.
 #[derive(Clone, Debug, PartialEq)]
@@ -179,6 +355,12 @@ pub enum GraphValue {
     /// unique. Read it as a `HashMap` with [`GraphRow::get`] when the order
     /// doesn't matter.
     Map(Vec<(String, GraphValue)>),
+    /// A node.
+    Node(Node),
+    /// An edge (a relationship).
+    Edge(Edge),
+    /// A path: nodes joined by edges.
+    Path(Path),
 }
 
 impl GraphValue {
@@ -199,12 +381,22 @@ impl GraphValue {
                     .map(GraphValue::from_core)
                     .collect::<Result<_, _>>()?,
             ),
-            Core::Map(map) => GraphValue::Map(
-                map.into_entries()
-                    .into_iter()
-                    .map(|(k, v)| Ok((k, GraphValue::from_core(v)?)))
-                    .collect::<Result<_, &str>>()?,
-            ),
+            Core::Map(entries) => GraphValue::Map(properties_from_core(entries)?),
+            Core::Node(node) => GraphValue::Node(node_from_core(node)?),
+            Core::Edge(edge) => GraphValue::Edge(edge_from_core(edge)?),
+            Core::Path(path) => {
+                let (nodes, edges) = path.into_parts();
+                GraphValue::Path(Path {
+                    nodes: nodes
+                        .into_iter()
+                        .map(node_from_core)
+                        .collect::<Result<_, _>>()?,
+                    edges: edges
+                        .into_iter()
+                        .map(edge_from_core)
+                        .collect::<Result<_, _>>()?,
+                })
+            }
             // Core's enum is non-exhaustive, so a type core adds later lands
             // here with no build error.
             _ => return Err(NO_CLIENT_TYPE),
@@ -221,8 +413,38 @@ impl GraphValue {
             GraphValue::Double(_) => "double",
             GraphValue::List(_) => "list",
             GraphValue::Map(_) => "map",
+            GraphValue::Node(_) => "node",
+            GraphValue::Edge(_) => "edge",
+            GraphValue::Path(_) => "path",
         }
     }
+}
+
+fn properties_from_core(map: glide_core::graph::GraphMap) -> Result<Properties, &'static str> {
+    map.into_entries()
+        .into_iter()
+        .map(|(k, v)| Ok((k, GraphValue::from_core(v)?)))
+        .collect()
+}
+
+fn node_from_core(node: glide_core::graph::GraphNode) -> Result<Node, &'static str> {
+    let (id, labels, properties) = node.into_parts();
+    Ok(Node {
+        id: NodeId::new(id),
+        labels,
+        properties: properties_from_core(properties)?,
+    })
+}
+
+fn edge_from_core(edge: glide_core::graph::GraphEdge) -> Result<Edge, &'static str> {
+    let (id, relationship_type, source, destination, properties) = edge.into_parts();
+    Ok(Edge {
+        id: EdgeId::new(id),
+        relationship_type,
+        source: NodeId::new(source),
+        destination: NodeId::new(destination),
+        properties: properties_from_core(properties)?,
+    })
 }
 
 /// The detail of the error for a value type core decoded but this client has
@@ -506,7 +728,7 @@ pub trait FromGraphValue: Sized {
     fn from_graph_value(value: &GraphValue) -> ValkeyResult<Self>;
 }
 
-fn mismatch<T>(expected: &str, got: &GraphValue) -> ValkeyResult<T> {
+pub(super) fn mismatch<T>(expected: &str, got: &GraphValue) -> ValkeyResult<T> {
     Err(GlideError::Request(format!(
         "expected {expected}, got {}",
         got.type_name()
@@ -606,7 +828,12 @@ mod tests {
             ("a\0b", "RETURN 1", "graph name"),
             ("g", "RETURN '\0'", "query"),
         ] {
-            match GraphRequest::new(GraphQueryKind::Query, graph, query) {
+            match GraphRequest::new(
+                GraphQueryKind::Query,
+                graph,
+                query,
+                GraphQueryOptions::default(),
+            ) {
                 Err(GlideError::Request(m)) => {
                     assert!(
                         m.contains(&format!("a {what} can't contain a NUL byte")),
@@ -617,7 +844,73 @@ mod tests {
                 Ok(_) => panic!("a NUL byte in the {what} was accepted"),
             }
         }
-        assert!(GraphRequest::new(GraphQueryKind::RoQuery, "g", "RETURN 1").is_ok());
+        assert!(
+            GraphRequest::new(
+                GraphQueryKind::RoQuery,
+                "g",
+                "RETURN 1",
+                GraphQueryOptions::default()
+            )
+            .is_ok()
+        );
+    }
+
+    /// The options reach core's query: parameters, and the server timeout
+    /// rounded up to whole milliseconds.
+    #[test]
+    fn options_are_carried_into_the_core_query() {
+        let options = GraphQueryOptions::default()
+            .params(crate::params! { "a" => 1 })
+            .params(crate::params! { "b" => 2 })
+            .server_timeout(Duration::from_micros(1500));
+        let query = GraphRequest::new(GraphQueryKind::RoQuery, "g", "RETURN $b", options)
+            .unwrap()
+            .into_query();
+        assert_eq!(format!("{:?}", query.params()), r#"{"b": ?}"#);
+        assert_eq!(query.server_timeout(), Some(Duration::from_millis(2)));
+
+        let plain = GraphRequest::new(
+            GraphQueryKind::Query,
+            "g",
+            "RETURN 1",
+            GraphQueryOptions::default(),
+        )
+        .unwrap()
+        .into_query();
+        assert!(plain.params().is_empty());
+        assert_eq!(plain.server_timeout(), None);
+    }
+
+    /// Core's refusals of an option are request errors that hold no value.
+    #[test]
+    fn refused_options_are_request_errors_without_values() {
+        for (options, expected) in [
+            (
+                GraphQueryOptions::default().server_timeout(Duration::ZERO),
+                "server timeout",
+            ),
+            (
+                GraphQueryOptions::default().params(GraphParams::new().param(
+                    "m",
+                    GraphParam::Map(vec![
+                        ("k".into(), "secret-value".into()),
+                        ("k".into(), "secret-value".into()),
+                    ]),
+                )),
+                "parameter 1",
+            ),
+        ] {
+            match GraphRequest::new(GraphQueryKind::Query, "g", "RETURN 1", options) {
+                Err(GlideError::Request(m)) => {
+                    assert!(m.contains(expected), "{m}");
+                    assert!(!m.contains("secret-value"), "{m}");
+                }
+                Err(other) => panic!("expected a request error, got {other:?}"),
+                Ok(_) => panic!("a refused option was accepted"),
+            }
+        }
+        let options = GraphQueryOptions::default().params(crate::params! { "p" => "secret-value" });
+        assert!(!format!("{options:?}").contains("secret-value"));
     }
 
     /// A broken `ToSingleValkeyArg` (zero or two arguments) is refused, not
@@ -636,13 +929,21 @@ mod tests {
         for n in [0, 2] {
             assert!(
                 matches!(
-                    GraphRequest::new(GraphQueryKind::Query, Args(n), "RETURN 1"),
+                    GraphRequest::new(GraphQueryKind::Query, Args(n), "RETURN 1", GraphQueryOptions::default()),
                     Err(GlideError::Request(m)) if m == "a graph name must be exactly one argument"
                 ),
                 "{n} arguments"
             );
         }
-        assert!(GraphRequest::new(GraphQueryKind::Query, Args(1), "RETURN 1").is_ok());
+        assert!(
+            GraphRequest::new(
+                GraphQueryKind::Query,
+                Args(1),
+                "RETURN 1",
+                GraphQueryOptions::default()
+            )
+            .is_ok()
+        );
     }
 
     /// Each getter reads its own counter: every line has a distinct value.
@@ -926,9 +1227,6 @@ mod tests {
         let mut paths: Vec<_> = entries
             .map(|entry| entry.unwrap().path())
             .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-            // Nodes, edges and paths decode in this client from the next
-            // change on; core decodes them already.
-            .filter(|path| !path.ends_with("query_entities.json"))
             .collect();
         paths.sort();
         assert!(!paths.is_empty(), "no fixture files in {}", dir.display());
@@ -979,12 +1277,40 @@ mod tests {
                 (GraphValue::List(g), Json::Array(w)) => {
                     g.len() == w.len() && g.iter().zip(w).all(|(g, w)| same(g, w))
                 }
-                (GraphValue::Map(g), Json::Object(w)) => {
-                    g.len() == w.len()
-                        && g.iter().all(|(k, v)| w.get(k).is_some_and(|w| same(v, w)))
+                (GraphValue::Map(g), Json::Object(w)) => same_properties(g, w),
+                (GraphValue::Node(g), Json::Object(w)) => {
+                    w.get("node").is_some_and(|w| same_node(g, w))
                 }
+                (GraphValue::Edge(g), Json::Object(w)) => {
+                    w.get("edge").is_some_and(|w| same_edge(g, w))
+                }
+                (GraphValue::Path(g), Json::Object(w)) => w.get("path").is_some_and(|w| {
+                    let (nodes, edges) = (
+                        w["nodes"].as_array().unwrap(),
+                        w["edges"].as_array().unwrap(),
+                    );
+                    g.nodes.len() == nodes.len()
+                        && g.edges.len() == edges.len()
+                        && g.nodes.iter().zip(nodes).all(|(g, w)| same_node(g, w))
+                        && g.edges.iter().zip(edges).all(|(g, w)| same_edge(g, w))
+                }),
                 _ => false,
             }
+        }
+        fn same_properties(g: &[(String, GraphValue)], w: &serde_json::Map<String, Json>) -> bool {
+            g.len() == w.len() && g.iter().all(|(k, v)| w.get(k).is_some_and(|w| same(v, w)))
+        }
+        fn same_node(g: &Node, w: &Json) -> bool {
+            w["id"].as_i64() == Some(g.id.get())
+                && w["labels"] == serde_json::json!(g.labels)
+                && same_properties(&g.properties, w["properties"].as_object().unwrap())
+        }
+        fn same_edge(g: &Edge, w: &Json) -> bool {
+            w["id"].as_i64() == Some(g.id.get())
+                && w["type"].as_str() == Some(g.relationship_type.as_str())
+                && w["source"].as_i64() == Some(g.source.get())
+                && w["destination"].as_i64() == Some(g.destination.get())
+                && same_properties(&g.properties, w["properties"].as_object().unwrap())
         }
 
         // The keys of a map in `server_reply`, in the server's order, at every
@@ -992,24 +1318,47 @@ mod tests {
         fn map_keys(got: &GraphValue, out: &mut Vec<Vec<String>>) {
             match got {
                 GraphValue::List(items) => items.iter().for_each(|v| map_keys(v, out)),
-                GraphValue::Map(entries) => {
-                    out.push(entries.iter().map(|(k, _)| k.clone()).collect());
-                    entries.iter().for_each(|(_, v)| map_keys(v, out));
+                GraphValue::Map(entries) => properties_keys(entries, out),
+                GraphValue::Node(n) => properties_keys(&n.properties, out),
+                GraphValue::Edge(e) => properties_keys(&e.properties, out),
+                GraphValue::Path(p) => {
+                    p.nodes
+                        .iter()
+                        .for_each(|n| properties_keys(&n.properties, out));
+                    p.edges
+                        .iter()
+                        .for_each(|e| properties_keys(&e.properties, out));
                 }
                 _ => {}
             }
+        }
+        fn properties_keys(entries: &[(String, GraphValue)], out: &mut Vec<Vec<String>>) {
+            out.push(entries.iter().map(|(k, _)| k.clone()).collect());
+            entries.iter().for_each(|(_, v)| map_keys(v, out));
         }
         fn core_map_keys(got: &glide_core::graph::GraphValue, out: &mut Vec<Vec<String>>) {
             use glide_core::graph::GraphValue as Core;
             match got {
                 Core::List(items) => items.iter().for_each(|v| core_map_keys(v, out)),
-                Core::Map(map) => {
-                    let entries = map.entries();
-                    out.push(entries.iter().map(|(k, _)| k.clone()).collect());
-                    entries.iter().for_each(|(_, v)| core_map_keys(v, out));
+                Core::Map(entries) => core_keys(entries, out),
+                Core::Node(n) => core_keys(n.properties(), out),
+                Core::Edge(e) => core_keys(e.properties(), out),
+                Core::Path(p) => {
+                    p.nodes()
+                        .iter()
+                        .for_each(|n| core_keys(n.properties(), out));
+                    p.edges()
+                        .iter()
+                        .for_each(|e| core_keys(e.properties(), out));
                 }
                 _ => {}
             }
+        }
+
+        fn core_keys(map: &glide_core::graph::GraphMap, out: &mut Vec<Vec<String>>) {
+            let entries = map.entries();
+            out.push(entries.iter().map(|(k, _)| k.clone()).collect());
+            entries.iter().for_each(|(_, v)| core_map_keys(v, out));
         }
 
         for path in &paths {
