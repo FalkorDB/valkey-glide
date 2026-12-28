@@ -2154,6 +2154,34 @@ mod schema_cache {
         });
     }
 
+    /// The connection fails a reply holding a server error before it is
+    /// decoded, so its schema element counts as neither hit nor miss and its
+    /// names aren't stored.
+    #[test]
+    fn a_reply_holding_a_server_error_counts_nothing_through_a_client() {
+        let mock = primary();
+        let header = array(&[array(&[int(1), bulk("n")])]);
+        let rows = array(&[array(&["-ERR boom\r\n".to_string()])]);
+        let stats = array(&[bulk("Cached execution: 0")]);
+        let reply = array(&[header, rows, stats, names(11, &["A"])]);
+        mock.add_response(&sent("g", 0), reply);
+        block_on_all(async {
+            let mut client = client(&mock).await;
+            let err = label_of_the_node(&mut client, "g").await.unwrap_err();
+            assert!(err.to_string().contains("boom"), "{err}");
+            assert_eq!(
+                metrics(&client),
+                counts(&[
+                    (Metrics::HITS, 0),
+                    (Metrics::MISSES, 0),
+                    (Metrics::REPLACEMENTS, 0),
+                    (Metrics::EVICTIONS, 0),
+                    (Metrics::ENTRIES, 0),
+                ])
+            );
+        });
+    }
+
     #[test]
     fn the_cache_size_option_bounds_the_graphs_held() {
         let mock = primary();
