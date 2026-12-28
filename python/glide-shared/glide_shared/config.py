@@ -1102,7 +1102,10 @@ def _check_graph_schema_cache_size(size: Optional[int]) -> None:
         )
     if not 1 <= size <= MAX_UINT32:
         raise ConfigurationError(
-            f"graph_schema_cache_size must be from 1 to {MAX_UINT32}, got {size}"
+            # The value isn't quoted: a huge int can't always be turned into
+            # text (Python limits int-to-str digits), which would raise
+            # ValueError here instead of this error.
+            f"graph_schema_cache_size must be from 1 to {MAX_UINT32}"
         )
 
 

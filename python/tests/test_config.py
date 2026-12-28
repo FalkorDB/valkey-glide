@@ -1570,14 +1570,15 @@ def test_graph_schema_cache_size_is_written_to_the_request(make, size):
 @pytest.mark.parametrize(
     "size, message",
     [
-        (0, "from 1 to 4294967295, got 0$"),
-        (-1, "from 1 to 4294967295, got -1$"),
-        (4294967296, "from 1 to 4294967295, got 4294967296$"),
+        (0, "must be from 1 to 4294967295$"),
+        (-1, "must be from 1 to 4294967295$"),
+        (4294967296, "must be from 1 to 4294967295$"),
+        (10**5000, "must be from 1 to 4294967295$"),
         (True, "an int from 1 to 4294967295, got bool$"),
         (1.0, "an int from 1 to 4294967295, got float$"),
         ("8", "an int from 1 to 4294967295, got str$"),
     ],
-    ids=["zero", "negative", "too_big", "bool", "float", "str"],
+    ids=["zero", "negative", "too_big", "huge", "bool", "float", "str"],
 )
 def test_graph_schema_cache_size_out_of_range_is_refused(make, size, message):
     with pytest.raises(
