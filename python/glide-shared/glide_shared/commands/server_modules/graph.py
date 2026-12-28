@@ -478,7 +478,8 @@ class UnsupportedIndex(_FrozenSlots):
     `list_indices` returns it; dropping it raises glide-core's
     `RequestError` before sending. A hand-built one with kind `"RANGE"` on
     `"NODE"` or `"EDGE"` raises `TypeError` before sending: build a
-    `RangeIndex` instead."""
+    `RangeIndex` instead. `properties` is kept as a tuple, as in `RangeIndex`,
+    so an index is hashable."""
 
     __slots__ = ("kind", "entity_type", "name", "properties")
 
@@ -489,8 +490,12 @@ class UnsupportedIndex(_FrozenSlots):
     entity_type: str
     #: The label or relationship type.
     name: str
-    #: The properties with an index of this kind.
-    properties: List[str]
+    #: The properties with an index of this kind, kept as a tuple.
+    properties: Union[List[str], Tuple[str, ...]]
+
+    def __post_init__(self) -> None:
+        if isinstance(self.properties, list):
+            object.__setattr__(self, "properties", tuple(self.properties))
 
 
 class IndexState(Enum):
@@ -523,7 +528,7 @@ class IndexStatus(_FrozenSlots):
 class GraphIndex(_FrozenSlots):
     """A listed index: the index, the build status of its label or type, and
     the server's `info` map for the label or type. It passes to `drop_index`
-    as is."""
+    as is. It isn't hashable, because `info` is a dict; its `index` is."""
 
     __slots__ = ("index", "status", "info")
 
