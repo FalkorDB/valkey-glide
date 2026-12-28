@@ -845,7 +845,7 @@ fn unsupported_constraint(constraint: &UnsupportedConstraint) -> GraphError {
         "a constraint on this entity type can't be created or dropped by this client yet".into()
     } else {
         format!(
-            "a {} constraint can't be created or dropped by this client yet",
+            "constraints of kind {} can't be created or dropped by this client yet",
             constraint.kind
         )
     };
@@ -2259,7 +2259,7 @@ mod tests {
         ] {
             assert_client_error(
                 err.into(),
-                "a EXISTS constraint can't be created or dropped by this client yet",
+                "constraints of kind EXISTS can't be created or dropped by this client yet",
                 "Doc",
             );
         }
