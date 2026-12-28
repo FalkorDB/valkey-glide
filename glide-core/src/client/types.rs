@@ -68,6 +68,10 @@ pub struct ConnectionRequest {
     pub address_resolver: Option<Arc<dyn AddressResolver>>,
     pub client_circuit_breaker: Option<ClientCircuitBreakerConfig>,
     pub search_coordinator: bool,
+    /// How many graphs the typed graph commands keep names for; a graph name
+    /// used in several databases counts once; 0 fails client creation.
+    /// `None`: 256.
+    pub graph_schema_cache_size: Option<u32>,
 }
 
 /// Default connection timeout used when not specified in the request.
@@ -652,6 +656,7 @@ impl From<protobuf::ConnectionRequest> for ConnectionRequest {
             recovery_requests_queue_size,
             lazy_connect,
             connect_in_background: value.connect_in_background,
+            graph_schema_cache_size: value.graph_schema_cache_size,
             refresh_topology_from_initial_nodes,
             root_certs,
             client_side_cache,
@@ -741,6 +746,16 @@ mod tests {
             assert!(!ConnectionRequest::from(proto_request.clone()).search_coordinator);
             proto_request.search_coordinator = true;
             assert!(ConnectionRequest::from(proto_request).search_coordinator);
+        }
+
+        #[test]
+        fn test_graph_schema_cache_size_is_carried_through() {
+            let mut proto_request = protobuf::ConnectionRequest::new();
+            let request = ConnectionRequest::from(proto_request.clone());
+            assert_eq!(request.graph_schema_cache_size, None);
+            proto_request.graph_schema_cache_size = Some(7);
+            let request = ConnectionRequest::from(proto_request);
+            assert_eq!(request.graph_schema_cache_size, Some(7));
         }
 
         #[test]

@@ -772,6 +772,9 @@ fn handle_request(request: CommandRequest, mut client: Client, writer: Rc<Writer
                         Ok(crate::command_request::CacheMetricsType::TotalLookups) => {
                             client.cache_total_lookups().map_err(|err| err.into())
                         }
+                        Ok(crate::command_request::CacheMetricsType::GraphSchemaCache) => {
+                            Ok(client.graph_schema_cache_metrics().to_value())
+                        }
                         Err(e) => Err(e),
                     }
                 }

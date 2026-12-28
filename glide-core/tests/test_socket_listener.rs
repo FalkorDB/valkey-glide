@@ -1400,6 +1400,40 @@ mod socket_listener {
         );
     }
 
+    /// The graph schema cache's counts come back as one map, also on a client
+    /// that hasn't sent a graph query: the cache always exists.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_graph_schema_cache_metrics_are_one_map(
+        #[values(RedisType::Cluster, RedisType::Standalone)] use_cluster: RedisType,
+    ) {
+        let mut test_basics = setup_test_basics(Tls::NoTls, TestServer::Shared, use_cluster);
+        const CALLBACK_INDEX: u32 = 7;
+        let mut buffer = Vec::with_capacity(APPROX_RESP_HEADER_LEN);
+        let mut request = CommandRequest::new();
+        request.callback_idx = CALLBACK_INDEX;
+        request.command = Some(command_request::command_request::Command::GetCacheMetrics(
+            command_request::GetCacheMetrics {
+                metrics_types: command_request::CacheMetricsType::GraphSchemaCache.into(),
+                ..Default::default()
+            },
+        ));
+        write_request(&mut buffer, &mut test_basics.socket, request);
+        let count = |name: &str| (Value::SimpleString(name.to_string()), Value::Int(0));
+        assert_value_response(
+            &mut buffer,
+            Some(&mut test_basics.socket),
+            CALLBACK_INDEX,
+            Value::Map(
+                glide_core::graph::GraphSchemaCacheMetrics::KEYS
+                    .into_iter()
+                    .map(count)
+                    .collect(),
+            ),
+        );
+    }
+
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]

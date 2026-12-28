@@ -57,26 +57,68 @@ mod cache_metric_conversion {
     use protobuf::Enum;
     use redis::{ErrorKind, RedisError, RedisResult, cache::CacheMetricType};
 
-    impl From<CacheMetricsType> for CacheMetricType {
-        fn from(value: CacheMetricsType) -> Self {
-            match value {
+    /// The client-side cache metric a protobuf type names. `GraphSchemaCache`
+    /// is an error: it is not a client-side cache metric, and is read with
+    /// `Client::graph_schema_cache_metrics`.
+    impl TryFrom<CacheMetricsType> for CacheMetricType {
+        type Error = RedisError;
+
+        fn try_from(value: CacheMetricsType) -> RedisResult<Self> {
+            Ok(match value {
                 CacheMetricsType::HitRate => Self::HitRate,
                 CacheMetricsType::MissRate => Self::MissRate,
                 CacheMetricsType::EntryCount => Self::EntryCount,
                 CacheMetricsType::Evictions => Self::Evictions,
                 CacheMetricsType::Expirations => Self::Expirations,
                 CacheMetricsType::TotalLookups => Self::TotalLookups,
-            }
+                CacheMetricsType::GraphSchemaCache => {
+                    return Err(RedisError::from((
+                        ErrorKind::InvalidClientConfig,
+                        "Invalid cache metrics type",
+                        "GraphSchemaCache is not a client-side cache metric; read it with \
+                         Client::graph_schema_cache_metrics"
+                            .to_string(),
+                    )));
+                }
+            })
         }
     }
 
     /// Convert a protobuf CacheMetricsType integer value to a CacheMetricType enum.
+    /// Fails for a value that names no type, and for `GraphSchemaCache` (6),
+    /// which is not a client-side cache metric: read it with
+    /// `Client::graph_schema_cache_metrics`.
     pub fn cache_metric_type_from_proto(value: i32) -> RedisResult<CacheMetricType> {
         CacheMetricsType::from_i32(value)
-            .map(CacheMetricType::from)
             .ok_or_else(|| {
                 RedisError::from((ErrorKind::InvalidClientConfig, "Invalid cache metrics type"))
-            })
+            })?
+            .try_into()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_graph_schema_cache_is_not_a_client_side_cache_metric() {
+            let err = cache_metric_type_from_proto(6).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidClientConfig);
+            assert!(
+                err.to_string()
+                    .contains("GraphSchemaCache is not a client-side cache metric"),
+                "{err}"
+            );
+            assert!(CacheMetricType::try_from(CacheMetricsType::GraphSchemaCache).is_err());
+        }
+
+        #[test]
+        fn a_client_side_cache_type_converts() {
+            assert!(matches!(
+                cache_metric_type_from_proto(5),
+                Ok(CacheMetricType::TotalLookups)
+            ));
+        }
     }
 }
 

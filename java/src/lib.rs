@@ -3095,6 +3095,9 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_getCacheMetrics(
                         Some(CacheMetricsType::Evictions) => client.cache_evictions(),
                         Some(CacheMetricsType::Expirations) => client.cache_expirations(),
                         Some(CacheMetricsType::TotalLookups) => client.cache_total_lookups(),
+                        Some(CacheMetricsType::GraphSchemaCache) => {
+                            Ok(client.graph_schema_cache_metrics().to_value())
+                        }
                         None => Err(redis::RedisError::from((
                             redis::ErrorKind::ClientError,
                             "Invalid cache metrics type",
