@@ -128,7 +128,7 @@
 //! methods read and change FalkorDB's settings. A cluster client reads a
 //! setting from a random node and changes it on every node, replicas
 //! included, since FalkorDB doesn't replicate it. The `_with_route` variants
-//! pick the nodes; a routed read returns a [`ClusterValue`](crate::ClusterValue).
+//! pick the nodes; a routed read returns a [`ClusterValue`].
 //!
 //! ```rust,no_run
 //! use glide::{ClusterValue, GraphCommands, Route};
