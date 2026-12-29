@@ -1,0 +1,253 @@
+{
+  "about": "Shared graph plan fixtures (R6: GRAPH.EXPLAIN and GRAPH.PROFILE). See README.md in this directory for the format. Regenerate 'tagged' with GRAPH_FIXTURES_BLESS=1 cargo test --features proto --test test_graph_query plan_fixtures.",
+  "cases": [
+    {
+      "command": "GRAPH.EXPLAIN",
+      "expected": {"root":{"args":null,"children":[],"name":"Project"},"steps":["Project"]},
+      "name": "one_operation",
+      "query": "RETURN 1",
+      "server_lines": ["Project"],
+      "tagged": {"array":[{"int":1},{"array":[{"array":[{"nil":null},{"bulk":"Project"},{"nil":null}]}]},{"array":[{"bulk":"Project"}]}]}
+    },
+    {
+      "command": "GRAPH.EXPLAIN",
+      "expected": {"root":{"args":null,"children":[{"args":"(a)->(b:B)","children":[{"args":"(a:A)","children":[],"name":"Node By Label Scan"}],"name":"Conditional Traverse"}],"name":"Project"},"steps":["Project","    Conditional Traverse | (a)->(b:B)","        Node By Label Scan | (a:A)"]},
+      "name": "a_chain_with_arguments",
+      "query": "MATCH (a:A)-[:R]->(b:B) RETURN b.v",
+      "server_lines": ["Project","    Conditional Traverse | (a)->(b:B)","        Node By Label Scan | (a:A)"],
+      "tagged": {"array":[{"int":1},{"array":[{"array":[{"nil":null},{"bulk":"Project"},{"nil":null}]},{"array":[{"int":0},{"bulk":"Conditional Traverse"},{"bulk":"(a)->(b:B)"}]},{"array":[{"int":1},{"bulk":"Node By Label Scan"},{"bulk":"(a:A)"}]}]},{"array":[{"bulk":"Project"},{"bulk":"    Conditional Traverse | (a)->(b:B)"},{"bulk":"        Node By Label Scan | (a:A)"}]}]}
+    },
+    {
+      "command": "GRAPH.EXPLAIN",
+      "expected": {"root":{"args":null,"children":[{"args":null,"children":[{"args":null,"children":[{"args":"(a:A)","children":[],"name":"Node By Label Scan"}],"name":"Project"},{"args":null,"children":[{"args":"(b:B)","children":[],"name":"Node By Label Scan"}],"name":"Project"}],"name":"Union"}],"name":"Distinct"},"steps":["Distinct","    Union","        Project","            Node By Label Scan | (a:A)","        Project","            Node By Label Scan | (b:B)"]},
+      "name": "siblings_in_the_servers_order",
+      "query": "MATCH (a:A) RETURN a.v AS v UNION MATCH (b:B) RETURN b.v AS v",
+      "server_lines": ["Distinct","    Union","        Project","            Node By Label Scan | (a:A)","        Project","            Node By Label Scan | (b:B)"],
+      "tagged": {"array":[{"int":1},{"array":[{"array":[{"nil":null},{"bulk":"Distinct"},{"nil":null}]},{"array":[{"int":0},{"bulk":"Union"},{"nil":null}]},{"array":[{"int":1},{"bulk":"Project"},{"nil":null}]},{"array":[{"int":2},{"bulk":"Node By Label Scan"},{"bulk":"(a:A)"}]},{"array":[{"int":1},{"bulk":"Project"},{"nil":null}]},{"array":[{"int":4},{"bulk":"Node By Label Scan"},{"bulk":"(b:B)"}]}]},{"array":[{"bulk":"Distinct"},{"bulk":"    Union"},{"bulk":"        Project"},{"bulk":"            Node By Label Scan | (a:A)"},{"bulk":"        Project"},{"bulk":"            Node By Label Scan | (b:B)"}]}]}
+    },
+    {
+      "command": "GRAPH.EXPLAIN",
+      "expected": {"root":{"args":null,"children":[{"args":null,"children":[{"args":"(a:A)","children":[],"name":"Node By Label Scan"},{"args":null,"children":[{"args":"(a)->(b)","children":[{"args":null,"children":[{"args":null,"children":[],"name":"Argument"}],"name":"Project"}],"name":"Conditional Traverse"}],"name":"Project"}],"name":"Apply"}],"name":"Project"},"steps":["Project","    Apply","        Node By Label Scan | (a:A)","        Project","            Conditional Traverse | (a)->(b)","                Project","                    Argument"]},
+      "name": "a_subquery_climbs_back_after_a_leaf",
+      "query": "MATCH (a:A) CALL { WITH a MATCH (a)-[:R]->(b) RETURN b } RETURN b",
+      "server_lines": ["Project","    Apply","        Node By Label Scan | (a:A)","        Project","            Conditional Traverse | (a)->(b)","                Project","                    Argument"],
+      "tagged": {"array":[{"int":1},{"array":[{"array":[{"nil":null},{"bulk":"Project"},{"nil":null}]},{"array":[{"int":0},{"bulk":"Apply"},{"nil":null}]},{"array":[{"int":1},{"bulk":"Node By Label Scan"},{"bulk":"(a:A)"}]},{"array":[{"int":1},{"bulk":"Project"},{"nil":null}]},{"array":[{"int":3},{"bulk":"Conditional Traverse"},{"bulk":"(a)->(b)"}]},{"array":[{"int":4},{"bulk":"Project"},{"nil":null}]},{"array":[{"int":5},{"bulk":"Argument"},{"nil":null}]}]},{"array":[{"bulk":"Project"},{"bulk":"    Apply"},{"bulk":"        Node By Label Scan | (a:A)"},{"bulk":"        Project"},{"bulk":"            Conditional Traverse | (a)->(b)"},{"bulk":"                Project"},{"bulk":"                    Argument"}]}]}
+    },
+    {
+      "command": "GRAPH.EXPLAIN",
+      "expected": {"root":{"args":null,"children":[{"args":"(@anon_0:C), ","children":[{"args":null,"children":[],"name":"Unwind"},{"args":null,"children":[{"args":"(@anon_0:C)","children":[{"args":"(@anon_0:C)","children":[{"args":null,"children":[],"name":"Argument"}],"name":"Node By Label Scan"}],"name":"Include Pending"}],"name":"Filter"}],"name":"Merge"}],"name":"Commit"},"steps":["Commit","    Merge | (@anon_0:C), ","        Unwind","        Filter","            Include Pending | (@anon_0:C)","                Node By Label Scan | (@anon_0:C)","                    Argument"]},
+      "name": "arguments_kept_whole_with_trailing_spaces",
+      "query": "UNWIND [1, 2] AS x MERGE (:C {v: x})",
+      "server_lines": ["Commit","    Merge | (@anon_0:C), ","        Unwind","        Filter","            Include Pending | (@anon_0:C)","                Node By Label Scan | (@anon_0:C)","                    Argument"],
+      "tagged": {"array":[{"int":1},{"array":[{"array":[{"nil":null},{"bulk":"Commit"},{"nil":null}]},{"array":[{"int":0},{"bulk":"Merge"},{"bulk":"(@anon_0:C), "}]},{"array":[{"int":1},{"bulk":"Unwind"},{"nil":null}]},{"array":[{"int":1},{"bulk":"Filter"},{"nil":null}]},{"array":[{"int":3},{"bulk":"Include Pending"},{"bulk":"(@anon_0:C)"}]},{"array":[{"int":4},{"bulk":"Node By Label Scan"},{"bulk":"(@anon_0:C)"}]},{"array":[{"int":5},{"bulk":"Argument"},{"nil":null}]}]},{"array":[{"bulk":"Commit"},{"bulk":"    Merge | (@anon_0:C), "},{"bulk":"        Unwind"},{"bulk":"        Filter"},{"bulk":"            Include Pending | (@anon_0:C)"},{"bulk":"                Node By Label Scan | (@anon_0:C)"},{"bulk":"                    Argument"}]}]}
+    },
+    {
+      "command": "GRAPH.EXPLAIN",
+      "expected": {"root":{"args":null,"children":[{"args":"(a)-[@anon_0:R*1..3]->(b)","children":[{"args":"(a:A)","children":[],"name":"Node By Label Scan"}],"name":"Conditional Variable Length Traverse"}],"name":"Aggregate"},"steps":["Aggregate","    Conditional Variable Length Traverse | (a)-[@anon_0:R*1..3]->(b)","        Node By Label Scan | (a:A)"]},
+      "name": "a_variable_length_traverse",
+      "query": "MATCH p = (a:A)-[:R*1..3]->(b) RETURN count(p)",
+      "server_lines": ["Aggregate","    Conditional Variable Length Traverse | (a)-[@anon_0:R*1..3]->(b)","        Node By Label Scan | (a:A)"],
+      "tagged": {"array":[{"int":1},{"array":[{"array":[{"nil":null},{"bulk":"Aggregate"},{"nil":null}]},{"array":[{"int":0},{"bulk":"Conditional Variable Length Traverse"},{"bulk":"(a)-[@anon_0:R*1..3]->(b)"}]},{"array":[{"int":1},{"bulk":"Node By Label Scan"},{"bulk":"(a:A)"}]}]},{"array":[{"bulk":"Aggregate"},{"bulk":"    Conditional Variable Length Traverse | (a)-[@anon_0:R*1..3]->(b)"},{"bulk":"        Node By Label Scan | (a:A)"}]}]}
+    },
+    {
+      "command": "GRAPH.PROFILE",
+      "expected": {"root":{"args":null,"children":[{"args":"(a)->(b:B)","children":[{"args":"(a:A)","children":[],"execution_time":0.048978,"name":"Node By Label Scan","records_produced":1}],"execution_time":9.332776,"name":"Conditional Traverse","records_produced":1}],"execution_time":0.009616,"name":"Project","records_produced":1},"steps":["Project | Records produced: 1, Execution time: 0.009616 ms","    Conditional Traverse | (a)->(b:B) | Records produced: 1, Execution time: 9.332776 ms","        Node By Label Scan | (a:A) | Records produced: 1, Execution time: 0.048978 ms"]},
+      "name": "a_profiled_chain_with_arguments",
+      "query": "MATCH (a:A)-[:R]->(b:B) RETURN b.v",
+      "server_lines": ["Project | Records produced: 1, Execution time: 0.009616 ms","    Conditional Traverse | (a)->(b:B) | Records produced: 1, Execution time: 9.332776 ms","        Node By Label Scan | (a:A) | Records produced: 1, Execution time: 0.048978 ms"],
+      "tagged": {"array":[{"int":1},{"array":[{"array":[{"nil":null},{"bulk":"Project"},{"nil":null},{"int":1},{"double":0.009616}]},{"array":[{"int":0},{"bulk":"Conditional Traverse"},{"bulk":"(a)->(b:B)"},{"int":1},{"double":9.332776}]},{"array":[{"int":1},{"bulk":"Node By Label Scan"},{"bulk":"(a:A)"},{"int":1},{"double":0.048978}]}]},{"array":[{"bulk":"Project | Records produced: 1, Execution time: 0.009616 ms"},{"bulk":"    Conditional Traverse | (a)->(b:B) | Records produced: 1, Execution time: 9.332776 ms"},{"bulk":"        Node By Label Scan | (a:A) | Records produced: 1, Execution time: 0.048978 ms"}]}]}
+    },
+    {
+      "command": "GRAPH.PROFILE",
+      "expected": {"root":{"args":null,"children":[{"args":null,"children":[{"args":null,"children":[{"args":"(a:A)","children":[],"execution_time":0.002401,"name":"Node By Label Scan","records_produced":1}],"execution_time":0.001723,"name":"Project","records_produced":1},{"args":null,"children":[{"args":"(b:B)","children":[],"execution_time":0.00072,"name":"Node By Label Scan","records_produced":1}],"execution_time":0.000631,"name":"Project","records_produced":1}],"execution_time":0.003565,"name":"Union","records_produced":2}],"execution_time":0.003469,"name":"Distinct","records_produced":2},"steps":["Distinct | Records produced: 2, Execution time: 0.003469 ms","    Union | Records produced: 2, Execution time: 0.003565 ms","        Project | Records produced: 1, Execution time: 0.001723 ms","            Node By Label Scan | (a:A) | Records produced: 1, Execution time: 0.002401 ms","        Project | Records produced: 1, Execution time: 0.000631 ms","            Node By Label Scan | (b:B) | Records produced: 1, Execution time: 0.000720 ms"]},
+      "name": "profiled_siblings_in_the_servers_order",
+      "query": "MATCH (a:A) RETURN a.v AS v UNION MATCH (b:B) RETURN b.v AS v",
+      "server_lines": ["Distinct | Records produced: 2, Execution time: 0.003469 ms","    Union | Records produced: 2, Execution time: 0.003565 ms","        Project | Records produced: 1, Execution time: 0.001723 ms","            Node By Label Scan | (a:A) | Records produced: 1, Execution time: 0.002401 ms","        Project | Records produced: 1, Execution time: 0.000631 ms","            Node By Label Scan | (b:B) | Records produced: 1, Execution time: 0.000720 ms"],
+      "tagged": {"array":[{"int":1},{"array":[{"array":[{"nil":null},{"bulk":"Distinct"},{"nil":null},{"int":2},{"double":0.003469}]},{"array":[{"int":0},{"bulk":"Union"},{"nil":null},{"int":2},{"double":0.003565}]},{"array":[{"int":1},{"bulk":"Project"},{"nil":null},{"int":1},{"double":0.001723}]},{"array":[{"int":2},{"bulk":"Node By Label Scan"},{"bulk":"(a:A)"},{"int":1},{"double":0.002401}]},{"array":[{"int":1},{"bulk":"Project"},{"nil":null},{"int":1},{"double":0.000631}]},{"array":[{"int":4},{"bulk":"Node By Label Scan"},{"bulk":"(b:B)"},{"int":1},{"double":0.00072}]}]},{"array":[{"bulk":"Distinct | Records produced: 2, Execution time: 0.003469 ms"},{"bulk":"    Union | Records produced: 2, Execution time: 0.003565 ms"},{"bulk":"        Project | Records produced: 1, Execution time: 0.001723 ms"},{"bulk":"            Node By Label Scan | (a:A) | Records produced: 1, Execution time: 0.002401 ms"},{"bulk":"        Project | Records produced: 1, Execution time: 0.000631 ms"},{"bulk":"            Node By Label Scan | (b:B) | Records produced: 1, Execution time: 0.000720 ms"}]}]}
+    },
+    {
+      "command": "GRAPH.PROFILE",
+      "expected": {"root":{"args":null,"children":[{"args":null,"children":[],"execution_time":0.007179,"name":"Unwind","records_produced":5}],"execution_time":0.003112,"name":"Project","records_produced":5},"steps":["Project | Records produced: 5, Execution time: 0.003112 ms","    Unwind | Records produced: 5, Execution time: 0.007179 ms"]},
+      "name": "profiled_counts_past_one",
+      "query": "UNWIND range(1, 5) AS x RETURN x",
+      "server_lines": ["Project | Records produced: 5, Execution time: 0.003112 ms","    Unwind | Records produced: 5, Execution time: 0.007179 ms"],
+      "tagged": {"array":[{"int":1},{"array":[{"array":[{"nil":null},{"bulk":"Project"},{"nil":null},{"int":5},{"double":0.003112}]},{"array":[{"int":0},{"bulk":"Unwind"},{"nil":null},{"int":5},{"double":0.007179}]}]},{"array":[{"bulk":"Project | Records produced: 5, Execution time: 0.003112 ms"},{"bulk":"    Unwind | Records produced: 5, Execution time: 0.007179 ms"}]}]}
+    }
+  ],
+  "decode_errors": [
+    {
+      "command": "GRAPH.EXPLAIN",
+      "error": ["GRAPH.EXPLAIN","no operations"],
+      "name": "no_lines",
+      "server_reply": {"array":[]}
+    },
+    {
+      "command": "GRAPH.EXPLAIN",
+      "error": ["GRAPH.EXPLAIN","line 2","second root"],
+      "name": "a_second_root",
+      "server_reply": {"array":[{"bulk":"Project"},{"bulk":"Project"}]}
+    },
+    {
+      "command": "GRAPH.EXPLAIN",
+      "error": ["GRAPH.EXPLAIN","line 2","more than one level"],
+      "name": "a_skipped_level",
+      "server_reply": {"array":[{"bulk":"Project"},{"bulk":"        Scan"}]}
+    },
+    {
+      "command": "GRAPH.EXPLAIN",
+      "error": ["GRAPH.EXPLAIN","line 2","multiple of 4"],
+      "name": "an_odd_indentation",
+      "server_reply": {"array":[{"bulk":"Project"},{"bulk":"  Scan"}]}
+    },
+    {
+      "command": "GRAPH.EXPLAIN",
+      "error": ["GRAPH.EXPLAIN","line 1 is not a string"],
+      "name": "a_line_that_is_not_a_string",
+      "server_reply": {"array":[{"int":1}]}
+    },
+    {
+      "command": "GRAPH.PROFILE",
+      "error": ["GRAPH.PROFILE","line 2","no statistics it can read"],
+      "name": "a_profiled_line_without_statistics",
+      "server_reply": {"array":[{"bulk":"Project | Records produced: 1, Execution time: 0.1 ms"},{"bulk":"    Scan | (a:A)"}]}
+    },
+    {
+      "command": "GRAPH.PROFILE",
+      "error": ["GRAPH.PROFILE","line 2","records produced past 9223372036854775807"],
+      "name": "a_count_past_i64",
+      "server_reply": {"array":[{"bulk":"Project | Records produced: 1, Execution time: 0.1 ms"},{"bulk":"    Scan | Records produced: 9223372036854775808, Execution time: 0.1 ms"}]}
+    }
+  ],
+  "format_version": 1,
+  "setup": [
+    "CREATE (:A {v: 1})-[:R]->(:B {v: 2})"
+  ],
+  "tagged_errors": [
+    {
+      "command": "GRAPH.EXPLAIN",
+      "error": "graph reply format 2",
+      "name": "unknown_format_version",
+      "tagged": {"array":[{"int":2},{"array":[{"array":[{"nil":null},{"bulk":"Project"},{"nil":null}]}]},{"array":[{"bulk":"Project"}]}]}
+    },
+    {
+      "command": "GRAPH.EXPLAIN",
+      "error": "malformed graph plan",
+      "name": "version_not_an_integer",
+      "tagged": {"array":[{"bulk":"1"},{"array":[{"array":[{"nil":null},{"bulk":"Project"},{"nil":null}]}]},{"array":[{"bulk":"Project"}]}]}
+    },
+    {
+      "command": "GRAPH.EXPLAIN",
+      "error": "malformed graph plan",
+      "name": "no_steps",
+      "tagged": {"array":[{"int":1},{"array":[{"array":[{"nil":null},{"bulk":"Project"},{"nil":null}]}]}]}
+    },
+    {
+      "command": "GRAPH.EXPLAIN",
+      "error": "malformed graph plan",
+      "name": "no_operations",
+      "tagged": {"array":[{"int":1},{"array":[]},{"array":[]}]}
+    },
+    {
+      "command": "GRAPH.EXPLAIN",
+      "error": "malformed graph plan",
+      "name": "a_root_with_a_parent",
+      "tagged": {"array":[{"int":1},{"array":[{"array":[{"int":0},{"bulk":"Project"},{"nil":null}]}]},{"array":[{"bulk":"Project"}]}]}
+    },
+    {
+      "command": "GRAPH.EXPLAIN",
+      "error": "malformed graph plan",
+      "name": "a_second_operation_without_a_parent",
+      "tagged": {"array":[{"int":1},{"array":[{"array":[{"nil":null},{"bulk":"Project"},{"nil":null}]},{"array":[{"nil":null},{"bulk":"Scan"},{"nil":null}]}]},{"array":[{"bulk":"Project"},{"bulk":"    Scan"}]}]}
+    },
+    {
+      "command": "GRAPH.EXPLAIN",
+      "error": "malformed graph plan",
+      "name": "a_parent_that_is_the_operation_itself",
+      "tagged": {"array":[{"int":1},{"array":[{"array":[{"nil":null},{"bulk":"Project"},{"nil":null}]},{"array":[{"int":1},{"bulk":"Scan"},{"nil":null}]}]},{"array":[{"bulk":"Project"},{"bulk":"    Scan"}]}]}
+    },
+    {
+      "command": "GRAPH.EXPLAIN",
+      "error": "malformed graph plan",
+      "name": "a_negative_parent",
+      "tagged": {"array":[{"int":1},{"array":[{"array":[{"nil":null},{"bulk":"Project"},{"nil":null}]},{"array":[{"int":-1},{"bulk":"Scan"},{"nil":null}]}]},{"array":[{"bulk":"Project"},{"bulk":"    Scan"}]}]}
+    },
+    {
+      "command": "GRAPH.EXPLAIN",
+      "error": "malformed graph plan",
+      "name": "a_parent_that_is_not_an_integer",
+      "tagged": {"array":[{"int":1},{"array":[{"array":[{"nil":null},{"bulk":"Project"},{"nil":null}]},{"array":[{"bulk":"0"},{"bulk":"Scan"},{"nil":null}]}]},{"array":[{"bulk":"Project"},{"bulk":"    Scan"}]}]}
+    },
+    {
+      "command": "GRAPH.EXPLAIN",
+      "error": "malformed graph plan",
+      "name": "a_parent_that_is_a_boolean",
+      "tagged": {"array":[{"int":1},{"array":[{"array":[{"nil":null},{"bulk":"Project"},{"nil":null}]},{"array":[{"bool":false},{"bulk":"Scan"},{"nil":null}]}]},{"array":[{"bulk":"Project"},{"bulk":"    Scan"}]}]}
+    },
+    {
+      "command": "GRAPH.EXPLAIN",
+      "error": "malformed graph plan",
+      "name": "a_name_that_is_not_a_string",
+      "tagged": {"array":[{"int":1},{"array":[{"array":[{"nil":null},{"int":1},{"nil":null}]}]},{"array":[{"bulk":"Project"}]}]}
+    },
+    {
+      "command": "GRAPH.EXPLAIN",
+      "error": "malformed graph plan",
+      "name": "arguments_that_are_not_a_string",
+      "tagged": {"array":[{"int":1},{"array":[{"array":[{"nil":null},{"bulk":"Project"},{"int":1}]}]},{"array":[{"bulk":"Project"}]}]}
+    },
+    {
+      "command": "GRAPH.EXPLAIN",
+      "error": "malformed graph plan",
+      "name": "an_operation_without_its_arguments",
+      "tagged": {"array":[{"int":1},{"array":[{"array":[{"nil":null},{"bulk":"Project"}]}]},{"array":[{"bulk":"Project"}]}]}
+    },
+    {
+      "command": "GRAPH.EXPLAIN",
+      "error": "malformed graph plan",
+      "name": "an_operation_with_statistics",
+      "tagged": {"array":[{"int":1},{"array":[{"array":[{"nil":null},{"bulk":"Project"},{"nil":null},{"int":1},{"double":0.5}]}]},{"array":[{"bulk":"Project"}]}]}
+    },
+    {
+      "command": "GRAPH.EXPLAIN",
+      "error": "malformed graph plan",
+      "name": "a_step_that_is_not_a_string",
+      "tagged": {"array":[{"int":1},{"array":[{"array":[{"nil":null},{"bulk":"Project"},{"nil":null}]}]},{"array":[{"int":1}]}]}
+    },
+    {
+      "command": "GRAPH.PROFILE",
+      "error": "graph reply format 2",
+      "name": "unknown_profile_format_version",
+      "tagged": {"array":[{"int":2},{"array":[{"array":[{"nil":null},{"bulk":"Project"},{"nil":null},{"int":1},{"double":0.5}]}]},{"array":[{"bulk":"Project | Records produced: 1, Execution time: 0.500000 ms"}]}]}
+    },
+    {
+      "command": "GRAPH.PROFILE",
+      "error": "malformed graph plan",
+      "name": "a_count_that_is_not_an_integer",
+      "tagged": {"array":[{"int":1},{"array":[{"array":[{"nil":null},{"bulk":"Project"},{"nil":null},{"double":1.0},{"double":0.5}]}]},{"array":[{"bulk":"Project | Records produced: 1, Execution time: 0.500000 ms"}]}]}
+    },
+    {
+      "command": "GRAPH.PROFILE",
+      "error": "malformed graph plan",
+      "name": "a_count_that_is_a_boolean",
+      "tagged": {"array":[{"int":1},{"array":[{"array":[{"nil":null},{"bulk":"Project"},{"nil":null},{"bool":true},{"double":0.5}]}]},{"array":[{"bulk":"Project | Records produced: 1, Execution time: 0.500000 ms"}]}]}
+    },
+    {
+      "command": "GRAPH.PROFILE",
+      "error": "malformed graph plan",
+      "name": "a_time_that_is_not_a_double",
+      "tagged": {"array":[{"int":1},{"array":[{"array":[{"nil":null},{"bulk":"Project"},{"nil":null},{"int":1},{"int":1}]}]},{"array":[{"bulk":"Project | Records produced: 1, Execution time: 0.500000 ms"}]}]}
+    },
+    {
+      "command": "GRAPH.PROFILE",
+      "error": "malformed graph plan",
+      "name": "a_profiled_operation_without_statistics",
+      "tagged": {"array":[{"int":1},{"array":[{"array":[{"nil":null},{"bulk":"Project"},{"nil":null}]}]},{"array":[{"bulk":"Project | Records produced: 1, Execution time: 0.500000 ms"}]}]}
+    },
+    {
+      "command": "GRAPH.PROFILE",
+      "error": "malformed graph plan",
+      "name": "a_profiled_root_with_a_parent",
+      "tagged": {"array":[{"int":1},{"array":[{"array":[{"int":0},{"bulk":"Project"},{"nil":null},{"int":1},{"double":0.5}]}]},{"array":[{"bulk":"Project | Records produced: 1, Execution time: 0.500000 ms"}]}]}
+    }
+  ]
+}

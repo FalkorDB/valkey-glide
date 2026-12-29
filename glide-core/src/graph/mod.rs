@@ -25,6 +25,13 @@
 //! returns; the `schema` module keeps those names per client and explains
 //! why a stale entry can't give a wrong name.
 //!
+//! `GRAPH.EXPLAIN` and `GRAPH.PROFILE` are typed calls too, as the
+//! [`GraphQueryKind::Explain`] and [`GraphQueryKind::Profile`] queries:
+//! built and checked like the others, but sent without `--compact` and
+//! `SCHEMA_HASH`, and parsed by the `plan` module into a [`Plan`] or a
+//! [`Profile`] (`Client::send_graph_explain` and `send_graph_profile`), or
+//! that module's flat form for the bindings (`GraphExplain`, `GraphProfile`).
+//!
 //! # Limits
 //!
 //! - Typed calls can't be batched or sent on a scoped connection yet; raw
@@ -49,6 +56,7 @@
 mod decode;
 mod error;
 mod params;
+mod plan;
 mod schema;
 mod value;
 
@@ -68,6 +76,9 @@ pub(crate) use schema::SchemaCache;
 #[doc(hidden)]
 pub use decode::decode_query_reply;
 pub use params::{GraphParam, GraphParams};
+pub use plan::{Operation, Plan, Profile, ProfiledOperation};
+#[doc(hidden)]
+pub use plan::{decode_explain_reply, decode_profile_reply};
 pub use value::{
     GRAPH_REPLY_FORMAT_VERSION, GraphEdge, GraphMap, GraphNode, GraphPath, GraphReply,
     GraphStatistics, GraphString, GraphValue,
@@ -84,19 +95,50 @@ pub enum GraphQueryKind {
     /// Without a route it follows the client's read-from setting, so it can go
     /// to a replica.
     RoQuery,
+    /// `GRAPH.EXPLAIN`: the query's plan, without running it. It takes no
+    /// server timeout. It goes to the graph's primary: FalkorDB flags it as a
+    /// write, so a replica refuses it. Send it with
+    /// `Client::send_graph_explain`.
+    Explain,
+    /// `GRAPH.PROFILE`: runs the query, writes included, and returns its plan
+    /// with what each operation did. It goes to the graph's primary and, like
+    /// `GRAPH.QUERY`, creates a graph that doesn't exist. Send it with
+    /// `Client::send_graph_profile`.
+    Profile,
 }
 
 impl GraphQueryKind {
     /// Every kind, for matching a command name back to its kind. A new kind
     /// goes here too, or `prepare` refuses it.
-    const ALL: [GraphQueryKind; 2] = [GraphQueryKind::Query, GraphQueryKind::RoQuery];
+    const ALL: [GraphQueryKind; 4] = [
+        GraphQueryKind::Query,
+        GraphQueryKind::RoQuery,
+        GraphQueryKind::Explain,
+        GraphQueryKind::Profile,
+    ];
 
     /// The server command, the one place each name is spelled.
-    fn command_name(self) -> &'static str {
+    pub(crate) fn command_name(self) -> &'static str {
         match self {
             GraphQueryKind::Query => "GRAPH.QUERY",
             GraphQueryKind::RoQuery => "GRAPH.RO_QUERY",
+            GraphQueryKind::Explain => "GRAPH.EXPLAIN",
+            GraphQueryKind::Profile => "GRAPH.PROFILE",
         }
+    }
+
+    /// Whether the reply is a plan (the `plan` module) rather than a result
+    /// set, decoded from the `--compact` form with the schema cache.
+    pub(crate) fn returns_plan(self) -> bool {
+        matches!(self, GraphQueryKind::Explain | GraphQueryKind::Profile)
+    }
+
+    /// Refuses a server timeout for `GRAPH.EXPLAIN`, which takes none.
+    fn check_server_timeout(self, timeout: Option<NonZeroU64>) -> GraphResult<()> {
+        if self == GraphQueryKind::Explain && timeout.is_some() {
+            return Err(argument_error("GRAPH.EXPLAIN takes no server timeout"));
+        }
+        Ok(())
     }
 
     /// The kind whose server command is `name`, matched exactly.
@@ -107,10 +149,13 @@ impl GraphQueryKind {
     }
 }
 
-/// A typed graph query for `Client::send_graph_command`: the command, the
-/// graph name, the query text, its parameters and its server timeout. Each
-/// part is checked when it is set, so a `GraphQuery` is always one core can
-/// send.
+/// A typed graph query: the command, the graph name, the query text, its
+/// parameters and its server timeout. Each part is checked when it is set,
+/// so a `GraphQuery` is always one core can send, through the method for its
+/// kind: `Client::send_graph_command` for [`GraphQueryKind::Query`] and
+/// [`GraphQueryKind::RoQuery`], `send_graph_explain` for
+/// [`GraphQueryKind::Explain`], `send_graph_profile` for
+/// [`GraphQueryKind::Profile`]. The others refuse it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GraphQuery {
     kind: GraphQueryKind,
@@ -157,8 +202,9 @@ impl GraphQuery {
     ///
     /// # Errors
     ///
-    /// `ClientError` for a zero timeout (leave it unset for none) or one
-    /// longer than `u64::MAX` milliseconds.
+    /// `ClientError` for a zero timeout (leave it unset for none), one
+    /// longer than `u64::MAX` milliseconds, or a [`GraphQueryKind::Explain`]
+    /// query, which takes none.
     pub fn with_server_timeout(mut self, timeout: Duration) -> RedisResult<Self> {
         let ms = u64::try_from(timeout.as_nanos().div_ceil(1_000_000))
             .ok()
@@ -166,6 +212,7 @@ impl GraphQuery {
             .ok_or_else(|| {
                 argument_error("a server timeout must be at least 1 ms and fit in 64 bits")
             })?;
+        self.kind.check_server_timeout(Some(ms))?;
         self.server_timeout = Some(ms);
         Ok(self)
     }
@@ -199,7 +246,8 @@ impl GraphQuery {
     /// The server command: `<command> <graph> [CYPHER …] <query> --compact
     /// [TIMEOUT <ms>]`. `--compact` is the reply form [`decode_query_reply`]
     /// decodes; the client's `get_request_timeout` reads `TIMEOUT`. The
-    /// client appends `SCHEMA_HASH <h>` when it sends the command.
+    /// client appends `SCHEMA_HASH <h>` when it sends the command. An
+    /// explain or a profile gets neither `--compact` nor `SCHEMA_HASH`.
     pub(crate) fn to_cmd(&self) -> Cmd {
         server_command(
             self.kind,
@@ -212,7 +260,8 @@ impl GraphQuery {
 }
 
 /// Builds `<command> <graph> [CYPHER …] <query> --compact [TIMEOUT <ms>]`, the
-/// one place the server command is written.
+/// one place the server command is written; without `--compact` for a kind
+/// that returns a plan.
 ///
 /// Without parameters the query is copied once, into the command. With them,
 /// the prefix and the query are written into one buffer, which the command
@@ -249,7 +298,9 @@ fn server_command(
             .arg_shared(bytes::Bytes::from(text));
         cmd
     };
-    cmd.arg(COMPACT);
+    if !kind.returns_plan() {
+        cmd.arg(COMPACT);
+    }
     if let Some(ms) = server_timeout {
         cmd.arg("TIMEOUT").arg(ms.get());
     }
@@ -295,9 +346,15 @@ fn check_text(graph: &[u8], query: &[u8]) -> GraphResult<()> {
 /// binding's span and flags. It goes to one node: a multi-node route would
 /// merge the nodes' replies into a form that isn't a query reply.
 ///
-/// Returns the length of the parameter prefix it wrote before the query, 0
-/// for none, for [`hide_parameter_values`].
-pub(crate) fn prepare(cmd: &mut Cmd, routing: Option<&RoutingInfo>) -> GraphResult<usize> {
+/// An explain or a profile gets no `--compact`, and an explain no server
+/// timeout.
+///
+/// Returns the kind, and the length of the parameter prefix it wrote before
+/// the query, 0 for none, for [`hide_parameter_values`].
+pub(crate) fn prepare(
+    cmd: &mut Cmd,
+    routing: Option<&RoutingInfo>,
+) -> GraphResult<(GraphQueryKind, usize)> {
     let kind = cmd
         .arg_idx(0)
         .filter(|_| cmd.is_typed_graph_call())
@@ -316,18 +373,21 @@ pub(crate) fn prepare(cmd: &mut Cmd, routing: Option<&RoutingInfo>) -> GraphResu
     };
     check_text(graph, query)?;
     if args == 2 {
-        cmd.arg("--compact");
-        return Ok(0);
+        if !kind.returns_plan() {
+            cmd.arg("--compact");
+        }
+        return Ok((kind, 0));
     }
     const FIRST_OPTION: usize = 3;
     let tokens: Vec<&[u8]> = (FIRST_OPTION..=args)
         .filter_map(|i| cmd.arg_idx(i))
         .collect();
     let (server_timeout, params) = params::parse_options(&tokens, FIRST_OPTION)?;
+    kind.check_server_timeout(server_timeout)?;
     let server = server_command(kind, graph, query, &params, server_timeout);
     let prefix_len = server.arg_idx(2).map_or(0, |text| text.len() - query.len());
     cmd.replace_args(server);
-    Ok(prefix_len)
+    Ok((kind, prefix_len))
 }
 
 /// Fails a typed graph call bound for `place`, before anything is sent:
@@ -440,6 +500,97 @@ mod tests {
         }
     }
 
+    /// An explain or a profile is the query's command without `--compact`,
+    /// on both paths.
+    #[rstest::rstest]
+    #[case::explain(GraphQueryKind::Explain, "GRAPH.EXPLAIN")]
+    #[case::profile(GraphQueryKind::Profile, "GRAPH.PROFILE")]
+    fn explain_and_profile_are_sent_without_compact(
+        #[case] kind: GraphQueryKind,
+        #[case] name: &str,
+    ) {
+        let mut cmd = typed_command(kind);
+        cmd.arg("g").arg("RETURN 1");
+        assert_eq!(prepare(&mut cmd, None).unwrap(), (kind, 0));
+        assert_eq!(args(&cmd), [name.as_bytes(), b"g", b"RETURN 1"]);
+        let built = GraphQuery::new(kind, "g", "RETURN 1").unwrap().to_cmd();
+        assert_eq!(args(&built), args(&cmd));
+    }
+
+    /// Their parameters go in the `CYPHER` prefix, still without `--compact`,
+    /// and `prepare` returns the prefix's length.
+    #[rstest::rstest]
+    #[case::explain(GraphQueryKind::Explain, "GRAPH.EXPLAIN")]
+    #[case::profile(GraphQueryKind::Profile, "GRAPH.PROFILE")]
+    fn explain_and_profile_send_parameters_in_the_prefix(
+        #[case] kind: GraphQueryKind,
+        #[case] name: &str,
+    ) {
+        let mut cmd = typed_command(kind);
+        for a in ["g", "RETURN $n", "PARAM", "n", "I", "1"] {
+            cmd.arg(a);
+        }
+        const PREFIX: &str = "CYPHER `n`=1 ";
+        assert_eq!(prepare(&mut cmd, None).unwrap(), (kind, PREFIX.len()));
+        assert_eq!(
+            args(&cmd),
+            [name.as_bytes(), b"g", b"CYPHER `n`=1 RETURN $n"]
+        );
+    }
+
+    #[test]
+    fn a_profile_keeps_its_server_timeout() {
+        let mut cmd = typed_command(GraphQueryKind::Profile);
+        cmd.arg("g").arg("RETURN 1").arg("TIMEOUT").arg("5");
+        prepare(&mut cmd, None).unwrap();
+        assert_eq!(
+            args(&cmd),
+            [
+                b"GRAPH.PROFILE".as_slice(),
+                b"g",
+                b"RETURN 1",
+                b"TIMEOUT",
+                b"5"
+            ]
+        );
+        let profile = GraphQuery::new(GraphQueryKind::Profile, "g", "RETURN 1")
+            .unwrap()
+            .with_server_timeout(Duration::from_millis(5))
+            .unwrap();
+        assert_eq!(args(&profile.to_cmd()), args(&cmd));
+    }
+
+    /// Each graph request type builds its own command, marked as typed.
+    #[rstest::rstest]
+    #[case::query(crate::request_type::RequestType::GraphQuery, "GRAPH.QUERY")]
+    #[case::ro_query(crate::request_type::RequestType::GraphRoQuery, "GRAPH.RO_QUERY")]
+    #[case::explain(crate::request_type::RequestType::GraphExplain, "GRAPH.EXPLAIN")]
+    #[case::profile(crate::request_type::RequestType::GraphProfile, "GRAPH.PROFILE")]
+    fn each_graph_request_type_builds_its_command(
+        #[case] request: crate::request_type::RequestType,
+        #[case] name: &str,
+    ) {
+        let cmd = request.get_command().unwrap();
+        assert_eq!(args(&cmd), [name.as_bytes()]);
+        assert!(cmd.is_typed_graph_call());
+    }
+
+    #[test]
+    fn an_explain_takes_no_server_timeout() {
+        let mut cmd = typed_command(GraphQueryKind::Explain);
+        cmd.arg("g").arg("RETURN 1").arg("TIMEOUT").arg("5");
+        let err = RedisError::from(prepare(&mut cmd, None).unwrap_err());
+        assert_eq!(err.kind(), ErrorKind::ClientError);
+        assert!(err.to_string().contains("takes no server timeout"), "{err}");
+        assert_eq!(args(&cmd).len(), 5, "left as given");
+        let err = GraphQuery::new(GraphQueryKind::Explain, "g", "RETURN 1")
+            .unwrap()
+            .with_server_timeout(Duration::from_millis(5))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ClientError);
+        assert!(err.to_string().contains("takes no server timeout"), "{err}");
+    }
+
     #[test]
     fn compression_never_rebuilds_a_typed_command() {
         // The bindings rebuild a command with `Cmd::new()` to compress its
@@ -447,10 +598,21 @@ mod tests {
         // `from_command_name` knows, so graph names must stay out of it.
         use crate::compression::CommandCompressionBehavior;
         use crate::request_type::RequestType;
-        for name in ["GRAPH.QUERY", "GRAPH.RO_QUERY", "graph.query"] {
+        for name in [
+            "GRAPH.QUERY",
+            "GRAPH.RO_QUERY",
+            "graph.query",
+            "GRAPH.EXPLAIN",
+            "GRAPH.PROFILE",
+        ] {
             assert!(RequestType::from_command_name(name).is_none(), "{name}");
         }
-        for request in [RequestType::GraphQuery, RequestType::GraphRoQuery] {
+        for request in [
+            RequestType::GraphQuery,
+            RequestType::GraphRoQuery,
+            RequestType::GraphExplain,
+            RequestType::GraphProfile,
+        ] {
             assert!(matches!(
                 request.compression_behavior(),
                 CommandCompressionBehavior::NoCompression
@@ -468,6 +630,8 @@ mod tests {
         for (number, request) in [
             (2201, RequestType::GraphQuery),
             (2202, RequestType::GraphRoQuery),
+            (2218, RequestType::GraphExplain),
+            (2219, RequestType::GraphProfile),
         ] {
             assert_eq!(request as u32, number);
             let from_protobuf = RequestType::from(

@@ -26,6 +26,9 @@ pub(crate) enum GraphError {
     /// Ran on the server, but the reply didn't decode. A write is not undone,
     /// and sending it again repeats it.
     Undecodable(String),
+    /// A `GRAPH.EXPLAIN` reply that didn't decode. The server ran nothing,
+    /// so sending it again is safe.
+    UndecodablePlan(String),
     /// The server's own error, unchanged: a Cypher error, or `GRAPH.RO_QUERY`
     /// given a write.
     Server(RedisError),
@@ -98,6 +101,12 @@ impl From<GraphError> for RedisError {
                 "The graph query ran on the server, but its reply could not be decoded",
                 detail,
             )),
+            GraphError::UndecodablePlan(detail) => RedisError::from((
+                ErrorKind::TypeError,
+                "GRAPH.EXPLAIN reached the server, which ran nothing, but its reply could not \
+                 be decoded",
+                detail,
+            )),
             GraphError::Server(err) => err,
         }
     }
@@ -140,6 +149,11 @@ mod tests {
                 GraphError::Undecodable("row 1, col 1: bad tag".into()),
                 ErrorKind::TypeError,
                 "ran on the server",
+            ),
+            (
+                GraphError::UndecodablePlan("line 2: a second root operation".into()),
+                ErrorKind::TypeError,
+                "which ran nothing",
             ),
             (GraphError::Server(server), ErrorKind::ResponseError, "boom"),
         ];

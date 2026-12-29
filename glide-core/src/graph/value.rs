@@ -91,8 +91,11 @@ use bytes::Bytes;
 use bytes_utils::Str;
 use redis::{ErrorKind, RedisError, Value};
 
-/// The version of the tagged reply format that [`GraphReply::into_value`]
-/// produces; see the module docs for what changes it.
+/// The version of every tagged form core sends the bindings for a typed graph
+/// call: a query's reply ([`GraphReply::into_value`], specified in the module
+/// docs), and the flat plans of explain and profile (the `plan` module).
+/// Listings of other graph commands carry it too. A change to any of these
+/// forms bumps it, and a binding fails a reply whose version it doesn't know.
 pub const GRAPH_REPLY_FORMAT_VERSION: i64 = 1;
 
 /// The tags of the tagged form, which equal FalkorDB's compact-reply tags.
