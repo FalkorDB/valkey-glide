@@ -15,7 +15,7 @@ import pytest
 from glide_shared.config import ProtocolVersion
 from glide_shared.exceptions import RequestError, TimeoutError
 from glide_shared.routes import AllNodes, AllPrimaries
-from glide_sync import Edge, Node, Path, glide_graph
+from glide_sync import Edge, GraphUdfLibrary, Node, Path, glide_graph
 from glide_sync.glide_client import TGlideClient
 
 from tests.sync_tests.conftest import create_sync_client
@@ -62,6 +62,15 @@ FIELD_DEFAULT = 1000
 
 # About 1.2 s on FalkorDB 6.4: longer than the 200 ms request timeout.
 SLOW = "UNWIND range(1, 60000000) AS x RETURN count(x)"
+
+# Scripts that register `f`, and `g`.
+SCRIPT_F = "function f(x){return x;} falkor.register('f', f);"
+SCRIPT_G = "function g(x){return x;} falkor.register('g', g);"
+
+
+def flush_udfs(client: TGlideClient) -> None:
+    """Removes every UDF library, raw: a cluster sends it to every primary."""
+    client.custom_command(["GRAPH.UDF", "FLUSH"])
 
 
 def impatient_client(request, cluster_mode: bool) -> TGlideClient:
@@ -397,3 +406,87 @@ class TestSyncGraph:
             assert sorted(seen.values()) == [998] * 3 + [FIELD_DEFAULT] * 3
         finally:
             glide_graph.config_set(glide_sync_client, FIELD, FIELD_DEFAULT)
+
+    # ---- UDF libraries: GRAPH.UDF --------------------------------------------
+    # Every library is server-wide and each test flushes them all, so the UDF
+    # tests run in one xdist group.
+
+    @pytest.mark.xdist_group("graph_udf")
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    def test_sync_graph_udf_list_filters_by_name_with_the_code(
+        self, glide_sync_client: TGlideClient
+    ):
+        require_graph_module(glide_sync_client)
+        flush_udfs(glide_sync_client)
+        try:
+            glide_graph.udf_load(glide_sync_client, "lib1", SCRIPT_F)
+            glide_graph.udf_load(glide_sync_client, b"lib2", SCRIPT_F)
+            # Replaces lib2's script: without replace, FalkorDB refuses it.
+            glide_graph.udf_load(glide_sync_client, b"lib2", SCRIPT_G, replace=True)
+            listed = glide_graph.udf_list(
+                glide_sync_client, library=b"lib2", with_code=True
+            )
+            assert listed == [GraphUdfLibrary("lib2", ["g"], SCRIPT_G)]
+        finally:
+            flush_udfs(glide_sync_client)
+
+    @pytest.mark.xdist_group("graph_udf")
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    def test_sync_graph_udf_delete_removes_one_library(
+        self, glide_sync_client: TGlideClient
+    ):
+        require_graph_module(glide_sync_client)
+        flush_udfs(glide_sync_client)
+        try:
+            glide_graph.udf_load(glide_sync_client, "lib1", SCRIPT_F)
+            glide_graph.udf_load(glide_sync_client, "lib2", SCRIPT_G)
+            assert glide_graph.udf_delete(glide_sync_client, "lib1") == "OK"
+            assert glide_graph.udf_list(glide_sync_client) == [
+                GraphUdfLibrary("lib2", ["g"], None)
+            ]
+        finally:
+            flush_udfs(glide_sync_client)
+
+    @pytest.mark.xdist_group("graph_udf")
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    def test_sync_graph_udf_flush_removes_every_library(
+        self, glide_sync_client: TGlideClient
+    ):
+        require_graph_module(glide_sync_client)
+        flush_udfs(glide_sync_client)
+        try:
+            glide_graph.udf_load(glide_sync_client, "lib1", SCRIPT_F)
+            glide_graph.udf_load(glide_sync_client, "lib2", SCRIPT_G)
+            assert glide_graph.udf_flush(glide_sync_client) == "OK"
+            assert glide_graph.udf_list(glide_sync_client) == []
+        finally:
+            flush_udfs(glide_sync_client)
+
+    @pytest.mark.xdist_group("graph_udf")
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    def test_sync_graph_loading_an_existing_udf_library_is_falkordbs_error(
+        self, glide_sync_client: TGlideClient
+    ):
+        require_graph_module(glide_sync_client)
+        flush_udfs(glide_sync_client)
+        try:
+            glide_graph.udf_load(glide_sync_client, "lib", SCRIPT_F)
+            with pytest.raises(RequestError, match="already registered"):
+                glide_graph.udf_load(glide_sync_client, "lib", SCRIPT_G)
+        finally:
+            flush_udfs(glide_sync_client)
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    def test_sync_graph_udf_library_name_glide_refuses_is_not_sent(
+        self, glide_sync_client: TGlideClient
+    ):
+        require_graph_module(glide_sync_client)
+        # Sent, FalkorDB would read the name as its flag and list every
+        # library.
+        with pytest.raises(RequestError, match="can't be listed by name"):
+            glide_graph.udf_list(glide_sync_client, library="withcode")

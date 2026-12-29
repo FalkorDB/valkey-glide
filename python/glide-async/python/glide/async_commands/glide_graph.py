@@ -69,16 +69,22 @@ primary of a cluster), and `config_get`, `config_get_all` and `config_set`
 read and change FalkorDB's settings. A cluster client reads a setting from a
 random node and changes it on every node, replicas included, since FalkorDB
 doesn't replicate it; the config calls take `route=` to pick the nodes.
+`udf_load`, `udf_list`, `udf_delete` and `udf_flush` manage UDF libraries. A
+cluster client loads, deletes and flushes on every primary, and the call
+succeeds only when every primary did; when some fail, the others keep the
+change. It lists the libraries of one primary, chosen at random.
 """
 
 from typing import Any, Dict, List, Mapping, Optional, Union, cast
 
 from glide_shared.commands.server_modules.graph import (
     GraphResult,
+    GraphUdfLibrary,
     TConfigValue,
     _config_get_reply,
     _decode_query_reply,
     _GraphRequest,
+    _udf_list_reply,
 )
 from glide_shared.constants import TOK, TClusterResponse, TEncodable
 from glide_shared.routes import Route
@@ -289,3 +295,118 @@ async def config_set(
     """
     request = _GraphRequest.config_set(name, value)
     return cast(TOK, await client._graph_command(request, route))
+
+
+async def udf_load(
+    client: TGlideClient,
+    library: TEncodable,
+    script: TEncodable,
+    *,
+    replace: bool = False,
+) -> TOK:
+    """
+    Loads a UDF library (`GRAPH.UDF LOAD`): `script`, JavaScript that registers
+    its functions with `falkor.register`. A cluster client loads it on every
+    primary. If any primary fails, the call raises, but the primaries that
+    loaded it keep it: load it again with `replace=True` to bring them all to
+    the same script.
+
+    Args:
+        client (TGlideClient): The client to execute the command.
+        library (TEncodable): The library's name. One with a NUL byte, or
+            named `REPLACE` (any case) without `replace`, raises
+            `RequestError` before sending, as FalkorDB would misread it.
+        script (TEncodable): The library's JavaScript code.
+        replace (bool): Replace a library of the same name. Without it,
+            loading a library that exists raises FalkorDB's `RequestError`,
+            which names the library. A script that fails to load leaves the
+            old library in place.
+
+        A value of another type raises `TypeError` before sending.
+
+    Returns:
+        TOK: "OK".
+
+    Examples:
+        >>> script = "function hi() { return 'hi'; } falkor.register('hi', hi);"
+        >>> await glide_graph.udf_load(client, "mylib", script)
+            'OK'
+    """
+    request = _GraphRequest.udf_load(library, script, replace)
+    return cast(TOK, await client._graph_command(request))
+
+
+async def udf_list(
+    client: TGlideClient,
+    *,
+    library: Optional[TEncodable] = None,
+    with_code: bool = False,
+) -> List[GraphUdfLibrary]:
+    """
+    Lists the UDF libraries (`GRAPH.UDF LIST`), in load order (a replaced
+    library moves to the end), from one primary of a cluster, chosen at random.
+
+    Args:
+        client (TGlideClient): The client to execute the command.
+        library (Optional[TEncodable]): List only the library of this name:
+            none if no library has it. A name with a NUL byte, or `WITHCODE`
+            (any case), which FalkorDB would read as its flag, raises
+            `RequestError` before sending.
+        with_code (bool): Include each library's script.
+
+        A value of another type raises `TypeError` before sending.
+
+    Returns:
+        List[GraphUdfLibrary]: The libraries. After the reply, one library
+        whose name, function names or script aren't UTF-8 fails the whole
+        listing with `RequestError`: delete that library, by its name as
+        bytes, or flush.
+
+    Examples:
+        >>> await glide_graph.udf_list(client, with_code=True)
+            [GraphUdfLibrary(name='mylib', functions=['hi'], code="function hi() { return 'hi'; } falkor.register('hi', hi);")]
+    """
+    request = _GraphRequest.udf_list(library, with_code)
+    return _udf_list_reply(await client._graph_command(request))
+
+
+async def udf_delete(client: TGlideClient, library: TEncodable) -> TOK:
+    """
+    Deletes a UDF library (`GRAPH.UDF DELETE`), on every primary of a cluster.
+    If any primary fails, the call raises, but the others stay without the
+    library: deleting it again then fails on those.
+
+    Args:
+        client (TGlideClient): The client to execute the command.
+        library (TEncodable): The library's name. One that doesn't exist
+            raises FalkorDB's `RequestError`, which names the library; one
+            with a NUL byte raises `RequestError` before sending.
+
+        A value of another type raises `TypeError` before sending.
+
+    Returns:
+        TOK: "OK".
+
+    Examples:
+        >>> await glide_graph.udf_delete(client, "mylib")
+            'OK'
+    """
+    return cast(TOK, await client._graph_command(_GraphRequest.udf_delete(library)))
+
+
+async def udf_flush(client: TGlideClient) -> TOK:
+    """
+    Deletes every UDF library (`GRAPH.UDF FLUSH`), on every primary of a
+    cluster. If any primary fails, the call raises, but the others stay empty.
+
+    Args:
+        client (TGlideClient): The client to execute the command.
+
+    Returns:
+        TOK: "OK".
+
+    Examples:
+        >>> await glide_graph.udf_flush(client)
+            'OK'
+    """
+    return cast(TOK, await client._graph_command(_GraphRequest.udf_flush()))

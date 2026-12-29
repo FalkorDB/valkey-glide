@@ -112,6 +112,7 @@ from .commands.server_modules.graph import (
     Edge,
     GraphResult,
     GraphStatistics,
+    GraphUdfLibrary,
     Node,
     Path,
     TConfigValue,
@@ -371,6 +372,7 @@ __all__ = [
     "Node",
     "Path",
     "GraphStatistics",
+    "GraphUdfLibrary",
     # Json
     "json_batch",
     "JsonGetOptions",

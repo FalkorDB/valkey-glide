@@ -102,6 +102,7 @@ from glide_shared import (
     GlideError,
     GraphResult,
     GraphStatistics,
+    GraphUdfLibrary,
     HashFieldConditionalChange,
     HybridFilterPolicy,
     IamAuthConfig,
@@ -449,6 +450,7 @@ __all__ = [
     "Node",
     "Path",
     "GraphStatistics",
+    "GraphUdfLibrary",
     # Json
     "glide_json",
     "json_batch",
