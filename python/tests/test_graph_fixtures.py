@@ -7,6 +7,9 @@ import dataclasses
 import json
 import math
 import pickle
+import sys
+import types
+from datetime import date, datetime, time, timedelta, timezone
 from enum import IntEnum
 from pathlib import Path
 from typing import Any
@@ -14,13 +17,16 @@ from typing import Any
 import pytest
 from glide_shared.commands.server_modules.graph import (
     Edge,
+    GraphDuration,
     GraphResult,
     Node,
 )
 from glide_shared.commands.server_modules.graph import Path as GraphPath
 from glide_shared.commands.server_modules.graph import (
+    Point,
     _decode_query_reply,
     _GraphRequest,
+    _month_start,
 )
 from glide_shared.exceptions import RequestError
 from glide_shared.request_type import RequestType
@@ -33,11 +39,7 @@ FIXTURES = (
 def _load_fixtures() -> dict:
     # Every fixture file, so one added for a new value type reaches this decoder
     # without a change here.
-    # Points, vectors and temporal values (query_point_vector_temporal.json)
-    # decode in this binding from a later change on; core decodes them already.
-    files = sorted(
-        p for p in FIXTURES.glob("*.json") if p.stem != "query_point_vector_temporal"
-    )
+    files = sorted(FIXTURES.glob("*.json"))
     assert files, f"no graph fixtures in {FIXTURES}"
     merged: dict = {"cases": [], "tagged_errors": []}
     for path in files:
@@ -93,25 +95,68 @@ def same_edge(actual: Any, expected: dict) -> bool:
     )
 
 
-def same(actual: Any, expected: Any) -> bool:
-    """Equal values of the same types: 1 and 1.0 and True differ here. An
-    expected non-finite double is {"double": "inf"} (or "-inf", "nan"),
-    and an entity is {"node": …}, {"edge": …} or {"path": …} (see the
-    fixtures' README)."""
-    if isinstance(actual, Node):
-        return isinstance(expected, dict) and same_node(actual, expected["node"])
-    if isinstance(actual, Edge):
-        return isinstance(expected, dict) and same_edge(actual, expected["edge"])
-    if isinstance(actual, GraphPath):
-        if not isinstance(expected, dict):
-            return False
-        path = expected["path"]
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+# The expected seconds of a temporal value, as the Python value it decodes to.
+_TEMPORAL = {
+    "datetime": lambda s: _EPOCH + timedelta(seconds=s),
+    "date": lambda s: date(1970, 1, 1) + timedelta(days=s // 86400),
+    "time": lambda s: time(s // 3600, s % 3600 // 60, s % 60),
+    "duration": GraphDuration,
+}
+
+# Fixture cases this binding fails on purpose: Python's dates end at year 9999.
+_PAST_PYTHON_DATES = {"query_point_vector_temporal/far_dates"}
+
+
+# The kinds of value `expected` writes as {kind: value}.
+_TAGGED = ("node", "edge", "path", "point", "vector_f32", *_TEMPORAL)
+
+
+def same_tagged(actual: Any, kind: str, value: Any) -> bool:
+    if kind == "node":
+        return same_node(actual, value)
+    if kind == "edge":
+        return same_edge(actual, value)
+    if kind == "path":
         return (
-            len(actual.nodes) == len(path["nodes"])
-            and len(actual.edges) == len(path["edges"])
-            and all(same_node(a, e) for a, e in zip(actual.nodes, path["nodes"]))
-            and all(same_edge(a, e) for a, e in zip(actual.edges, path["edges"]))
+            isinstance(actual, GraphPath)
+            and len(actual.nodes) == len(value["nodes"])
+            and len(actual.edges) == len(value["edges"])
+            and all(same_node(a, e) for a, e in zip(actual.nodes, value["nodes"]))
+            and all(same_edge(a, e) for a, e in zip(actual.edges, value["edges"]))
         )
+    if kind == "point":
+        return (
+            type(actual) is Point
+            and same(actual.latitude, value["latitude"])
+            and same(actual.longitude, value["longitude"])
+        )
+    if kind == "vector_f32":
+        return same(actual, value)
+    want = _TEMPORAL[kind](value)
+    # A datetime is in UTC; == alone would match any time zone.
+    return (
+        type(actual) is type(want)
+        and actual == want
+        and getattr(actual, "tzinfo", None) is getattr(want, "tzinfo", None)
+    )
+
+
+def same(actual: Any, expected: Any) -> bool:
+    """Equal values of the same types: 1 and 1.0 and True differ here, and so
+    do 0.0 and -0.0. An expected non-finite double is {"double": "inf"} (or
+    "-inf", "nan"); an entity is {"node": …}, {"edge": …} or {"path": …}; a
+    point, a vector and a temporal value are {"point": …}, {"vector_f32": …},
+    {"datetime": seconds} and so on (see the fixtures' README)."""
+    if (
+        isinstance(expected, dict)
+        and len(expected) == 1
+        and not isinstance(actual, dict)
+    ):
+        ((kind, value),) = expected.items()
+        if kind in _TAGGED:
+            return same_tagged(actual, kind, value)
     if isinstance(expected, dict) and set(expected) == {"double"}:
         expected = float(expected["double"])
         if math.isnan(expected):
@@ -127,10 +172,18 @@ def same(actual: Any, expected: Any) -> bool:
         return set(actual) == set(expected) and all(
             same(actual[k], expected[k]) for k in actual
         )
+    if isinstance(actual, float):
+        return actual == expected and math.copysign(1, actual) == math.copysign(
+            1, expected
+        )
     return actual == expected
 
 
-@pytest.mark.parametrize("case", CASES["cases"], ids=lambda c: c["name"])
+@pytest.mark.parametrize(
+    "case",
+    [c for c in CASES["cases"] if c["name"] not in _PAST_PYTHON_DATES],
+    ids=lambda c: c["name"],
+)
 def test_graph_fixture_decodes_to_its_expected_value(case):
     result = _decode_query_reply(to_python(case["tagged"]))
     expected = case["expected"]
@@ -148,6 +201,183 @@ def test_graph_fixture_decodes_to_its_expected_value(case):
             assert getattr(result.statistics, key) == value, key
             assert type(getattr(result.statistics, key)) is type(value), key
         assert all(isinstance(line, str) for line in result.statistics.lines)
+
+
+def test_graph_date_past_year_9999_fails_naming_its_position():
+    # FalkorDB keeps date('99999-01-01'); Python's date can't hold it. The
+    # error says the query ran and never quotes the value.
+    (case,) = [c for c in CASES["cases"] if c["name"] in _PAST_PYTHON_DATES]
+    with pytest.raises(RequestError) as raised:
+        _decode_query_reply(to_python(case["tagged"]))
+    assert str(raised.value) == (
+        "The graph query ran on the server, but its reply could not be decoded"
+        " - graph row 1, column 1: a date outside Python's years 1 to 9999"
+    )
+    assert raised.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    "cell, what",
+    [
+        pytest.param([13, 253402300800], "a datetime", id="datetime-year-10000"),
+        pytest.param([13, -62135596801], "a datetime", id="datetime-before-year-1"),
+        pytest.param([13, -(2**63)], "a datetime", id="datetime-i64-min"),
+        pytest.param([14, 253402300800], "a date", id="date-year-10000"),
+        pytest.param([14, -62135596801], "a date", id="date-before-year-1"),
+        pytest.param([14, 2**63 - 1], "a date", id="date-i64-max"),
+    ],
+)
+def test_graph_temporal_value_past_python_years_fails(cell, what):
+    with pytest.raises(RequestError, match=f"column 1: {what} outside Python's years"):
+        _decode_query_reply([1, [b"c"], [[cell]], statistics()])
+
+
+@pytest.mark.parametrize(
+    "cell, expected",
+    [
+        pytest.param(
+            [13, 253402300799],
+            datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone.utc),
+            id="datetime-last-second",
+        ),
+        pytest.param(
+            [13, -62135596800],
+            datetime(1, 1, 1, tzinfo=timezone.utc),
+            id="datetime-first-second",
+        ),
+        pytest.param([14, -1], date(1969, 12, 31), id="date-off-midnight-before-1970"),
+        pytest.param([14, -62135596800], date(1, 1, 1), id="date-first-day"),
+        pytest.param([15, 0], time(0, 0, 0), id="time-midnight"),
+        pytest.param([15, 86399], time(23, 59, 59), id="time-last-second"),
+        pytest.param([12, []], [], id="vector-empty"),
+    ],
+)
+def test_graph_point_vector_temporal_edges_decode(cell, expected):
+    ((value,),) = _decode_query_reply([1, [b"c"], [[cell]], statistics()]).rows
+    assert value == expected
+    assert type(value) is type(expected)
+    assert getattr(value, "tzinfo", None) is getattr(expected, "tzinfo", None)
+
+
+@pytest.mark.parametrize(
+    "cell",
+    [
+        pytest.param([11, [1.0]], id="point-one-coordinate"),
+        pytest.param([11, (1.0, 2.0)], id="point-not-a-list"),
+        pytest.param([12, (1.0,)], id="vector-not-a-list"),
+        pytest.param([13, True], id="datetime-a-bool"),
+        pytest.param([14, 1.0], id="date-a-float"),
+        pytest.param([15, True], id="time-a-bool"),
+        pytest.param([15, 86400], id="time-past-a-day"),
+        pytest.param([15, -1], id="time-negative"),
+        pytest.param([15, 2**63 - 1], id="time-i64-max"),
+        pytest.param([15, -(2**63)], id="time-i64-min"),
+        pytest.param([16, b"1"], id="duration-bytes"),
+    ],
+)
+def test_graph_malformed_point_vector_temporal_is_one_request_error(cell):
+    with pytest.raises(RequestError, match="^malformed graph reply$"):
+        _decode_query_reply([1, [b"c"], [[cell]], statistics()])
+
+
+# (seconds, (years, months, days, hours, minutes, seconds)): falkordb-py's
+# relativedelta(datetime.fromtimestamp(s, timezone.utc), epoch), python-dateutil 2.9.
+_SPLITS = [
+    (0, (0, 0, 0, 0, 0, 0)),
+    (-1, (0, 0, 0, 0, 0, -1)),
+    (-86400, (0, 0, -1, 0, 0, 0)),
+    (3661, (0, 0, 0, 1, 1, 1)),
+    (2678400, (0, 1, 0, 0, 0, 0)),  # P1M and P31D arrive alike
+    (2592000, (0, 0, 30, 0, 0, 0)),  # P30D stays days
+    (5097600, (0, 2, 0, 0, 0, 0)),  # February 1970 has 28 days
+    (31536000, (1, 0, 0, 0, 0, 0)),
+    (1577874030, (50, 0, 0, 10, 20, 30)),
+    (-2678400, (0, -1, 0, 0, 0, 0)),  # December 1969 has 31 days
+    (-2678401, (0, -1, 0, 0, 0, -1)),
+    (-2592000, (0, 0, -30, 0, 0, 0)),
+    (-31536000, (-1, 0, 0, 0, 0, 0)),
+    (-2208988800, (-70, 0, 0, 0, 0, 0)),
+    (-2208988801, (-70, 0, 0, 0, 0, -1)),
+]
+
+
+@pytest.mark.parametrize("seconds, parts", _SPLITS, ids=[str(s) for s, _ in _SPLITS])
+def test_graph_duration_splits_as_falkordb_py_does(seconds, parts):
+    d = GraphDuration(seconds)
+    assert (d.years, d.months, d.days, d.hours, d.minutes, d.seconds) == parts
+
+
+@pytest.mark.parametrize("seconds", [-(2**63), 2**63 - 1], ids=["i64-min", "i64-max"])
+def test_graph_extreme_duration_splits_and_adds_back_up(seconds):
+    # Past datetime's range: the split is integer arithmetic.
+    d = GraphDuration(seconds)
+    rest = ((d.days * 24 + d.hours) * 60 + d.minutes) * 60 + d.seconds
+    assert abs(d.months) <= 11 and abs(d.days) <= 30
+    months = d.years * 12 + d.months
+    assert _month_start(months) + rest == seconds
+
+
+def test_graph_duration_converts_to_timedelta_exactly():
+    assert GraphDuration(-86401).to_timedelta() == timedelta(days=-1, seconds=-1)
+
+
+def test_graph_duration_past_timedelta_range_raises_overflow():
+    with pytest.raises(OverflowError):
+        GraphDuration(2**63 - 1).to_timedelta()
+
+
+# 1971-03-04T04:05:06: every part of the split differs.
+_ONE_TO_SIX = 36907506
+
+
+def test_graph_duration_passes_its_split_to_relativedelta(monkeypatch):
+    # python-dateutil isn't a dependency: a stand-in module records the call.
+    module = types.ModuleType("dateutil.relativedelta")
+    module.relativedelta = lambda **parts: parts  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "dateutil", types.ModuleType("dateutil"))
+    monkeypatch.setitem(sys.modules, "dateutil.relativedelta", module)
+    assert GraphDuration(_ONE_TO_SIX).to_relativedelta() == {
+        "years": 1,
+        "months": 2,
+        "days": 3,
+        "hours": 4,
+        "minutes": 5,
+        "seconds": 6,
+    }
+
+
+@pytest.mark.parametrize("seconds", [_ONE_TO_SIX, -2678401], ids=["1-to-6", "negative"])
+def test_graph_duration_relativedelta_matches_falkordb_py(seconds):
+    relativedelta = pytest.importorskip("dateutil.relativedelta").relativedelta
+    epoch = datetime.fromtimestamp(0, timezone.utc)
+    falkordb_py = relativedelta(datetime.fromtimestamp(seconds, timezone.utc), epoch)
+    assert GraphDuration(seconds).to_relativedelta() == falkordb_py
+
+
+def test_graph_duration_without_dateutil_says_how_to_install_it(monkeypatch):
+    # None in sys.modules makes the import fail.
+    monkeypatch.setitem(sys.modules, "dateutil.relativedelta", None)
+    with pytest.raises(ImportError, match="pip install python-dateutil"):
+        GraphDuration(1).to_relativedelta()
+
+
+def test_graph_point_and_duration_hash_by_value():
+    assert hash(Point(1.5, -2.25)) == hash(Point(1.5, -2.25))
+    assert len({GraphDuration(60), GraphDuration(60)}) == 1
+
+
+def test_graph_durations_order_by_total_seconds():
+    assert GraphDuration(-1) < GraphDuration(0) < GraphDuration(2678400)
+    assert sorted([GraphDuration(5), GraphDuration(-5)]) == [
+        GraphDuration(-5),
+        GraphDuration(5),
+    ]
+
+
+@pytest.mark.parametrize("seconds", [True, 1.0, "1"], ids=["bool", "float", "str"])
+def test_graph_duration_refuses_anything_but_an_int(seconds):
+    with pytest.raises(TypeError, match="total_seconds must be an int"):
+        GraphDuration(seconds)
 
 
 @pytest.mark.parametrize("case", CASES["tagged_errors"], ids=lambda c: c["name"])
@@ -184,16 +414,29 @@ def test_graph_path_segments_pair_each_edge_with_its_nodes():
 
 def test_graph_entities_compare_by_value_and_are_frozen():
     assert _path() == _path()
+    assert Point(1.5, -2.25) == Point(1.5, -2.25)
+    assert GraphDuration(-1) == GraphDuration(-1)
     node = _path().nodes[0]
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        node.id = 5  # type: ignore[misc]
-    assert not hasattr(node, "__dict__")
+    for value, field in [
+        (node, "id"),
+        (Point(1.5, -2.25), "latitude"),
+        (GraphDuration(-1), "total_seconds"),
+    ]:
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(value, field, 5)
+        assert not hasattr(value, "__dict__")
 
 
 @pytest.mark.parametrize("clone", [copy.copy, copy.deepcopy, pickle.loads])
 def test_graph_entities_copy_and_pickle(clone):
     path = _path()
-    for value in [path, path.nodes[0], path.edges[0]]:
+    for value in [
+        path,
+        path.nodes[0],
+        path.edges[0],
+        Point(1.5, -2.25),
+        GraphDuration(-1),
+    ]:
         arg = pickle.dumps(value) if clone is pickle.loads else value
         assert clone(arg) == value
 

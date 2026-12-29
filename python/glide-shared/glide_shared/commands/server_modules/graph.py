@@ -7,9 +7,20 @@ reply into a versioned tagged form, `[1, columns, rows, statistics]`, with each
 cell a `[tag, payload]` pair. This module turns that into Python values.
 """
 
+import importlib
 from dataclasses import dataclass, fields
+from datetime import date, datetime, time, timedelta, timezone
 from itertools import islice
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Tuple,
+)
 
 from glide_shared.constants import TEncodable
 from glide_shared.exceptions import RequestError
@@ -28,6 +39,16 @@ _EDGE = 7
 _NODE = 8
 _PATH = 9
 _MAP = 10
+_POINT = 11
+_VECTOR_F32 = 12
+_DATETIME = 13
+_DATE = 14
+_TIME = 15
+_DURATION = 16
+
+_DAY = 86400
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_EPOCH_DATE = date(1970, 1, 1)
 
 # The tags whose payload is already the Python value: None, int, bool, float.
 _AS_SENT = frozenset((_NULL, _INTEGER, _BOOLEAN, _DOUBLE))
@@ -341,19 +362,176 @@ class Path(_FrozenSlots):
         return zip(self.nodes, self.edges, islice(self.nodes, 1, None))
 
 
+@dataclass(frozen=True)
+class Point(_FrozenSlots):
+    """A geographic point, in degrees. The server stores each coordinate as a
+    32-bit float, so `point({latitude: 32.0705, ...})` reads back as
+    32.070499420166016. Points compare by value and are hashable."""
+
+    __slots__ = ("latitude", "longitude")
+
+    #: The latitude, from -90 to 90.
+    latitude: float
+    #: The longitude, from -180 to 180.
+    longitude: float
+
+
+@dataclass(frozen=True, order=True)
+class GraphDuration(_FrozenSlots):
+    """A signed duration in whole seconds, exact as the server sent it.
+
+    The server counts months and years from 1970-01-01 when it builds a
+    duration, so `duration({months: 1})` arrives as 31 days, the same as
+    `duration('P31D')`. `years` to `seconds` split it as falkordb-py does
+    (`relativedelta` from 1970-01-01): whole calendar months from the epoch,
+    then days, hours, minutes and seconds, each with the duration's sign:
+    -86400 seconds is -1 day, and 31 days is 1 month. Durations compare and
+    order by `total_seconds`, and are hashable.
+    """
+
+    __slots__ = ("total_seconds",)
+
+    #: The duration in seconds, negative for a negative duration.
+    total_seconds: int
+
+    def __post_init__(self) -> None:
+        # Exact, so that `True` isn't taken for one second.
+        if type(self.total_seconds) is not int:
+            raise TypeError("total_seconds must be an int")
+
+    @property
+    def years(self) -> int:
+        """The whole years of the split."""
+        return self._split()[0]
+
+    @property
+    def months(self) -> int:
+        """The months of the split after the years, -11 to 11."""
+        return self._split()[1]
+
+    @property
+    def days(self) -> int:
+        """The days of the split after the months, -30 to 30."""
+        return self._split()[2]
+
+    @property
+    def hours(self) -> int:
+        """The hours of the split after the days, -23 to 23."""
+        return self._split()[3]
+
+    @property
+    def minutes(self) -> int:
+        """The minutes of the split after the hours, -59 to 59."""
+        return self._split()[4]
+
+    @property
+    def seconds(self) -> int:
+        """The seconds of the split after the minutes, -59 to 59."""
+        return self._split()[5]
+
+    def to_timedelta(self) -> timedelta:
+        """The duration as a `timedelta`, exact. Raises `OverflowError` past
+        timedelta's range of 999999999 days."""
+        return timedelta(seconds=self.total_seconds)
+
+    def to_relativedelta(self) -> Any:
+        """The split as a `dateutil.relativedelta.relativedelta`, as
+        falkordb-py returns it. Needs python-dateutil, which this package
+        doesn't depend on: it is imported only here."""
+        try:
+            # importlib, not an import statement, so that mypy needs no
+            # dateutil stubs.
+            module = importlib.import_module("dateutil.relativedelta")
+        except ImportError:
+            raise ImportError(
+                "GraphDuration.to_relativedelta needs python-dateutil: "
+                "pip install python-dateutil"
+            ) from None
+        years, months, days, hours, minutes, seconds = self._split()
+        return module.relativedelta(
+            years=years,
+            months=months,
+            days=days,
+            hours=hours,
+            minutes=minutes,
+            seconds=seconds,
+        )
+
+    def _split(self) -> Tuple[int, int, int, int, int, int]:
+        """(years, months, days, hours, minutes, seconds), each rounded toward
+        zero, so each keeps the duration's sign, as relativedelta's do."""
+        months, rest = self._months_and_rest()
+        years, months = _trunc_divmod(months, 12)
+        days, rest = _trunc_divmod(rest, _DAY)
+        hours, rest = _trunc_divmod(rest, 3600)
+        minutes, seconds = _trunc_divmod(rest, 60)
+        return years, months, days, hours, minutes, seconds
+
+    def _months_and_rest(self) -> Tuple[int, int]:
+        """The whole calendar months from 1970-01-01 toward the end of the
+        duration, and the seconds left, with the same sign."""
+        seconds = self.total_seconds
+        year, month = _civil_year_month(seconds // _DAY)
+        months = (year - 1970) * 12 + month - 1
+        # That month starts at or before the end. relativedelta counts a
+        # negative duration's months toward the epoch: a month later, unless
+        # the end is that month's first second.
+        if seconds < 0 and seconds > _month_start(months):
+            months += 1
+        return months, seconds - _month_start(months)
+
+
+def _trunc_divmod(a: int, b: int) -> Tuple[int, int]:
+    """`divmod` rounding toward zero, so both parts keep `a`'s sign."""
+    q = abs(a) // b
+    q = -q if a < 0 else q
+    return q, a - q * b
+
+
+def _month_start(months: int) -> int:
+    """The Unix seconds at which month `months` after January 1970 starts."""
+    year, month = 1970 + months // 12, months % 12 + 1
+    # H. Hinnant's days_from_civil, for any year.
+    if month <= 2:
+        year -= 1
+    era = year // 400
+    year_of_era = year - era * 400
+    day_of_year = (153 * ((month + 9) % 12) + 2) // 5
+    day_of_era = year_of_era * 365 + year_of_era // 4 - year_of_era // 100 + day_of_year
+    return (era * 146097 + day_of_era - 719468) * _DAY
+
+
+def _civil_year_month(days: int) -> Tuple[int, int]:
+    """The proleptic Gregorian year and month of a day count since
+    1970-01-01, for any year (H. Hinnant's civil_from_days)."""
+    days += 719468
+    era = days // 146097
+    day_of_era = days - era * 146097
+    year_of_era = (
+        day_of_era - day_of_era // 1460 + day_of_era // 36524 - day_of_era // 146096
+    ) // 365
+    day_of_year = day_of_era - (
+        365 * year_of_era + year_of_era // 4 - year_of_era // 100
+    )
+    shifted_month = (5 * day_of_year + 2) // 153
+    month = shifted_month + 3 if shifted_month < 10 else shifted_month - 9
+    return year_of_era + era * 400 + (month <= 2), month
+
+
 class GraphResult:
     """A query result: column names, rows and statistics.
 
     Values are `None`, `str`, `int`, `bool`, `float`, `list`, `dict` (a dict
-    keeps the server's key order), `Node`, `Edge` and `Path`. Every row is
-    converted before the query call returns. Iterating a result iterates
-    `rows`. A result is always truthy, even with no rows: count rows with
-    `len(result.rows)`.
+    keeps the server's key order), `Node`, `Edge`, `Path`, `Point`, a vector
+    as a `list` of `float`, `datetime.datetime` (in UTC), `datetime.date`,
+    `datetime.time` and `GraphDuration`. Every row is converted before the
+    query call returns. Iterating a result iterates `rows`. A result is always
+    truthy, even with no rows: count rows with `len(result.rows)`.
 
     A query that returns a value this client version can't decode, such as a
-    point, fails when it is called, with a `RequestError` naming the row and
-    column by position (from 1). Errors never quote values or column names,
-    which can hold user data.
+    date or a datetime outside years 1 to 9999, fails when it is called, with a `RequestError` naming
+    the row and column by position (from 1). Errors never quote values or
+    column names, which can hold user data.
 
     Built by `glide_graph`; the constructor's arguments can change.
     """
@@ -390,6 +568,16 @@ _RAN_BUT_UNDECODABLE = (
 )
 
 
+class _OutOfRange(Exception):
+    """A datetime or a date outside Python's years 1 to 9999.
+    `_decode_query_reply` turns it into the `RequestError` that names the
+    cell's position."""
+
+    def __init__(self, what: str) -> None:
+        super().__init__()
+        self.what = what
+
+
 class _UnknownTag(Exception):
     """A cell tag this client doesn't know. `_decode_query_reply` turns it into
     the `RequestError` that names the cell's position."""
@@ -421,7 +609,61 @@ def _decode(tag: Any, payload: Any) -> Any:
             [_node(_payload(cell, _NODE)) for cell in nodes],
             [_edge(_payload(cell, _EDGE)) for cell in edges],
         )
-    raise _UnknownTag(tag)
+    leaf = _LEAVES.get(tag)
+    if leaf is None:
+        raise _UnknownTag(tag)
+    return leaf(payload)
+
+
+def _point(payload: Any) -> Point:
+    if type(payload) is not list:
+        raise TypeError
+    latitude, longitude = payload
+    return Point(latitude, longitude)
+
+
+def _vector(payload: Any) -> List[float]:
+    # Core sends a list of floats, each a 32-bit float widened exactly.
+    if type(payload) is not list:
+        raise TypeError
+    return payload
+
+
+def _datetime(payload: Any) -> datetime:
+    try:
+        return _EPOCH + timedelta(seconds=_int(payload))
+    except OverflowError:
+        raise _OutOfRange("a datetime") from None
+
+
+def _date(payload: Any) -> date:
+    # A date off midnight is the day it falls on, as in falkordb-py.
+    try:
+        return _EPOCH_DATE + timedelta(days=_int(payload) // _DAY)
+    except OverflowError:
+        raise _OutOfRange("a date") from None
+
+
+def _time(payload: Any) -> time:
+    # Core checks 0 to 86399; checked again here so that no value reaches
+    # time() out of range.
+    seconds = _int(payload)
+    if not 0 <= seconds < _DAY:
+        raise ValueError
+    hour, rest = divmod(seconds, 3600)
+    minute, second = divmod(rest, 60)
+    return time(hour, minute, second)
+
+
+_LEAVES: Dict[int, Callable[[Any], Any]] = {
+    _POINT: _point,
+    _VECTOR_F32: _vector,
+    _DATETIME: _datetime,
+    _DATE: _date,
+    _TIME: _time,
+    # GraphDuration refuses anything but an int.
+    _DURATION: GraphDuration,
+}
 
 
 def _properties(payload: Any) -> Dict[str, Any]:
@@ -491,6 +733,12 @@ def _decode_query_reply(reply: Any) -> GraphResult:
                     value = _decode(tag, payload)
                 cells[column - 1] = value
         return GraphResult(names, rows, GraphStatistics(statistics))
+    except _OutOfRange as e:
+        # Python's dates end at year 9999; the server's don't.
+        message = (
+            f"{_RAN_BUT_UNDECODABLE} - graph row {row}, column {column}: "
+            f"{e.what} outside Python's years 1 to 9999"
+        )
     except _UnknownTag as e:
         message = (
             # Core's wording for a reply it can't decode: the query has run,
