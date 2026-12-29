@@ -291,7 +291,7 @@ fn check_text(graph: &[u8], query: &[u8]) -> GraphResult<()> {
 fn check_single_node(routing: Option<&RoutingInfo>) -> GraphResult<()> {
     if matches!(routing, Some(RoutingInfo::MultiNode(_))) {
         return Err(argument_error(
-            "a graph query goes to one node; route it to a single node",
+            "a typed graph command goes to one node; route it to a single node",
         ));
     }
     Ok(())
@@ -354,7 +354,7 @@ pub(crate) fn refuse_typed(cmd: &Cmd, place: UnsupportedPlace) -> GraphResult<()
 /// Fails a typed graph call whose reply is `QUEUED`: a transaction was open on
 /// the connection although the client's tracking said otherwise (a raw
 /// `DISCARD` the server rejected, a `MULTI` that only some nodes accepted). The
-/// server queued the query, so `EXEC` will run it and return its raw reply;
+/// server queued the command, so `EXEC` will run it and return its raw reply;
 /// nothing has run yet.
 pub(crate) fn refuse_queued(reply: &Value) -> GraphResult<()> {
     if matches!(reply, Value::SimpleString(status) if status == "QUEUED") {

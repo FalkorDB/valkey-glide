@@ -6774,7 +6774,8 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), redis::ErrorKind::ClientError, "{err}");
         assert!(
-            err.to_string().contains("route it to a single node"),
+            err.to_string()
+                .contains("a typed graph command goes to one node; route it to a single node"),
             "{err}"
         );
         assert!(client.is_lazy(), "nothing was sent");
