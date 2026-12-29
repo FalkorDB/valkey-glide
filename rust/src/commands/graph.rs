@@ -478,7 +478,7 @@ pub trait GraphCommands: GraphDispatch + Sync {
         options: UdfLoadOptions,
     ) -> ValkeyResult<()> {
         let request = GraphAdminRequest::udf_load(library, script, options)?;
-        <()>::from_owned_valkey_value(self.glide_graph_admin(request, None).await?)
+        <()>::from_owned_valkey_value(self.graph_client().admin(request, None).await?)
     }
 
     /// Lists the UDF libraries (`GRAPH.UDF LIST`), in load order (a replaced
@@ -492,7 +492,7 @@ pub trait GraphCommands: GraphDispatch + Sync {
     /// or flush.
     async fn graph_udf_list(&self, options: UdfListOptions) -> ValkeyResult<Vec<GraphUdfLibrary>> {
         let request = GraphAdminRequest::udf_list(options)?;
-        admin::udf_libraries(self.glide_graph_admin(request, None).await?)
+        admin::udf_libraries(self.graph_client().admin(request, None).await?)
     }
 
     /// Deletes a UDF library (`GRAPH.UDF DELETE`), on every primary of a
@@ -503,7 +503,7 @@ pub trait GraphCommands: GraphDispatch + Sync {
     /// before sending.
     async fn graph_udf_delete(&self, library: &str) -> ValkeyResult<()> {
         let request = GraphAdminRequest::udf_delete(library)?;
-        <()>::from_owned_valkey_value(self.glide_graph_admin(request, None).await?)
+        <()>::from_owned_valkey_value(self.graph_client().admin(request, None).await?)
     }
 
     /// Deletes every UDF library (`GRAPH.UDF FLUSH`), on every primary of a
@@ -511,7 +511,8 @@ pub trait GraphCommands: GraphDispatch + Sync {
     /// empty.
     async fn graph_udf_flush(&self) -> ValkeyResult<()> {
         let reply = self
-            .glide_graph_admin(GraphAdminRequest::udf_flush(), None)
+            .graph_client()
+            .admin(GraphAdminRequest::udf_flush(), None)
             .await?;
         <()>::from_owned_valkey_value(reply)
     }
@@ -642,24 +643,33 @@ pub trait GraphCommandsSync: GraphDispatchSync {
         options: UdfLoadOptions,
     ) -> ValkeyResult<()> {
         let request = GraphAdminRequest::udf_load(library, script, options)?;
-        <()>::from_owned_valkey_value(self.glide_graph_admin(request, None)?)
+        <()>::from_owned_valkey_value(crate::sync::block_on(
+            self.graph_client().admin(request, None),
+        )?)
     }
 
     /// Blocking [`GraphCommands::graph_udf_list`].
     fn graph_udf_list(&self, options: UdfListOptions) -> ValkeyResult<Vec<GraphUdfLibrary>> {
         let request = GraphAdminRequest::udf_list(options)?;
-        admin::udf_libraries(self.glide_graph_admin(request, None)?)
+        admin::udf_libraries(crate::sync::block_on(
+            self.graph_client().admin(request, None),
+        )?)
     }
 
     /// Blocking [`GraphCommands::graph_udf_delete`].
     fn graph_udf_delete(&self, library: &str) -> ValkeyResult<()> {
         let request = GraphAdminRequest::udf_delete(library)?;
-        <()>::from_owned_valkey_value(self.glide_graph_admin(request, None)?)
+        <()>::from_owned_valkey_value(crate::sync::block_on(
+            self.graph_client().admin(request, None),
+        )?)
     }
 
     /// Blocking [`GraphCommands::graph_udf_flush`].
     fn graph_udf_flush(&self) -> ValkeyResult<()> {
-        <()>::from_owned_valkey_value(self.glide_graph_admin(GraphAdminRequest::udf_flush(), None)?)
+        <()>::from_owned_valkey_value(crate::sync::block_on(
+            self.graph_client()
+                .admin(GraphAdminRequest::udf_flush(), None),
+        )?)
     }
 }
 
