@@ -576,36 +576,6 @@ macro_rules! impl_graph_dispatch {
             fn graph_client(&self) -> crate::commands::graph::GraphClient {
                 crate::commands::graph::GraphClient::new(self.inner.clone())
             }
-
-            fn glide_graph_explain<'a>(
-                &'a self,
-                request: crate::commands::graph::GraphRequest,
-            ) -> ValkeyFuture<'a, crate::commands::graph::Plan> {
-                let mut client = self.inner.clone();
-                let query = request.into_query();
-                Box::pin(async move {
-                    let plan = client
-                        .send_graph_explain(&query, None)
-                        .await
-                        .map_err(GlideError::from_redis_error)?;
-                    Ok(crate::commands::graph::Plan::from_core(plan))
-                })
-            }
-
-            fn glide_graph_profile<'a>(
-                &'a self,
-                request: crate::commands::graph::GraphRequest,
-            ) -> ValkeyFuture<'a, crate::commands::graph::Profile> {
-                let mut client = self.inner.clone();
-                let query = request.into_query();
-                Box::pin(async move {
-                    let profile = client
-                        .send_graph_profile(&query, None)
-                        .await
-                        .map_err(GlideError::from_redis_error)?;
-                    Ok(crate::commands::graph::Profile::from_core(profile))
-                })
-            }
         }
     };
 }

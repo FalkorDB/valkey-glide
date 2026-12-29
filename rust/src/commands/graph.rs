@@ -129,7 +129,6 @@
 //! and the time it took. Both are trees of operations, as deep as the query
 //! is nested (up to FalkorDB's 10,000 levels), handled without recursion.
 
-use crate::ValkeyFuture;
 use crate::ValkeyResult;
 use crate::error::GlideError;
 use crate::write::ToSingleValkeyArg;
@@ -154,12 +153,6 @@ pub use plan::{Operation, Plan, Profile, ProfiledOperation};
 #[sealed::sealed(pub(crate))]
 pub trait GraphDispatch {
     fn graph_client(&self) -> GraphClient;
-
-    /// Sends an explain to glide-core's `Client::send_graph_explain`.
-    fn glide_graph_explain<'a>(&'a self, request: GraphRequest) -> ValkeyFuture<'a, Plan>;
-
-    /// Sends a profile to glide-core's `Client::send_graph_profile`.
-    fn glide_graph_profile<'a>(&'a self, request: GraphRequest) -> ValkeyFuture<'a, Profile>;
 }
 
 /// The one entry point of typed graph calls: a clone of the client's
@@ -383,13 +376,14 @@ pub trait GraphCommands: GraphDispatch + Sync {
         query: &str,
         options: ExplainOptions,
     ) -> ValkeyResult<Plan> {
-        self.glide_graph_explain(GraphRequest::new(
-            GraphQueryKind::Explain,
-            graph,
-            query,
-            options.into_query_options(),
-        )?)
-        .await
+        self.graph_client()
+            .explain(GraphRequest::new(
+                GraphQueryKind::Explain,
+                graph,
+                query,
+                options.into_query_options(),
+            )?)
+            .await
     }
 
     /// Runs `query` on `graph` (`GRAPH.PROFILE`), writes included, on the
@@ -407,13 +401,14 @@ pub trait GraphCommands: GraphDispatch + Sync {
         query: &str,
         options: GraphQueryOptions,
     ) -> ValkeyResult<Profile> {
-        self.glide_graph_profile(GraphRequest::new(
-            GraphQueryKind::Profile,
-            graph,
-            query,
-            options,
-        )?)
-        .await
+        self.graph_client()
+            .profile(GraphRequest::new(
+                GraphQueryKind::Profile,
+                graph,
+                query,
+                options,
+            )?)
+            .await
     }
 }
 
@@ -427,10 +422,6 @@ impl<T: GraphDispatch + Sync + ?Sized> GraphCommands for T {}
 #[sealed::sealed(pub(crate))]
 pub trait GraphDispatchSync {
     fn graph_client(&self) -> GraphClient;
-
-    fn glide_graph_explain(&self, request: GraphRequest) -> ValkeyResult<Plan>;
-
-    fn glide_graph_profile(&self, request: GraphRequest) -> ValkeyResult<Profile>;
 }
 
 /// FalkorDB graph commands on the blocking clients: [`GraphCommands`]
@@ -467,12 +458,12 @@ pub trait GraphCommandsSync: GraphDispatchSync {
         query: &str,
         options: ExplainOptions,
     ) -> ValkeyResult<Plan> {
-        self.glide_graph_explain(GraphRequest::new(
+        crate::sync::block_on(self.graph_client().explain(GraphRequest::new(
             GraphQueryKind::Explain,
             graph,
             query,
             options.into_query_options(),
-        )?)
+        )?))
     }
 
     /// Blocking [`GraphCommands::graph_profile`].
@@ -482,12 +473,12 @@ pub trait GraphCommandsSync: GraphDispatchSync {
         query: &str,
         options: GraphQueryOptions,
     ) -> ValkeyResult<Profile> {
-        self.glide_graph_profile(GraphRequest::new(
+        crate::sync::block_on(self.graph_client().profile(GraphRequest::new(
             GraphQueryKind::Profile,
             graph,
             query,
             options,
-        )?)
+        )?))
     }
 }
 
