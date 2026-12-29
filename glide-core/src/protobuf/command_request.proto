@@ -503,6 +503,9 @@ enum RequestType {
     // accepts every request type whose name starts with "Graph" as one.
     GraphQuery                     = 2201;
     GraphRoQuery                   = 2202;
+    GraphList                      = 2203;
+    GraphConfigGet                 = 2204;
+    GraphConfigSet                 = 2205;
 }
 
 message Command {

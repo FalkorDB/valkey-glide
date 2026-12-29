@@ -41,6 +41,7 @@ use std::time::{Duration, Instant};
 use tokio::runtime::{Builder, Handle};
 pub use types::*;
 
+pub(crate) use self::value_conversion::convert_config_get_reply;
 use self::value_conversion::{
     convert_to_expected_type, expected_type_for_cmd, expected_type_for_cmd_name, get_value_type,
 };
@@ -954,6 +955,15 @@ fn get_timeout_from_cmd_arg(
             ))
         }
     }
+}
+
+/// `err` for a graph command whose query argument starts with a
+/// `prefix_len`-byte parameter prefix, with the parameter values hidden from
+/// a server error that quotes the query. With `prefix_len` 0 (no parameters)
+/// it returns `err` unchanged.
+fn hide_graph_parameters(cmd: &Cmd, prefix_len: usize, err: RedisError) -> RedisError {
+    let query = cmd.arg_idx(2).and_then(|text| text.get(prefix_len..));
+    crate::graph::hide_parameter_values(err, prefix_len, query.unwrap_or_default())
 }
 
 /// The wait for a graph query that sends FalkorDB's `TIMEOUT <ms>`: that, plus
@@ -1897,10 +1907,7 @@ impl Client {
             // A typed graph call: core completes the server command and decodes
             // the reply. One flag check; raw `GRAPH.*` commands aren't marked.
             if cmd.is_typed_graph_call() {
-                return self
-                    .send_typed_graph_call(cmd, routing)
-                    .await
-                    .map(crate::graph::GraphReply::into_value);
+                return self.send_typed_graph_call(cmd, routing).await;
             }
             // The uppercased command name, computed once (on the stack) and reused
             // by every name-based check below instead of one `Routable::command()`
@@ -1964,29 +1971,97 @@ impl Client {
         let prefix_len = cmd
             .arg_idx(2)
             .map_or(0, |text| text.len() - query.query().len());
-        self.admit(&cmd).await?;
-        self.refuse_graph_query_in_multi()?;
+        self.admit_typed_graph_call(&cmd).await?;
         self.send_graph_query(&mut cmd, routing.map(RoutingInfo::SingleNode), prefix_len)
             .await
     }
 
+    /// Sends a server-wide graph command, `GRAPH.LIST` or `GRAPH.CONFIG GET` /
+    /// `SET`, and returns the reply each [`crate::graph::GraphAdminCommand`]
+    /// constructor describes, the same form the bindings get for
+    /// `RequestType::GraphList`, `GraphConfigGet` and `GraphConfigSet`.
+    ///
+    /// Without `routing`, a cluster client's routing table sends it:
+    /// `GRAPH.LIST` to every primary, merged; `GRAPH.CONFIG GET` to a random
+    /// node; `GRAPH.CONFIG SET` to every node, replicas included. Under a
+    /// multi-node route, whatever reply policy it carries, core checks each
+    /// node's reply for `QUEUED`, then merges them as the command's own
+    /// policy would. A standalone client ignores `routing`: it sends
+    /// `GRAPH.CONFIG SET` to the primary and every replica it knows, and the
+    /// other two by its read-from setting.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::send_graph_command`]: refused before sending while a raw
+    /// `MULTI` is open, `ClientError` if the server (or one node of several)
+    /// queued it, and the server's own errors (an unknown field, one that
+    /// can't be set at run time) unchanged.
+    pub async fn send_graph_admin_command(
+        &mut self,
+        command: &crate::graph::GraphAdminCommand,
+        routing: Option<RoutingInfo>,
+    ) -> RedisResult<Value> {
+        let mut cmd = command.to_cmd();
+        self.admit(&cmd).await?;
+        self.refuse_typed_graph_call_in_multi()?;
+        self.send_graph_admin(&mut cmd, command.kind(), routing)
+            .await
+    }
+
+    /// The checks before a typed graph call from a Rust method is sent: the
+    /// ones every command passes ([`Self::admit`]), then the open-`MULTI`
+    /// refusal, in that order, so a discarded pool client still answers
+    /// `ClientClosed`.
+    async fn admit_typed_graph_call(&mut self, cmd: &Cmd) -> RedisResult<()> {
+        self.admit(cmd).await?;
+        self.refuse_typed_graph_call_in_multi()
+    }
+
     /// The graph hook for a marked command from the bindings, already
-    /// admitted: checks and completes it, then sends it.
+    /// admitted: checks and completes it, sends it, and returns what
+    /// `send_command` returns the bindings. The one dispatcher for every
+    /// typed call: [`crate::graph::TypedGraphCall::of`] picks the arm.
     async fn send_typed_graph_call(
         &mut self,
         cmd: &mut Cmd,
         routing: Option<RoutingInfo>,
-    ) -> RedisResult<crate::graph::GraphReply> {
+    ) -> RedisResult<Value> {
         // First, so a refused command is left as it was given.
-        self.refuse_graph_query_in_multi()?;
-        let prefix_len = crate::graph::prepare(cmd, routing.as_ref())?;
-        self.send_graph_query(cmd, routing, prefix_len).await
+        self.refuse_typed_graph_call_in_multi()?;
+        match crate::graph::TypedGraphCall::of(cmd)? {
+            crate::graph::TypedGraphCall::Admin(kind) => {
+                crate::graph::check_admin_args(kind, cmd)?;
+                self.send_graph_admin(cmd, kind, routing).await
+            }
+            crate::graph::TypedGraphCall::Query(kind) => {
+                let prefix_len = crate::graph::prepare(kind, cmd, routing.as_ref())?;
+                self.send_graph_query(cmd, routing, prefix_len)
+                    .await
+                    .map(crate::graph::GraphReply::into_value)
+            }
+        }
+    }
+
+    /// Sends a complete, admitted server-wide graph command through the
+    /// normal path and shapes its reply. An error reply returns unchanged.
+    async fn send_graph_admin(
+        &mut self,
+        cmd: &mut Cmd,
+        kind: crate::graph::GraphAdminKind,
+        routing: Option<RoutingInfo>,
+    ) -> RedisResult<Value> {
+        let (routing, per_node) = crate::graph::per_node_routing(cmd, routing, self.is_cluster);
+        let cmd_name = CmdName::of(cmd);
+        let reply = self.send_command_ungated(cmd, cmd_name, routing).await?;
+        crate::graph::refuse_queued_admin_reply(&reply)?;
+        let reply = crate::graph::combine_admin_reply(kind, reply, per_node)?;
+        Ok(crate::graph::shape_admin_reply(kind, reply)?)
     }
 
     /// Refuses a typed graph call while a raw `MULTI` is open: the server
-    /// would only queue the query, and `EXEC` would return its reply
-    /// undecoded.
-    fn refuse_graph_query_in_multi(&self) -> RedisResult<()> {
+    /// would only queue the command, and `EXEC` would return its reply
+    /// unshaped.
+    fn refuse_typed_graph_call_in_multi(&self) -> RedisResult<()> {
         if self.multi_active.load(Ordering::Acquire) {
             return Err(crate::graph::GraphError::Unsupported(
                 crate::graph::UnsupportedPlace::OpenMulti,
@@ -2019,24 +2094,37 @@ impl Client {
         let sent = self.graph_schemas.get(database, graph(cmd));
         let sent_hash = sent.as_ref().map_or(0, |names| names.hash());
         cmd.arg("SCHEMA_HASH").arg(sent_hash);
-        let cmd_name = CmdName::of(cmd);
-        let hide = |cmd: &Cmd, err: RedisError| {
-            let query = cmd.arg_idx(2).and_then(|text| text.get(prefix_len..));
-            let query = query.unwrap_or_default();
-            crate::graph::hide_parameter_values(err, prefix_len, query)
-        };
-        let reply = match self.send_command_ungated(cmd, cmd_name, routing).await {
-            Ok(reply) => reply,
-            Err(err) => return Err(hide(cmd, err)),
-        };
-        // The callers' open-MULTI refusal reads client-side tracking, which can
-        // miss an open transaction; the server's `QUEUED` is the proof.
-        crate::graph::refuse_queued(&reply)?;
+        let reply = self
+            .send_admitted_graph_command(cmd, routing, prefix_len)
+            .await?;
         let schemas = &self.graph_schemas;
         crate::graph::decode_reply(reply, true, sent.as_ref(), |names| {
             schemas.offer(database, graph(cmd), sent_hash, names)
         })
-        .map_err(|err| hide(cmd, err.into()))
+        .map_err(|err| hide_graph_parameters(cmd, prefix_len, err.into()))
+    }
+
+    /// The send step for a single-node typed call whose command may carry
+    /// parameters, once the command is built and admitted: send it, hide the
+    /// parameter values from a server error that quotes the query (whose
+    /// first `prefix_len` bytes are the parameter prefix, 0 for none), and
+    /// refuse a `QUEUED` reply. Returns the raw reply for the caller to
+    /// decode.
+    async fn send_admitted_graph_command(
+        &mut self,
+        cmd: &mut Cmd,
+        routing: Option<RoutingInfo>,
+        prefix_len: usize,
+    ) -> RedisResult<Value> {
+        let cmd_name = CmdName::of(cmd);
+        let reply = match self.send_command_ungated(cmd, cmd_name, routing).await {
+            Ok(reply) => reply,
+            Err(err) => return Err(hide_graph_parameters(cmd, prefix_len, err)),
+        };
+        // The callers' open-MULTI refusal reads client-side tracking, which can
+        // miss an open transaction; the server's `QUEUED` is the proof.
+        crate::graph::refuse_queued(&reply)?;
+        Ok(reply)
     }
 
     /// Record what an admitted command may change on the connection, for the
@@ -6453,7 +6541,7 @@ mod tests {
         ] {
             cmd.arg(arg);
         }
-        crate::graph::prepare(&mut cmd, None).unwrap();
+        crate::graph::prepare(crate::graph::GraphQueryKind::Query, &mut cmd, None).unwrap();
         assert_eq!(
             get_request_timeout(&cmd, Duration::from_millis(250)).unwrap(),
             Some(
@@ -6739,9 +6827,60 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), redis::ErrorKind::ClientError, "{err}");
         assert!(
-            err.to_string().contains("route it to a single node"),
+            err.to_string()
+                .contains("a typed graph command goes to one node; route it to a single node"),
             "{err}"
         );
+        assert!(client.is_lazy(), "nothing was sent");
+    }
+
+    /// The bindings' server-wide graph calls with the wrong number of
+    /// arguments fail before sending; the server would answer with its own
+    /// "wrong number of arguments" error.
+    #[test]
+    fn test_a_typed_admin_call_with_wrong_arguments_is_refused() {
+        use crate::request_type::RequestType;
+        let mut client = create_test_client();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for (request, args) in [
+            (RequestType::GraphList, &["extra"][..]),
+            (RequestType::GraphConfigGet, &[]),
+            (RequestType::GraphConfigSet, &["TIMEOUT"]),
+        ] {
+            let mut cmd = request.get_command().unwrap();
+            for arg in args {
+                cmd.arg(*arg);
+            }
+            let err = rt
+                .block_on(client.send_command(&mut cmd, None))
+                .unwrap_err();
+            assert_eq!(err.kind(), redis::ErrorKind::ClientError, "{err}");
+            assert!(
+                err.to_string().starts_with("Invalid typed graph command"),
+                "{err}"
+            );
+        }
+        assert!(client.is_lazy(), "nothing was sent");
+    }
+
+    /// A marked command whose name no typed call has is refused by the
+    /// dispatcher before anything is sent, and left as it was given.
+    #[test]
+    fn test_a_marked_command_that_is_no_typed_graph_call_is_refused_unchanged() {
+        let mut client = create_test_client();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut marked = redis::cmd("GRAPH.NOPE");
+        marked.set_typed_graph_call(true);
+        marked.arg("g");
+        let err = rt
+            .block_on(client.send_command(&mut marked, None))
+            .unwrap_err();
+        assert_eq!(err.kind(), redis::ErrorKind::ClientError, "{err}");
+        assert!(
+            err.to_string().contains("not a typed graph command"),
+            "{err}"
+        );
+        assert_eq!(marked.args_iter().count(), 2, "left as given");
         assert!(client.is_lazy(), "nothing was sent");
     }
 

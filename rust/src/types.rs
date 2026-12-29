@@ -237,3 +237,38 @@ mod integer_reply_or_noop_tests {
         IntegerReplyOrNoOp::from_owned_valkey_value(ValkeyValue::Int(i)).unwrap()
     }
 }
+
+// --- ClusterValue -------------------------------------------------------------------------------
+
+/// A reply that is one value, or one value per node: what a routed call
+/// returns on a cluster client. A route to one node (`RandomNode`, `SlotKey`,
+/// `SlotId`, `ByAddress`), or any route on a standalone client, gives
+/// `Single`; a route to several (`AllNodes`, `AllPrimaries`) gives `PerNode`,
+/// keyed by each node's address (`host:port`).
+///
+/// Mirrors `ClusterValue` in the Java and Go clients.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClusterValue<T> {
+    /// The one node's value.
+    Single(T),
+    /// Each node's value, by address.
+    PerNode(std::collections::HashMap<String, T>),
+}
+
+impl<T> ClusterValue<T> {
+    /// The value, if the reply came from one node.
+    pub fn single(self) -> Option<T> {
+        match self {
+            ClusterValue::Single(value) => Some(value),
+            ClusterValue::PerNode(_) => None,
+        }
+    }
+
+    /// The values by node address, if the reply came from several.
+    pub fn per_node(self) -> Option<std::collections::HashMap<String, T>> {
+        match self {
+            ClusterValue::Single(_) => None,
+            ClusterValue::PerNode(values) => Some(values),
+        }
+    }
+}

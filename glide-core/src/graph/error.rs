@@ -10,7 +10,7 @@ use redis::{ErrorKind, RedisError, ServerError};
 pub(crate) type GraphResult<T> = Result<T, GraphError>;
 
 /// How a typed graph call failed, as the graph module reports it. The
-/// variants say whether the query reached the server, which decides whether
+/// variants say whether the command reached the server, which decides whether
 /// sending it again is safe. Each becomes a [`RedisError`] in one place, the
 /// `From` impl below; until the bindings get their own error codes (#8280),
 /// they tell these apart by error kind and message.
@@ -24,10 +24,12 @@ pub(crate) enum GraphError {
     /// missed: `EXEC` will run it. Sending it again queues a second copy.
     Queued,
     /// Ran on the server, but the reply didn't decode. A write is not undone,
-    /// and sending it again repeats it.
+    /// and sending it again repeats it. The title names no command; an
+    /// error for a call other than a query says which command in its
+    /// detail.
     Undecodable(String),
-    /// The server's own error, unchanged: a Cypher error, or `GRAPH.RO_QUERY`
-    /// given a write.
+    /// The server's own error, unchanged: a Cypher error, `GRAPH.RO_QUERY`
+    /// given a write, or an unknown config field.
     Server(RedisError),
 }
 
@@ -39,7 +41,7 @@ pub(crate) enum UnsupportedPlace {
     Batch,
     /// A scoped connection, which also skips the graph hook.
     ScopedConnection,
-    /// A raw `MULTI` is open: the server would only queue the query, and
+    /// A raw `MULTI` is open: the server would only queue the command, and
     /// `EXEC` would return its reply undecoded.
     OpenMulti,
 }
@@ -88,14 +90,14 @@ impl From<GraphError> for RedisError {
             GraphError::Queued => RedisError::from((
                 ErrorKind::ClientError,
                 "Typed graph command queued in a transaction",
-                "a raw MULTI is open on this connection, so the server queued the query: EXEC \
+                "a raw MULTI is open on this connection, so the server queued the command: EXEC \
                  will run it and return its raw reply. Close the transaction with EXEC or \
                  DISCARD before sending typed calls"
                     .to_string(),
             )),
             GraphError::Undecodable(detail) => RedisError::from((
                 ErrorKind::TypeError,
-                "The graph query ran on the server, but its reply could not be decoded",
+                "The graph command ran on the server, but its reply could not be decoded",
                 detail,
             )),
             GraphError::Server(err) => err,
@@ -139,7 +141,7 @@ mod tests {
             (
                 GraphError::Undecodable("row 1, col 1: bad tag".into()),
                 ErrorKind::TypeError,
-                "ran on the server",
+                "The graph command ran on the server, but its reply could not be decoded",
             ),
             (GraphError::Server(server), ErrorKind::ResponseError, "boom"),
         ];

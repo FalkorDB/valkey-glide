@@ -14,6 +14,7 @@ import os
 import pytest
 from glide_shared.config import ProtocolVersion
 from glide_shared.exceptions import RequestError, TimeoutError
+from glide_shared.routes import AllNodes, AllPrimaries
 from glide_sync import Edge, Node, Path, glide_graph
 from glide_sync.glide_client import TGlideClient
 
@@ -54,6 +55,11 @@ REFUSED = [
     ({"server_timeout": 0}, "a server timeout must be a positive"),
 ]
 REFUSED_IDS = ["nan", "past_i64", "zero_timeout"]
+# A setting only the config tests change, and its default. FalkorDB caps it
+# at 1000 and answers OK to more without applying it, so tests lower it.
+FIELD = "MAX_INFO_QUERIES"
+FIELD_DEFAULT = 1000
+
 # About 1.2 s on FalkorDB 6.4: longer than the 200 ms request timeout.
 SLOW = "UNWIND range(1, 60000000) AS x RETURN count(x)"
 
@@ -325,3 +331,69 @@ class TestSyncGraph:
             assert not isinstance(info.value, TimeoutError)
         finally:
             client.close()
+
+    # ---- Server-wide calls: GRAPH.LIST and GRAPH.CONFIG ----------------------
+    # One test per function; the async suite covers protocols and errors.
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    def test_sync_graph_list_includes_a_graph(self, glide_sync_client: TGlideClient):
+        require_graph_module(glide_sync_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        glide_graph.query(glide_sync_client, graph, "RETURN 1")
+        assert graph.encode() in glide_graph.list(glide_sync_client)
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    def test_sync_graph_config_get_reads_a_setting(
+        self, glide_sync_client: TGlideClient
+    ):
+        require_graph_module(glide_sync_client)
+        assert isinstance(glide_graph.config_get(glide_sync_client, "CACHE_SIZE"), int)
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    def test_sync_graph_config_get_all_reads_every_setting(
+        self, glide_sync_client: TGlideClient
+    ):
+        require_graph_module(glide_sync_client)
+        every = glide_graph.config_get_all(glide_sync_client)
+        assert isinstance(every, dict) and isinstance(every[b"CACHE_SIZE"], int)
+
+    @pytest.mark.parametrize("cluster_mode", [True])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    def test_sync_graph_routed_config_get_is_one_value_per_node(
+        self, glide_sync_client: TGlideClient
+    ):
+        require_graph_module(glide_sync_client)
+        seen = glide_graph.config_get(glide_sync_client, "CACHE_SIZE", route=AllNodes())
+        assert isinstance(seen, dict) and len(seen) == 6
+
+    @pytest.mark.xdist_group("graph_config")
+    @pytest.mark.parametrize("cluster_mode", [True])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    def test_sync_graph_config_set_changes_every_node(
+        self, glide_sync_client: TGlideClient
+    ):
+        require_graph_module(glide_sync_client)
+        try:
+            assert glide_graph.config_set(glide_sync_client, FIELD, 999) == "OK"
+            seen = glide_graph.config_get(glide_sync_client, FIELD, route=AllNodes())
+            assert isinstance(seen, dict) and set(seen.values()) == {999}
+        finally:
+            glide_graph.config_set(glide_sync_client, FIELD, FIELD_DEFAULT)
+
+    @pytest.mark.xdist_group("graph_config")
+    @pytest.mark.parametrize("cluster_mode", [True])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    def test_sync_graph_routed_config_set_changes_only_those_nodes(
+        self, glide_sync_client: TGlideClient
+    ):
+        require_graph_module(glide_sync_client)
+        try:
+            glide_graph.config_set(glide_sync_client, FIELD, 998, route=AllPrimaries())
+            seen = glide_graph.config_get(glide_sync_client, FIELD, route=AllNodes())
+            assert isinstance(seen, dict)
+            assert sorted(seen.values()) == [998] * 3 + [FIELD_DEFAULT] * 3
+        finally:
+            glide_graph.config_set(glide_sync_client, FIELD, FIELD_DEFAULT)

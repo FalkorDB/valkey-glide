@@ -52,6 +52,7 @@ pub type ValkeyFuture<'a, T> = futures::future::BoxFuture<'a, ValkeyResult<T>>;
 // -------------------
 
 // Values
+pub use types::ClusterValue;
 pub use types::IntegerReplyOrNoOp;
 pub use types::ValueType;
 pub use value::FromValkeyValue;
@@ -148,6 +149,7 @@ pub use commands::graph::FromGraphValue;
 pub use commands::graph::GraphColumnIndex;
 #[cfg(feature = "sync")]
 pub use commands::graph::GraphCommandsSync;
+pub use commands::graph::GraphConfigValue;
 pub use commands::graph::GraphParam;
 pub use commands::graph::GraphParams;
 pub use commands::graph::GraphQueryOptions;
