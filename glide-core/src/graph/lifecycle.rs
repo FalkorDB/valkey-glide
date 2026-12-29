@@ -49,6 +49,7 @@
 use redis::cluster_routing::RoutingInfo;
 use redis::{Cmd, Value, cmd};
 
+use super::decode::kind;
 use super::error::{GraphError, GraphResult};
 use super::schema::SchemaCache;
 use super::{argument_error, check_single_node};
@@ -142,10 +143,12 @@ impl LifecycleCall {
         match reply {
             Value::Okay => {}
             Value::SimpleString(status) if status == "OK" => {}
+            // The reply's kind only: its content could hold user data.
             other => {
                 return Err(GraphError::Undecodable(format!(
-                    "{}: expected OK, got {other:?}",
-                    self.command_name()
+                    "{}: expected OK, got {}",
+                    self.command_name(),
+                    kind(&other)
                 )));
             }
         }
@@ -311,6 +314,30 @@ mod tests {
         }
         assert!(cache.get(0, b"g").is_some());
         assert!(cache.get(0, b"h").is_some());
+    }
+
+    #[test]
+    fn an_unexpected_reply_is_named_by_its_kind_not_its_content() {
+        let cache = SchemaCache::default();
+        for (reply, kind) in [
+            (Value::SimpleString("secret".into()), "simple string"),
+            (Value::BulkString(b"secret".to_vec().into()), "bulk string"),
+            (
+                Value::Array(vec![Value::SimpleString("secret".into())]),
+                "array",
+            ),
+        ] {
+            let call = LifecycleCall::Copy;
+            let err = call
+                .finish(reply, &marked(call, &[b"g", b"h"]), 0, &cache)
+                .unwrap_err();
+            let text = RedisError::from(err).to_string();
+            assert!(
+                text.contains(&format!("GRAPH.COPY: expected OK, got {kind}")),
+                "{text}"
+            );
+            assert!(!text.contains("secret"), "{text}");
+        }
     }
 
     #[test]
