@@ -2,6 +2,7 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 // Modules
 // -------
@@ -157,6 +158,7 @@ pub use commands::graph::GraphRows;
 pub use commands::graph::GraphStatistics;
 pub use commands::graph::GraphValue;
 pub use commands::graph::{Edge, EdgeId, Node, NodeId, Path, Properties};
+pub use commands::graph::{GraphDate, GraphDateTime, GraphDuration, GraphTime, Point};
 pub use commands::set::SIsMemberStatusCode;
 pub use commands::sorted_set::AggregationType;
 pub use commands::sorted_set::LexBound;

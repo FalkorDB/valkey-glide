@@ -216,6 +216,26 @@ fn cypher_value(f: &mut fmt::Formatter<'_>, value: &GraphValue) -> fmt::Result {
         GraphValue::Node(node) => fmt::Display::fmt(node, f),
         GraphValue::Edge(edge) => fmt::Display::fmt(edge, f),
         GraphValue::Path(path) => fmt::Display::fmt(path, f),
+        GraphValue::Point(p) => write!(
+            f,
+            "point({{latitude: {:?}, longitude: {:?}}})",
+            p.latitude(),
+            p.longitude()
+        ),
+        GraphValue::VectorF32(items) => {
+            f.write_str("vecf32([")?;
+            for (i, &x) in items.iter().enumerate() {
+                if i > 0 {
+                    f.write_str(", ")?;
+                }
+                cypher_value(f, &GraphValue::Double(x.into()))?;
+            }
+            f.write_str("])")
+        }
+        GraphValue::DateTime(_)
+        | GraphValue::Date(_)
+        | GraphValue::Time(_)
+        | GraphValue::Duration(_) => super::values::cypher_temporal(f, value),
     }
 }
 
@@ -477,6 +497,51 @@ mod tests {
             node.to_string(),
             "({s: \"a\\\"b\\\\c\\nd\\u0001e\\u0085f\\tg\u{301}\", nan: 0.0 / 0.0, \
              inf: 1.0 / 0.0, ninf: -1.0 / 0.0, big: 1e300})"
+        );
+    }
+
+    /// Points, vectors and temporal values print as the calls that build
+    /// them; the live test sends them back to the server.
+    #[test]
+    fn new_values_display_as_cypher_calls() {
+        use super::super::{GraphDate, GraphDateTime, GraphDuration, GraphTime, Point};
+        let node = Node {
+            properties: vec![
+                (
+                    "p".into(),
+                    GraphValue::Point(Point::new(-33.5, 151.25).unwrap()),
+                ),
+                (
+                    "v".into(),
+                    GraphValue::VectorF32(vec![0.5, f32::NAN, f32::NEG_INFINITY]),
+                ),
+                (
+                    "dt".into(),
+                    GraphValue::DateTime(GraphDateTime::from_unix_seconds(-1)),
+                ),
+                (
+                    "d".into(),
+                    GraphValue::Date(GraphDate::from_unix_seconds(1_577_923_201)),
+                ),
+                (
+                    "t".into(),
+                    GraphValue::Time(GraphTime::from_seconds_since_midnight(3723).unwrap()),
+                ),
+                (
+                    "du".into(),
+                    GraphValue::Duration(GraphDuration::from_seconds(-86_400)),
+                ),
+            ],
+            ..bare(0)
+        };
+        assert_eq!(
+            node.to_string(),
+            "({p: point({latitude: -33.5, longitude: 151.25}), \
+             v: vecf32([0.5, 0.0 / 0.0, -1.0 / 0.0]), \
+             dt: localdatetime({year: 1969, month: 12, day: 31, hour: 23, minute: 59, second: 59}), \
+             d: date({year: 2020, month: 1, day: 2}), \
+             t: localtime({hour: 1, minute: 2, second: 3}), \
+             du: duration({seconds: -86400})})"
         );
     }
 }

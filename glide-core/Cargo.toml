@@ -97,6 +97,9 @@ gungraun = "0.20"
 rsevents = "0.3.1"
 rstest = "^0.29"
 rustls = { version = "0.23", features = ["aws-lc-rs"]}
+# Tests only: the graph fixtures compare doubles such as f32::MAX widened,
+# which the default parser can read one ulp off.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 serial_test = "4"
 socket2 = "0.6"
 tempfile = "3.3.0"

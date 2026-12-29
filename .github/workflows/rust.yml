@@ -260,7 +260,8 @@ jobs:
 
             - name: Run unit tests
               working-directory: ./rust
-              run: cargo unit-tests --locked -- --show-output
+              # All features: the chrono and time conversions have unit tests.
+              run: cargo unit-tests --locked --all-features -- --show-output
 
             - name: Run doctests
               working-directory: ./rust

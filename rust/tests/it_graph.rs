@@ -20,7 +20,8 @@ use glide::{
     GlideClusterClientConfiguration, GlideError, ProtocolVersion, ValkeyValue,
 };
 use glide::{
-    Edge, GraphCommands, GraphParam, GraphParams, GraphQueryOptions, GraphValue, Node, Path, params,
+    Edge, GraphCommands, GraphDate, GraphDateTime, GraphDuration, GraphParam, GraphParams,
+    GraphQueryOptions, GraphTime, GraphValue, Node, Path, Point, params,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -252,26 +253,151 @@ graph_test!(ro_query_passes_the_server_error_for_a_write, client, {
     delete(&client, &graph).await;
 });
 
-graph_test!(a_point_fails_with_its_cell_position, client, {
-    // A point can't be decoded yet: core's error gives the cell's position
-    // and says that the query ran.
+graph_test!(a_point_built_from_a_parameter_comes_back_typed, client, {
+    // Stored as a property and read back. The server keeps 32-bit floats.
     let graph = graph_name("point");
-    two_nodes(&client, &graph).await;
-    let err = client
-        .graph_ro_query(
+    let p = GraphParam::Map(vec![
+        ("latitude".into(), 32.0705.into()),
+        ("longitude".into(), (-180.0).into()),
+    ]);
+    let res = client
+        .graph_query(
             graph.as_str(),
-            "RETURN point({latitude: 1, longitude: 2})",
-            GraphQueryOptions::default(),
+            "CREATE (n:N {p: point($p)}) RETURN n.p",
+            GraphQueryOptions::default().params(params! { "p" => p }),
         )
         .await
-        .unwrap_err();
-    assert!(
-        matches!(&err, GlideError::Request(m)
-            if m.contains("ran on the server") && m.contains("row 1, column 1") && m.contains("point")),
-        "{err:?}"
+        .unwrap();
+    let point: Point = res.rows().next().unwrap().get(0).unwrap();
+    assert_eq!(point, Point::new(f64::from(32.0705f32), -180.0).unwrap());
+    delete(&client, &graph).await;
+});
+
+graph_test!(a_vector_built_from_a_parameter_comes_back_typed, client, {
+    let graph = graph_name("vector");
+    let v = GraphParam::List(vec![0.1.into(), (-0.0).into(), 3.0e38.into()]);
+    let res = client
+        .graph_query(
+            graph.as_str(),
+            "CREATE (n:N {v: vecf32($v)}) RETURN n.v",
+            GraphQueryOptions::default().params(params! { "v" => v }),
+        )
+        .await
+        .unwrap();
+    let v: Vec<f32> = res.rows().next().unwrap().get(0).unwrap();
+    assert_eq!(
+        v.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        [0.1f32, -0.0, 3.0e38].map(f32::to_bits)
     );
     delete(&client, &graph).await;
 });
+
+/// The single value `query` returns, given the parameter `$p`, as `T`.
+async fn one_value<C: GraphCommands + CustomCommand, T: glide::FromGraphValue>(
+    client: &C,
+    test: &str,
+    query: &str,
+    p: impl Into<GraphParam>,
+) -> T {
+    let graph = graph_name(test);
+    let res = client
+        .graph_query(
+            graph.as_str(),
+            query,
+            GraphQueryOptions::default().params(params! { "p" => p.into() }),
+        )
+        .await
+        .unwrap();
+    let value = res.rows().next().unwrap().get(0).unwrap();
+    delete(client, &graph).await;
+    value
+}
+
+graph_test!(
+    a_datetime_built_from_a_parameter_comes_back_typed,
+    client,
+    {
+        // Before 1970, with a fraction the server drops.
+        let query = "CREATE (n:N {v: localdatetime($p)}) RETURN n.v";
+        let dt: GraphDateTime =
+            one_value(&client, "datetime", query, "1969-12-31T23:59:59.5").await;
+        assert_eq!(dt.unix_seconds(), -1);
+    }
+);
+
+graph_test!(a_date_built_from_a_parameter_comes_back_typed, client, {
+    let query = "CREATE (n:N {v: date($p)}) RETURN n.v";
+    let d: GraphDate = one_value(&client, "date", query, "1900-01-01").await;
+    assert_eq!(d, GraphDate::from_unix_seconds(-2_208_988_800));
+});
+
+graph_test!(a_time_built_from_a_parameter_comes_back_typed, client, {
+    let query = "CREATE (n:N {v: localtime($p)}) RETURN n.v";
+    let t: GraphTime = one_value(&client, "time", query, "23:59:59.999").await;
+    assert_eq!(t.seconds_since_midnight(), 86399);
+});
+
+graph_test!(
+    a_duration_built_from_a_parameter_comes_back_typed,
+    client,
+    {
+        let query = "CREATE (n:N {v: duration($p)}) RETURN n.v";
+        let days = GraphParam::Map(vec![("days".into(), (-1).into())]);
+        let du: GraphDuration = one_value(&client, "duration", query, days).await;
+        assert_eq!((du.total_seconds(), du.days()), (-86_400, -1));
+    }
+);
+
+graph_test!(
+    new_values_display_as_cypher_the_server_reads_back,
+    client,
+    {
+        // A node's Display, sent back as a query, gives the same node.
+        let graph = graph_name("display");
+        let query = "RETURN {p: point({latitude: -33.5, longitude: 151.25}), \
+                 v: vecf32([0.1, 0.0 / 0.0, -1.0 / 0.0]), \
+                 dt: localdatetime('1969-12-31T23:59:59'), d: date('99999-01-01'), \
+                 t: localtime('23:59:59'), du: duration({months: -1, seconds: 1})} AS m";
+        // A read-only query needs the graph to exist.
+        two_nodes(&client, &graph).await;
+        let first: GraphValue = client
+            .graph_ro_query(graph.as_str(), query, GraphQueryOptions::default())
+            .await
+            .unwrap()
+            .rows()
+            .next()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        let GraphValue::Map(entries) = &first else {
+            panic!("a map: {first:?}");
+        };
+        let node = Node {
+            id: glide::NodeId::new(0),
+            labels: vec![],
+            properties: entries.clone(),
+        };
+        // `({p: …, …})` without the parentheses is the map's literal.
+        let shown = node.to_string();
+        let literal = &shown[1..shown.len() - 1];
+        let again: GraphValue = client
+            .graph_ro_query(
+                graph.as_str(),
+                &format!("RETURN {literal} AS m"),
+                GraphQueryOptions::default(),
+            )
+            .await
+            .unwrap()
+            .rows()
+            .next()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        // NaN != NaN, so compare the debug forms.
+        assert_eq!(format!("{again:?}"), format!("{first:?}"), "{literal}");
+        delete(&client, &graph).await;
+    }
+);
 
 graph_test!(a_raw_custom_command_keeps_the_raw_reply, client, {
     // A raw custom command isn't a typed call: no --compact, a raw reply.

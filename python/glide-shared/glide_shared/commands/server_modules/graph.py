@@ -387,6 +387,11 @@ class GraphResult:
         return f"GraphResult(columns={self.columns!r}, rows={len(self.rows)})"
 
 
+_RAN_BUT_UNDECODABLE = (
+    "The graph query ran on the server, but its reply could not be decoded"
+)
+
+
 class _UnknownTag(Exception):
     """A cell tag this client doesn't know. `_decode_query_reply` turns it into
     the `RequestError` that names the cell's position."""
@@ -490,7 +495,10 @@ def _decode_query_reply(reply: Any) -> GraphResult:
         return GraphResult(names, rows, GraphStatistics(statistics))
     except _UnknownTag as e:
         message = (
-            f"graph row {row}, column {column}: unknown graph value tag {e.tag}"
+            # Core's wording for a reply it can't decode: the query has run,
+            # so a write is not undone, whichever tag this client lacks.
+            f"{_RAN_BUT_UNDECODABLE} - graph row {row}, column {column}: "
+            f"unknown graph value tag {e.tag}"
             # A tag that isn't an integer is a malformed reply, and may be data.
             if type(e.tag) is int
             else "malformed graph reply"

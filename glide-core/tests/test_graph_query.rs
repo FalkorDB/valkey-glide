@@ -23,7 +23,7 @@ mod utilities;
 
 use glide_core::graph::{
     GRAPH_REPLY_FORMAT_VERSION, GraphEdge, GraphMap, GraphNode, GraphParam, GraphParams,
-    GraphQuery, GraphQueryKind, GraphReply, GraphValue, decode_query_reply,
+    GraphPoint, GraphQuery, GraphQueryKind, GraphReply, GraphValue, decode_query_reply,
 };
 use redis::Value;
 use serde_json::{Value as Json, json};
@@ -39,11 +39,17 @@ const ENTITY_FIXTURES: &str = concat!(
     "/tests/graph_fixtures/query_entities.json"
 );
 
-const ALL_FIXTURES: [&str; 2] = [FIXTURES, ENTITY_FIXTURES];
+/// Points, vectors and temporal values. Some cases hold a
+/// `server_reply_resp3`, where RESP3's reply differs.
+const POINT_VECTOR_TEMPORAL_FIXTURES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/graph_fixtures/query_point_vector_temporal.json"
+);
 
-fn load_fixtures() -> Json {
-    load(FIXTURES)
-}
+const ALL_FIXTURES: [&str; 3] = [FIXTURES, ENTITY_FIXTURES, POINT_VECTOR_TEMPORAL_FIXTURES];
+
+/// The fixtures without a `setup`: their cases run on any graph.
+const VALUE_FIXTURES: [&str; 2] = [FIXTURES, POINT_VECTOR_TEMPORAL_FIXTURES];
 
 fn load(path: &str) -> Json {
     serde_json::from_str(&std::fs::read_to_string(path).expect("read the fixtures"))
@@ -157,8 +163,21 @@ fn graph_to_json(v: &GraphValue) -> Json {
             "nodes": path.nodes().iter().map(node_json).collect::<Vec<_>>(),
             "edges": path.edges().iter().map(edge_json).collect::<Vec<_>>(),
         }}),
+        GraphValue::Point(p) => json!({ "point": point_json(p) }),
+        GraphValue::VectorF32(v) => json!({ "vector_f32": v
+            .iter()
+            .map(|&x| graph_to_json(&GraphValue::Double(x.into())))
+            .collect::<Vec<_>>() }),
+        GraphValue::DateTime(t) => json!({ "datetime": t.unix_seconds() }),
+        GraphValue::Date(d) => json!({ "date": d.unix_seconds() }),
+        GraphValue::Time(t) => json!({ "time": t.seconds_since_midnight() }),
+        GraphValue::Duration(d) => json!({ "duration": d.total_seconds() }),
         other => panic!("no expected form for {other:?}"),
     }
+}
+
+fn point_json(p: &GraphPoint) -> Json {
+    json!({ "latitude": p.latitude(), "longitude": p.longitude() })
 }
 
 fn properties_json(entries: &[(String, GraphValue)]) -> Json {
@@ -250,6 +269,18 @@ fn check_fixture_cases(path: &str) {
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         check_expected(&name, &decoded, &case["expected"]);
         let tagged = value_to_json(&decoded.into_value());
+        // RESP3's reply, where it differs, decodes to the same values and
+        // tagged form.
+        if let Some(resp3) = case.get("server_reply_resp3") {
+            let decoded = decode_query_reply(value_from_json(resp3))
+                .unwrap_or_else(|e| panic!("{name} (RESP3): {e}"));
+            check_expected(&name, &decoded, &case["expected"]);
+            assert_eq!(
+                value_to_json(&decoded.into_value()),
+                tagged,
+                "{name}: RESP3's tagged form"
+            );
+        }
         if bless {
             case["tagged"] = tagged;
         } else {
@@ -310,10 +341,20 @@ fn fixtures_text(fixtures: &Json) -> String {
     out + "}\n"
 }
 
+/// A fixture file's list under `key`, or none: not every file has every list.
+fn optional_list(fixtures: &Json, key: &str) -> Vec<Json> {
+    fixtures
+        .get(key)
+        .map(|list| list.as_array().expect("a list").clone())
+        .unwrap_or_default()
+}
+
 #[test]
 fn fixture_decode_errors_name_the_position_and_the_tag() {
-    let fixtures = load_fixtures();
-    for case in fixtures["decode_errors"].as_array().expect("decode_errors") {
+    for case in ALL_FIXTURES
+        .iter()
+        .flat_map(|path| optional_list(&load(path), "decode_errors"))
+    {
         let name = case["name"].as_str().expect("name");
         let err = decode_query_reply(value_from_json(&case["server_reply"]))
             .expect_err(name)
@@ -346,8 +387,10 @@ fn fixtures_match_this_format_version() {
             );
         }
     }
-    let fixtures = load_fixtures();
-    for case in fixtures["tagged_errors"].as_array().expect("tagged_errors") {
+    for case in ALL_FIXTURES
+        .iter()
+        .flat_map(|path| optional_list(&load(path), "tagged_errors"))
+    {
         let Value::Array(parts) = value_from_json(&case["tagged"]) else {
             panic!("{}: tagged is an array", case["name"]);
         };
@@ -505,8 +548,9 @@ mod graph_query {
 
     const COUNT_A: &str = "MATCH (a:A) RETURN count(a)";
 
-    /// A write that returns a point, a type this version can't decode yet.
-    const CREATE_A_POINT: &str = "CREATE (n:N {p: point({latitude: 1, longitude: 2})}) RETURN n.p";
+    /// A write that returns the point it stored.
+    const CREATE_A_POINT: &str =
+        "CREATE (n:N {p: point({latitude: 1.5, longitude: -2.25})}) RETURN n.p";
 
     fn graph_name(test: &str) -> String {
         format!("r1a-{test}-{}", generate_random_string(8))
@@ -534,7 +578,10 @@ mod graph_query {
             send(&mut client, raw(&["GRAPH.QUERY", &graph, "RETURN 1"]))
                 .await
                 .unwrap();
-            for case in load_fixtures()["cases"].as_array().unwrap() {
+            let cases = VALUE_FIXTURES
+                .iter()
+                .flat_map(|path| load(path)["cases"].as_array().unwrap().clone());
+            for case in cases {
                 let name = case["name"].as_str().unwrap();
                 let command = case["command"].as_str().unwrap();
                 let query = case["query"].as_str().unwrap();
@@ -543,9 +590,13 @@ mod graph_query {
                     .await
                     .unwrap_or_else(|e| panic!("{name}: {e}"));
                 let raw_json = without_nan_sign(value_to_json(&raw_reply));
+                let want = match (protocol, case.get("server_reply_resp3")) {
+                    (ProtocolVersion::RESP3, Some(resp3)) => resp3,
+                    _ => &case["server_reply"],
+                };
                 assert_eq!(
                     without_statistics(&raw_json),
-                    without_statistics(&case["server_reply"]),
+                    without_statistics(want),
                     "{name}: the server's reply changed; recapture the fixture"
                 );
 
@@ -601,7 +652,8 @@ mod graph_query {
             assert_eq!(reply.statistics().labels_added(), 1);
 
             // The same outcomes as the bindings' path: the server's own error,
-            // and a reply that ran but can't be decoded yet.
+            // and a stored point read back. (A reply core can't decode is
+            // checked against a mock: 6.4.1 sends none.)
             let write =
                 GraphQuery::new(GraphQueryKind::RoQuery, graph.as_str(), "CREATE ()").unwrap();
             let err = client.send_graph_command(&write, None).await.unwrap_err();
@@ -609,9 +661,11 @@ mod graph_query {
             assert!(err.to_string().contains("read-only"), "{err}");
             let point =
                 GraphQuery::new(GraphQueryKind::Query, graph.as_str(), CREATE_A_POINT).unwrap();
-            let err = client.send_graph_command(&point, None).await.unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::TypeError, "{err}");
-            assert!(err.to_string().contains("ran on the server"), "{err}");
+            let reply = client.send_graph_command(&point, None).await.unwrap();
+            let GraphValue::Point(p) = reply.rows()[0][0] else {
+                panic!("a point: {:?}", reply.rows());
+            };
+            assert_eq!((p.latitude(), p.longitude()), (1.5, -2.25));
             delete(&mut client, &graph).await;
         });
     }
@@ -686,21 +740,154 @@ mod graph_query {
                 .unwrap_err();
             assert!(err.to_string().contains("read-only"), "{err}");
 
-            // A point can't be decoded before R3: a decode error naming the
-            // position and the tag, and saying the query ran. The write ran, and
-            // the connection stays usable.
-            let err = run(&mut client, RequestType::GraphQuery, &graph, CREATE_A_POINT)
-                .await
-                .unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::TypeError);
-            assert!(err.to_string().contains("row 1, column 1"), "{err}");
-            assert!(err.to_string().contains("point (tag 11)"), "{err}");
-            assert!(err.to_string().contains("ran on the server"), "{err}");
-
             let reply = run(&mut client, RequestType::GraphRoQuery, &graph, "RETURN 1")
                 .await
                 .unwrap();
             assert_eq!(rows(reply), one_integer(1));
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// Why core has no point, vector or temporal parameter: FalkorDB 6.4.1
+    /// reads only literals in the `CYPHER` prefix and refuses each
+    /// constructor there. The prefix is parsed the same on every topology and
+    /// protocol, so one run shows it.
+    #[rstest]
+    #[case::point("point({latitude: 1, longitude: 2})")]
+    #[case::vecf32("vecf32([1.0])")]
+    #[case::localdatetime("localdatetime('2020-01-01T00:00:00')")]
+    #[case::date("date('2020-01-01')")]
+    #[case::localtime("localtime('10:00:00')")]
+    #[case::duration("duration({days: 1})")]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_new_value_constructors_are_refused_as_parameters(#[case] value: &str) {
+        block_on_all(async {
+            let mut client = connect(Servers::Standalone, ProtocolVersion::RESP2).await;
+            let graph = graph_name("constructor-param");
+            let query = format!("CYPHER x={value} RETURN $x");
+            let err = send(&mut client, raw(&["GRAPH.QUERY", &graph, &query]))
+                .await
+                .unwrap_err();
+            assert!(err.is_server_reply(), "{err}");
+            assert!(err.to_string().contains("parameter expression"), "{err}");
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// Points, vectors and temporal values have no parameter form (see
+    /// `test_new_value_constructors_are_refused_as_parameters`). They are
+    /// built in the query from plain parameters, stored as node properties,
+    /// and come back through the schema names on both paths, with the same
+    /// values.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_new_values_built_from_plain_parameters_round_trip_through_properties(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        let int = GraphParam::Integer;
+        let map = |entries: Vec<(&str, GraphParam)>| {
+            GraphParam::Map(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v))
+                    .collect(),
+            )
+        };
+        let params = GraphParams::new(vec![
+            (
+                "p".into(),
+                map(vec![
+                    ("latitude", GraphParam::Double(32.0705)),
+                    ("longitude", GraphParam::Double(-180.0)),
+                ]),
+            ),
+            (
+                "v".into(),
+                GraphParam::List(vec![GraphParam::Double(0.1), GraphParam::Double(-0.0)]),
+            ),
+            (
+                "dt".into(),
+                GraphParam::String("1969-12-31T23:59:59".into()),
+            ),
+            (
+                "d".into(),
+                map(vec![
+                    ("year", int(1900)),
+                    ("month", int(1)),
+                    ("day", int(1)),
+                ]),
+            ),
+            ("t".into(), GraphParam::String("23:59:59".into())),
+            (
+                "du".into(),
+                map(vec![("months", int(1)), ("seconds", int(-1))]),
+            ),
+        ])
+        .unwrap();
+        let query = "CREATE (n:V {p: point($p), v: vecf32($v), dt: localdatetime($dt), \
+                     d: date($d), t: localtime($t), du: duration($du)}) \
+                     RETURN n, n.p, n.v, n.dt, n.d, n.t, n.du";
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("new-values");
+            let typed_query = GraphQuery::new(GraphQueryKind::Query, graph.as_str(), query)
+                .unwrap()
+                .with_params(params.clone());
+            let reply = client.send_graph_command(&typed_query, None).await.unwrap();
+            let row = &reply.rows()[0];
+            let GraphValue::Node(node) = &row[0] else {
+                panic!("a node: {row:?}");
+            };
+            let properties: Vec<GraphValue> = node
+                .properties()
+                .entries()
+                .iter()
+                .map(|(_, v)| v.clone())
+                .collect();
+            assert_eq!(properties, row[1..], "properties and columns agree");
+            let GraphValue::Point(p) = row[1] else {
+                panic!("a point: {row:?}");
+            };
+            // Stored as 32-bit floats, read back exactly.
+            assert_eq!(
+                (p.latitude(), p.longitude()),
+                (f64::from(32.0705f32), -180.0)
+            );
+            let GraphValue::VectorF32(v) = &row[2] else {
+                panic!("a vector: {row:?}");
+            };
+            assert!(v == &[0.1f32, -0.0] && v[1].is_sign_negative(), "{v:?}");
+            let seconds: Vec<i64> = row[3..]
+                .iter()
+                .map(|value| match value {
+                    GraphValue::DateTime(t) => t.unix_seconds(),
+                    GraphValue::Date(d) => d.unix_seconds(),
+                    GraphValue::Time(t) => t.seconds_since_midnight().into(),
+                    GraphValue::Duration(d) => d.total_seconds(),
+                    other => panic!("a temporal value: {other:?}"),
+                })
+                .collect();
+            // One month counts 31 days.
+            assert_eq!(seconds, [-1, -2208988800, 86399, 2678400 - 1]);
+
+            // The bindings' path: the same values in the tagged form.
+            let read = "MATCH (n:V) RETURN n, n.p, n.v, n.dt, n.d, n.t, n.du";
+            let tagged = run(&mut client, RequestType::GraphRoQuery, &graph, read)
+                .await
+                .unwrap();
+            let want = GraphQuery::new(GraphQueryKind::RoQuery, graph.as_str(), read).unwrap();
+            let want = client.send_graph_command(&want, None).await.unwrap();
+            assert_eq!(want.rows(), reply.rows());
+            assert_eq!(
+                without_statistics(&value_to_json(&tagged)),
+                without_statistics(&value_to_json(&want.into_value()))
+            );
+
             delete(&mut client, &graph).await;
         });
     }
@@ -1461,7 +1648,7 @@ mod graph_query {
                 .await
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ClientError, "{err}");
-            assert!(err.to_string().contains("queued the query"), "{err}");
+            assert!(err.to_string().contains("queued the command"), "{err}");
             // The transaction was still open, and discarding it drops the query.
             assert_eq!(
                 send(&mut client, raw(&["DISCARD"])).await.unwrap(),
@@ -1656,9 +1843,13 @@ mod graph_query {
                     ProtocolVersion::RESP3 => resp2_schema(raw_json),
                     _ => raw_json,
                 };
+                let want = match (protocol, case.get("server_reply_resp3")) {
+                    (ProtocolVersion::RESP3, Some(resp3)) => resp3,
+                    _ => &case["server_reply"],
+                };
                 assert_eq!(
                     without_statistics_before_schema(&raw_json),
-                    without_statistics_before_schema(&case["server_reply"]),
+                    without_statistics_before_schema(want),
                     "{name}: the server's reply changed; recapture the fixture"
                 );
                 let tagged = run(&mut client, RequestType::GraphRoQuery, &graph, query)
@@ -2056,6 +2247,42 @@ mod schema_cache {
             // The raw reply's names weren't cached: the typed query sends 0.
             let query = GraphQuery::new(GraphQueryKind::Query, "g", QUERY).unwrap();
             client.send_graph_command(&query, None).await.unwrap();
+        });
+    }
+
+    /// A reply core can't decode (an unknown tag) fails the call on both
+    /// paths with a `TypeError` that names the position and says the query
+    /// ran; the connection stays usable. FalkorDB 6.4.1 sends no such reply,
+    /// so a mock does.
+    #[test]
+    fn an_undecodable_reply_fails_the_call_on_both_paths_and_says_it_ran() {
+        let mock = primary();
+        let header = array(&[array(&[int(1), bulk("n")])]);
+        let unknown = array(&[array(&[array(&[int(99), int(1)])])]);
+        let stats = array(&[bulk("Cached execution: 0")]);
+        let undecodable = array(&[header, unknown, stats, names(11, &["A"])]);
+        mock.add_response(&sent("g", 0), undecodable.clone());
+        mock.add_response(&sent("g", 11), undecodable);
+        mock.add_response(&sent("g", 11), node_reply(0, hash_only(11)));
+        block_on_all(async {
+            let mut client = client(&mock).await;
+            let check = |err: redis::RedisError| {
+                assert_eq!(err.kind(), ErrorKind::TypeError, "{err}");
+                let text = err.to_string();
+                assert!(text.contains("ran on the server"), "{text}");
+                assert!(
+                    text.contains("row 1, column 1: unknown graph value tag 99"),
+                    "{text}"
+                );
+            };
+            let query = GraphQuery::new(GraphQueryKind::Query, "g", QUERY).unwrap();
+            check(client.send_graph_command(&query, None).await.unwrap_err());
+            let mut cmd = glide_core::request_type::RequestType::GraphQuery
+                .get_command()
+                .unwrap();
+            cmd.arg("g").arg(QUERY);
+            check(client.send_command(&mut cmd, None).await.unwrap_err());
+            assert_eq!(label_of_the_node(&mut client, "g").await.unwrap(), "A");
         });
     }
 
