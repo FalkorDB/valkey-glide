@@ -49,6 +49,12 @@ const LISTING_INDEX_FIXTURES: &str = concat!(
     "/tests/graph_fixtures/listing_indexes.json"
 );
 
+/// Constraint listings, as `LISTING_INDEX_FIXTURES` for indexes.
+const LISTING_CONSTRAINT_FIXTURES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/graph_fixtures/listing_constraints.json"
+);
+
 fn load_fixtures() -> Json {
     load(FIXTURES)
 }
@@ -426,6 +432,73 @@ fn listing_index_fixtures_split_into_their_expected_indexes() {
             glide_core::graph::list_indices(reply).unwrap_or_else(|e| panic!("{name}: {e}"));
         let listed: Vec<Json> = listed.iter().map(listed_index_json).collect();
         assert_eq!(Json::Array(listed), case["expected"], "{name}: indexes");
+        assert_eq!(
+            case["listing"]["array"][0],
+            json!({ "int": GRAPH_REPLY_FORMAT_VERSION }),
+            "{name}: listing format version"
+        );
+    }
+}
+
+/// A listed constraint as plain JSON, as `listing_constraints.json` lists
+/// it: its listing-form fields, by name.
+fn listed_constraint_json(listed: &glide_core::graph::GraphConstraint) -> Json {
+    let (kind, entity, name, properties): (&str, &str, &str, Vec<&str>) = match &listed.constraint {
+        Constraint::Unique(covered) | Constraint::Mandatory(covered) => {
+            let kind = match listed.constraint {
+                Constraint::Unique(_) => "UNIQUE",
+                _ => "MANDATORY",
+            };
+            let (entity, name) = match covered.on() {
+                Entity::Node(label) => ("NODE", label.as_str()),
+                Entity::Edge(rel_type) => ("EDGE", rel_type.as_str()),
+            };
+            let properties = covered.properties().iter().map(PropKey::as_str).collect();
+            (kind, entity, name, properties)
+        }
+        Constraint::Unsupported(other) => {
+            let entity = match other.entity_type() {
+                "RELATIONSHIP" => "EDGE",
+                entity_type => entity_type,
+            };
+            let properties = other.properties().iter().map(String::as_str).collect();
+            (other.kind(), entity, other.name(), properties)
+        }
+        other => panic!("no expected form for {other:?}"),
+    };
+    let status = match &listed.status {
+        ConstraintStatus::Pending => "PENDING",
+        ConstraintStatus::UnderConstruction => "UNDER_CONSTRUCTION",
+        ConstraintStatus::Operational => "OPERATIONAL",
+        ConstraintStatus::Failed => "FAILED",
+        ConstraintStatus::Unknown(_) => "UNKNOWN",
+        other => panic!("no expected form for {other:?}"),
+    };
+    json!({
+        "kind": kind,
+        "entity": entity,
+        "name": name,
+        "properties": properties,
+        "status": status,
+    })
+}
+
+/// Each constraint listing fixture's raw reply splits into its expected
+/// constraints on the Rust path, as for indexes.
+#[test]
+fn listing_constraint_fixtures_split_into_their_expected_constraints() {
+    let fixtures = load(LISTING_CONSTRAINT_FIXTURES);
+    assert_eq!(
+        fixtures["format_version"],
+        json!(GRAPH_REPLY_FORMAT_VERSION)
+    );
+    for case in fixtures["cases"].as_array().expect("cases") {
+        let name = case["name"].as_str().expect("name");
+        let reply = decode_query_reply(value_from_json(&case["server_reply"]))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let listed = list_constraints(reply).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let listed: Vec<Json> = listed.iter().map(listed_constraint_json).collect();
+        assert_eq!(Json::Array(listed), case["expected"], "{name}: constraints");
         assert_eq!(
             case["listing"]["array"][0],
             json!({ "int": GRAPH_REPLY_FORMAT_VERSION }),
@@ -2260,6 +2333,97 @@ mod graph_query {
         let query = glide_core::graph::list_indices_query(graph).unwrap();
         glide_core::graph::list_indices(client.send_graph_command(&query, None).await.unwrap())
             .unwrap()
+    }
+
+    /// As `test_listing_index_fixtures_match_the_server`, for constraints.
+    /// Each `setup` entry is a command with its arguments, `<graph>` standing
+    /// for the graph name. FalkorDB checks a new constraint against the data in the
+    /// background, so the test lists until none is under construction.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_listing_constraint_fixtures_match_the_server(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        let bless = std::env::var_os("GRAPH_FIXTURES_BLESS").is_some()
+            && servers == Servers::Standalone
+            && protocol == ProtocolVersion::RESP2;
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let mut fixtures = load(LISTING_CONSTRAINT_FIXTURES);
+            let setup = fixtures["setup"].as_array().unwrap().clone();
+            for case in fixtures["cases"].as_array_mut().unwrap() {
+                let name = case["name"].as_str().unwrap().to_string();
+                let graph = graph_name("constraint-listing");
+                for command in &setup {
+                    let args: Vec<&str> = command
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|a| match a.as_str().unwrap() {
+                            "<graph>" => graph.as_str(),
+                            arg => arg,
+                        })
+                        .collect();
+                    send(&mut client, raw(&args)).await.unwrap();
+                }
+                let mut listing = Value::Nil;
+                for _ in 0..50 {
+                    listing = send(
+                        &mut client,
+                        index_call(RequestType::GraphListConstraints, &[&graph]),
+                    )
+                    .await
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                    if !value_to_json(&listing)
+                        .to_string()
+                        .contains("UNDER_CONSTRUCTION")
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                let raw_reply = send(
+                    &mut client,
+                    raw(&[
+                        case["command"].as_str().unwrap(),
+                        &graph,
+                        case["query"].as_str().unwrap(),
+                        "--compact",
+                        "SCHEMA_HASH",
+                        "0",
+                    ]),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+                let raw_json = match protocol {
+                    ProtocolVersion::RESP3 => resp2_schema(value_to_json(&raw_reply)),
+                    _ => value_to_json(&raw_reply),
+                };
+                delete(&mut client, &graph).await;
+                if bless {
+                    case["server_reply"] = raw_json;
+                    case["listing"] = value_to_json(&listing);
+                    continue;
+                }
+                assert_eq!(
+                    without_statistics_before_schema(&raw_json),
+                    without_statistics_before_schema(&case["server_reply"]),
+                    "{name}: the server's reply changed; recapture the fixture"
+                );
+                assert_eq!(
+                    value_to_json(&listing),
+                    case["listing"],
+                    "{name}: listing form"
+                );
+            }
+            if bless {
+                std::fs::write(LISTING_CONSTRAINT_FIXTURES, fixtures_text(&fixtures))
+                    .expect("write the fixture");
+            }
+        });
     }
 
     /// Builds each listing fixture's graph, then lists its indexes raw (with
