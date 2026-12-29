@@ -501,6 +501,9 @@ enum RequestType {
     // Only ever appended: never renumber or reuse a value.
     GraphQuery                     = 2201;
     GraphRoQuery                   = 2202;
+    // 2203-2209 are reserved for the server-wide graph commands.
+    GraphCreateIndex               = 2210;
+    GraphDropIndex                 = 2211;
 }
 
 message Command {

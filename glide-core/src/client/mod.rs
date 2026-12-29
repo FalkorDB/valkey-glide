@@ -2002,6 +2002,11 @@ impl Client {
                     .await
                     .map(crate::graph::GraphReply::into_value)
             }
+            crate::graph::TypedGraphCall::Index(call) => {
+                call.prepare(cmd, routing.as_ref())?;
+                let reply = self.send_graph_query(cmd, routing, 0).await?;
+                Ok(call.shape_reply(reply)?)
+            }
         }
     }
 
@@ -6691,38 +6696,38 @@ mod tests {
     /// sites; `graph::tests` pins `refuse_typed` itself.
     #[test]
     fn test_a_typed_graph_call_is_refused_in_either_batch() {
-        let typed = || {
-            let mut cmd = crate::graph::typed_command(crate::graph::GraphQueryKind::Query);
-            cmd.arg("g").arg("RETURN 1");
-            cmd
-        };
-        let mut pipeline = redis::Pipeline::new();
-        pipeline
-            .add_command(redis::cmd("PING"))
-            .add_command(typed());
-        let mut transaction = redis::Pipeline::new();
-        transaction.atomic().add_command(typed());
-
+        let index = marked_index_call(
+            crate::request_type::RequestType::GraphCreateIndex,
+            &["g", "RANGE", "NODE", "L", "p"],
+        );
         let mut client = create_test_client();
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let errors = [
-            rt.block_on(client.send_pipeline(
-                &pipeline,
-                None,
-                false,
-                None,
-                redis::PipelineRetryStrategy {
-                    retry_server_error: false,
-                    retry_connection_error: false,
-                },
-            ))
-            .unwrap_err(),
-            rt.block_on(client.send_transaction(&transaction, None, None, false))
+        for typed in [marked_graph_query(), index] {
+            let mut pipeline = redis::Pipeline::new();
+            pipeline
+                .add_command(redis::cmd("PING"))
+                .add_command(typed.clone());
+            let mut transaction = redis::Pipeline::new();
+            transaction.atomic().add_command(typed);
+            let errors = [
+                rt.block_on(client.send_pipeline(
+                    &pipeline,
+                    None,
+                    false,
+                    None,
+                    redis::PipelineRetryStrategy {
+                        retry_server_error: false,
+                        retry_connection_error: false,
+                    },
+                ))
                 .unwrap_err(),
-        ];
-        for err in errors {
-            assert_eq!(err.kind(), redis::ErrorKind::ClientError, "{err}");
-            assert!(err.to_string().contains("in a batch"), "{err}");
+                rt.block_on(client.send_transaction(&transaction, None, None, false))
+                    .unwrap_err(),
+            ];
+            for err in errors {
+                assert_eq!(err.kind(), redis::ErrorKind::ClientError, "{err}");
+                assert!(err.to_string().contains("in a batch"), "{err}");
+            }
         }
         assert!(client.is_lazy(), "nothing was sent");
     }
@@ -6730,6 +6735,14 @@ mod tests {
     fn marked_graph_query() -> Cmd {
         let mut cmd = crate::graph::typed_command(crate::graph::GraphQueryKind::Query);
         cmd.arg("g").arg("RETURN 1");
+        cmd
+    }
+
+    fn marked_index_call(request: crate::request_type::RequestType, args: &[&str]) -> Cmd {
+        let mut cmd = request.get_command().unwrap();
+        for arg in args {
+            cmd.arg(*arg);
+        }
         cmd
     }
 
@@ -6744,10 +6757,16 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let query = GraphQuery::new(GraphQueryKind::Query, "g", "RETURN 1").unwrap();
         let mut marked = marked_graph_query();
+        let mut index = marked_index_call(
+            crate::request_type::RequestType::GraphDropIndex,
+            &["g", "RANGE", "NODE", "L", "p"],
+        );
         let errors = [
             rt.block_on(client.send_graph_command(&query, None))
                 .unwrap_err(),
             rt.block_on(client.send_command(&mut marked, None))
+                .unwrap_err(),
+            rt.block_on(client.send_command(&mut index, None))
                 .unwrap_err(),
         ];
         for err in errors {
@@ -6758,6 +6777,7 @@ mod tests {
             );
         }
         assert_eq!(marked.args_iter().count(), 3, "nothing was appended");
+        assert_eq!(index.args_iter().count(), 6, "left as given");
         assert!(client.is_lazy(), "nothing was sent");
     }
 
@@ -6769,15 +6789,50 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         use redis::cluster_routing::{MultipleNodeRoutingInfo, RoutingInfo};
         let route = RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllMasters, None));
-        let err = rt
-            .block_on(client.send_command(&mut marked_graph_query(), Some(route)))
-            .unwrap_err();
-        assert_eq!(err.kind(), redis::ErrorKind::ClientError, "{err}");
-        assert!(
-            err.to_string()
-                .contains("a typed graph command goes to one node; route it to a single node"),
-            "{err}"
+        let index = marked_index_call(
+            crate::request_type::RequestType::GraphCreateIndex,
+            &["g", "RANGE", "NODE", "L", "p"],
         );
+        for mut cmd in [marked_graph_query(), index] {
+            let err = rt
+                .block_on(client.send_command(&mut cmd, Some(route.clone())))
+                .unwrap_err();
+            assert_eq!(err.kind(), redis::ErrorKind::ClientError, "{err}");
+            assert!(
+                err.to_string()
+                    .contains("a typed graph command goes to one node; route it to a single node"),
+                "{err}"
+            );
+        }
+        assert!(client.is_lazy(), "nothing was sent");
+    }
+
+    /// The bindings' index calls with wrong arguments fail before sending.
+    #[test]
+    fn test_a_typed_index_call_with_wrong_arguments_is_refused() {
+        use crate::request_type::RequestType;
+        let mut client = create_test_client();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for (request, args) in [
+            (
+                RequestType::GraphCreateIndex,
+                &["g", "RANGE", "NODE", "L"][..],
+            ),
+            (
+                RequestType::GraphDropIndex,
+                &["g", "FULLTEXT", "NODE", "L", "p"],
+            ),
+        ] {
+            let mut cmd = marked_index_call(request, args);
+            let err = rt
+                .block_on(client.send_command(&mut cmd, None))
+                .unwrap_err();
+            assert_eq!(err.kind(), redis::ErrorKind::ClientError, "{err}");
+            assert!(
+                err.to_string().starts_with("Invalid typed graph command"),
+                "{err}"
+            );
+        }
         assert!(client.is_lazy(), "nothing was sent");
     }
 
