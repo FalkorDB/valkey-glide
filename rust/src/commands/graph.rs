@@ -930,6 +930,12 @@ mod tests {
         let mut paths: Vec<_> = entries
             .map(|entry| entry.unwrap().path())
             .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            // Query fixtures only: the listing fixtures have another shape.
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("query_"))
+            })
             // Nodes, edges and paths decode in this client from the next
             // change on; core decodes them already.
             .filter(|path| !path.ends_with("query_entities.json"))

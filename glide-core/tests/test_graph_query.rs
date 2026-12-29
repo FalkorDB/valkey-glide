@@ -42,6 +42,13 @@ const ENTITY_FIXTURES: &str = concat!(
 
 const ALL_FIXTURES: [&str; 2] = [FIXTURES, ENTITY_FIXTURES];
 
+/// Index listings: the raw `db.indexes()` reply, the listing form core
+/// returns the bindings, and the indexes it lists.
+const LISTING_INDEX_FIXTURES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/graph_fixtures/listing_indexes.json"
+);
+
 fn load_fixtures() -> Json {
     load(FIXTURES)
 }
@@ -354,6 +361,76 @@ fn fixtures_match_this_format_version() {
         };
         assert_eq!(parts.len(), 4, "{}", case["name"]);
         assert!(case["error"].is_string(), "{}", case["name"]);
+    }
+}
+
+/// A listed index as plain JSON, as `listing_indexes.json` lists it: its
+/// listing-form fields, by name.
+fn listed_index_json(listed: &glide_core::graph::GraphIndex) -> Json {
+    use glide_core::graph::IndexStatus;
+    let (kind, entity, name, properties): (&str, &str, &str, Vec<&str>) = match &listed.index {
+        Index::Range(range) => {
+            let (entity, name) = match range.on() {
+                Entity::Node(label) => ("NODE", label.as_str()),
+                Entity::Edge(rel_type) => ("EDGE", rel_type.as_str()),
+            };
+            let properties = range.properties().iter().map(PropKey::as_str).collect();
+            ("RANGE", entity, name, properties)
+        }
+        Index::Unsupported(other) => {
+            let entity = match other.entity_type() {
+                "RELATIONSHIP" => "EDGE",
+                entity_type => entity_type,
+            };
+            let properties = other.properties().iter().map(String::as_str).collect();
+            (other.kind(), entity, other.name(), properties)
+        }
+        other => panic!("no expected form for {other:?}"),
+    };
+    let (status, indexed, total) = match &listed.status {
+        IndexStatus::Operational => (json!("OPERATIONAL"), Json::Null, Json::Null),
+        IndexStatus::UnderConstruction { indexed, total } => {
+            (json!("UNDER_CONSTRUCTION"), json!(indexed), json!(total))
+        }
+        IndexStatus::Unknown(status) => (json!(status), Json::Null, Json::Null),
+        other => panic!("no expected form for {other:?}"),
+    };
+    json!({
+        "kind": kind,
+        "entity": entity,
+        "name": name,
+        "properties": properties,
+        "status": status,
+        "indexed": indexed,
+        "total": total,
+        "info": graph_to_json(&listed.info),
+    })
+}
+
+/// Each listing fixture's raw reply splits into its expected indexes on the
+/// Rust path, and its listing form carries this core's format version. The
+/// server test checks the raw reply and the listing form against FalkorDB;
+/// the bindings check that the listing form reads as the expected indexes.
+#[test]
+fn listing_index_fixtures_split_into_their_expected_indexes() {
+    let fixtures = load(LISTING_INDEX_FIXTURES);
+    assert_eq!(
+        fixtures["format_version"],
+        json!(GRAPH_REPLY_FORMAT_VERSION)
+    );
+    for case in fixtures["cases"].as_array().expect("cases") {
+        let name = case["name"].as_str().expect("name");
+        let reply = decode_query_reply(value_from_json(&case["server_reply"]))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let listed =
+            glide_core::graph::list_indices(reply).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let listed: Vec<Json> = listed.iter().map(listed_index_json).collect();
+        assert_eq!(Json::Array(listed), case["expected"], "{name}: indexes");
+        assert_eq!(
+            case["listing"]["array"][0],
+            json!({ "int": GRAPH_REPLY_FORMAT_VERSION }),
+            "{name}: listing format version"
+        );
     }
 }
 
@@ -2174,6 +2251,98 @@ mod graph_query {
         let query = glide_core::graph::list_indices_query(graph).unwrap();
         glide_core::graph::list_indices(client.send_graph_command(&query, None).await.unwrap())
             .unwrap()
+    }
+
+    /// Builds each listing fixture's graph, then lists its indexes raw (with
+    /// `--compact SCHEMA_HASH 0`, as the typed call sends them) and typed,
+    /// once no index is still being built, and checks the server still sends
+    /// the fixture's reply (statistics aside) and core still returns its
+    /// listing form. With
+    /// `GRAPH_FIXTURES_BLESS=1`, the standalone RESP2 run writes both into
+    /// the fixture instead.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_listing_index_fixtures_match_the_server(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        let bless = std::env::var_os("GRAPH_FIXTURES_BLESS").is_some()
+            && servers == Servers::Standalone
+            && protocol == ProtocolVersion::RESP2;
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let mut fixtures = load(LISTING_INDEX_FIXTURES);
+            let setup = fixtures["setup"].as_array().unwrap().clone();
+            for case in fixtures["cases"].as_array_mut().unwrap() {
+                let name = case["name"].as_str().unwrap().to_string();
+                let graph = graph_name("listing");
+                for query in &setup {
+                    send(
+                        &mut client,
+                        raw(&["GRAPH.QUERY", &graph, query.as_str().unwrap(), "--compact"]),
+                    )
+                    .await
+                    .unwrap();
+                }
+                // FalkorDB builds an index after the create returns: list
+                // until none is under construction.
+                let mut listing = Value::Nil;
+                for _ in 0..50 {
+                    listing = send(
+                        &mut client,
+                        index_call(RequestType::GraphListIndices, &[&graph]),
+                    )
+                    .await
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                    if !value_to_json(&listing)
+                        .to_string()
+                        .contains("UNDER_CONSTRUCTION")
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                let raw_reply = send(
+                    &mut client,
+                    raw(&[
+                        case["command"].as_str().unwrap(),
+                        &graph,
+                        case["query"].as_str().unwrap(),
+                        "--compact",
+                        "SCHEMA_HASH",
+                        "0",
+                    ]),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+                let raw_json = match protocol {
+                    ProtocolVersion::RESP3 => resp2_schema(value_to_json(&raw_reply)),
+                    _ => value_to_json(&raw_reply),
+                };
+                delete(&mut client, &graph).await;
+                if bless {
+                    case["server_reply"] = raw_json;
+                    case["listing"] = value_to_json(&listing);
+                    continue;
+                }
+                assert_eq!(
+                    without_statistics_before_schema(&raw_json),
+                    without_statistics_before_schema(&case["server_reply"]),
+                    "{name}: the server's reply changed; recapture the fixture"
+                );
+                assert_eq!(
+                    value_to_json(&listing),
+                    case["listing"],
+                    "{name}: listing form"
+                );
+            }
+            if bless {
+                std::fs::write(LISTING_INDEX_FIXTURES, fixtures_text(&fixtures))
+                    .expect("write the fixture");
+            }
+        });
     }
 
     /// Range indexes on a node label and a relationship type, with names that
