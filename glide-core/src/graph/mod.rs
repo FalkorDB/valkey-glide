@@ -7,7 +7,8 @@
 //! - The bindings ask for the graph request types, which
 //!   `RequestType::get_command` builds as a [`Cmd`] marked with
 //!   [`Cmd::set_typed_graph_call`]. `Client::send_command` sees the mark,
-//!   checks the command in `prepare`, sends it and returns
+//!   asks `TypedGraphCall::of` which call it is, checks the command in
+//!   `prepare`, sends it and returns
 //!   [`GraphReply::into_value`], the versioned tagged form the bindings decode
 //!   (specified in the `value` module).
 //! - Rust callers build a [`GraphQuery`], checked when built, and pass it to
@@ -46,6 +47,7 @@
 //!   the tagged form from them: one extra allocation per cell. An in-place
 //!   conversion could replace it later without changing the tagged form.
 
+mod call;
 mod decode;
 mod error;
 mod params;
@@ -58,6 +60,7 @@ use std::time::Duration;
 use redis::cluster_routing::RoutingInfo;
 use redis::{Cmd, RedisResult, Value, cmd};
 
+pub(crate) use call::TypedGraphCall;
 pub(crate) use decode::decode_reply;
 pub(crate) use error::{GraphError, GraphResult, UnsupportedPlace};
 pub(crate) use params::hide_parameter_values;
@@ -88,7 +91,7 @@ pub enum GraphQueryKind {
 
 impl GraphQueryKind {
     /// Every kind, for matching a command name back to its kind. A new kind
-    /// goes here too, or `prepare` refuses it.
+    /// goes here too, or `TypedGraphCall::of` refuses it.
     const ALL: [GraphQueryKind; 2] = [GraphQueryKind::Query, GraphQueryKind::RoQuery];
 
     /// The server command, the one place each name is spelled.
@@ -283,8 +286,19 @@ fn check_text(graph: &[u8], query: &[u8]) -> GraphResult<()> {
     Ok(())
 }
 
-/// Checks a marked command from the bindings and turns it into the server
-/// command.
+/// Refuses a multi-node route for a typed call that goes to one node: the
+/// route would merge the nodes' replies into a form the call can't decode.
+fn check_single_node(routing: Option<&RoutingInfo>) -> GraphResult<()> {
+    if matches!(routing, Some(RoutingInfo::MultiNode(_))) {
+        return Err(argument_error(
+            "a typed graph command goes to one node; route it to a single node",
+        ));
+    }
+    Ok(())
+}
+
+/// Checks a marked command from the bindings, a query of `kind` (from
+/// [`TypedGraphCall::of`]), and turns it into the server command.
 ///
 /// The command takes the graph name and the query text, checked as
 /// [`GraphQuery::new`] checks them, then the options in the token form the
@@ -297,17 +311,12 @@ fn check_text(graph: &[u8], query: &[u8]) -> GraphResult<()> {
 ///
 /// Returns the length of the parameter prefix it wrote before the query, 0
 /// for none, for [`hide_parameter_values`].
-pub(crate) fn prepare(cmd: &mut Cmd, routing: Option<&RoutingInfo>) -> GraphResult<usize> {
-    let kind = cmd
-        .arg_idx(0)
-        .filter(|_| cmd.is_typed_graph_call())
-        .and_then(GraphQueryKind::from_command_name)
-        .ok_or_else(|| argument_error("not a typed graph command"))?;
-    if matches!(routing, Some(RoutingInfo::MultiNode(_))) {
-        return Err(argument_error(
-            "a graph query goes to one node; route it to a single node",
-        ));
-    }
+pub(crate) fn prepare(
+    kind: GraphQueryKind,
+    cmd: &mut Cmd,
+    routing: Option<&RoutingInfo>,
+) -> GraphResult<usize> {
+    check_single_node(routing)?;
     let args = cmd.args_iter().len() - 1;
     let (Some(graph), Some(query)) = (cmd.arg_idx(1), cmd.arg_idx(2)) else {
         return Err(argument_error(format!(
@@ -345,7 +354,7 @@ pub(crate) fn refuse_typed(cmd: &Cmd, place: UnsupportedPlace) -> GraphResult<()
 /// Fails a typed graph call whose reply is `QUEUED`: a transaction was open on
 /// the connection although the client's tracking said otherwise (a raw
 /// `DISCARD` the server rejected, a `MULTI` that only some nodes accepted). The
-/// server queued the query, so `EXEC` will run it and return its raw reply;
+/// server queued the command, so `EXEC` will run it and return its raw reply;
 /// nothing has run yet.
 pub(crate) fn refuse_queued(reply: &Value) -> GraphResult<()> {
     if matches!(reply, Value::SimpleString(status) if status == "QUEUED") {
@@ -427,7 +436,7 @@ mod tests {
         ] {
             let mut cmd = typed_command(kind);
             cmd.arg("social").arg("RETURN 1");
-            prepare(&mut cmd, None).unwrap();
+            prepare(kind, &mut cmd, None).unwrap();
             assert_eq!(
                 args(&cmd),
                 [
@@ -491,7 +500,7 @@ mod tests {
             for a in extra {
                 cmd.arg(*a);
             }
-            let err = RedisError::from(prepare(&mut cmd, None).unwrap_err());
+            let err = RedisError::from(prepare(GraphQueryKind::Query, &mut cmd, None).unwrap_err());
             assert_eq!(err.kind(), ErrorKind::ClientError, "{extra:?}");
             assert_eq!(args(&cmd).len(), extra.len() + 1, "left as given");
         }
@@ -513,7 +522,7 @@ mod tests {
         ] {
             cmd.arg(a);
         }
-        prepare(&mut cmd, None).unwrap();
+        prepare(GraphQueryKind::RoQuery, &mut cmd, None).unwrap();
         assert_eq!(
             args(&cmd),
             [
@@ -529,7 +538,7 @@ mod tests {
         // A timeout alone adds no prefix; the Rust path builds the same command.
         let mut cmd = typed_command(GraphQueryKind::Query);
         cmd.arg("g").arg("RETURN 1").arg("TIMEOUT").arg("20");
-        prepare(&mut cmd, None).unwrap();
+        prepare(GraphQueryKind::Query, &mut cmd, None).unwrap();
         let built = GraphQuery::new(GraphQueryKind::Query, "g", "RETURN 1")
             .unwrap()
             .with_server_timeout(Duration::from_millis(20))
@@ -584,36 +593,10 @@ mod tests {
         let mut cmd = typed_command(GraphQueryKind::Query);
         cmd.set_span(Some(span.clone()));
         cmd.arg("g").arg("RETURN 1").arg("TIMEOUT").arg("5");
-        prepare(&mut cmd, None).unwrap();
+        prepare(GraphQueryKind::Query, &mut cmd, None).unwrap();
         assert_eq!(args(&cmd).len(), 6, "rebuilt");
         let kept = cmd.span().expect("the span is kept");
         assert_eq!(kept.id(), span.id());
-    }
-
-    #[test]
-    fn prepare_rejects_a_command_that_is_not_a_typed_graph_query() {
-        // Another graph command, an unmarked query, a lowercase name, a name
-        // with the query's name as a prefix or with a trailing space, an empty
-        // name.
-        let marked = |name| {
-            let mut cmd = cmd(name);
-            cmd.set_typed_graph_call(true);
-            cmd
-        };
-        for mut cmd in [
-            marked("GRAPH.DELETE"),
-            cmd("GRAPH.QUERY"),
-            marked("graph.query"),
-            marked("GRAPH.QUERYX"),
-            marked("GRAPH.QUERY "),
-            marked(""),
-        ] {
-            cmd.arg("g").arg("RETURN 1");
-            assert_eq!(
-                RedisError::from(prepare(&mut cmd, None).unwrap_err()).kind(),
-                ErrorKind::ClientError
-            );
-        }
     }
 
     #[test]
@@ -626,7 +609,7 @@ mod tests {
             for (graph, query, what) in cases {
                 let mut cmd = typed_command(kind);
                 cmd.arg(graph).arg(query);
-                let err = RedisError::from(prepare(&mut cmd, None).unwrap_err());
+                let err = RedisError::from(prepare(kind, &mut cmd, None).unwrap_err());
                 assert_eq!(err.kind(), ErrorKind::ClientError);
                 assert!(
                     err.to_string()
@@ -652,7 +635,7 @@ mod tests {
             0,
             SlotAddr::ReplicaOptional,
         )));
-        prepare(&mut query(), Some(&single)).unwrap();
+        prepare(GraphQueryKind::RoQuery, &mut query(), Some(&single)).unwrap();
         for multi in [
             RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllMasters, None)),
             RoutingInfo::MultiNode((
@@ -660,7 +643,9 @@ mod tests {
                 Some(ResponsePolicy::AllSucceeded),
             )),
         ] {
-            let err = RedisError::from(prepare(&mut query(), Some(&multi)).unwrap_err());
+            let err = RedisError::from(
+                prepare(GraphQueryKind::RoQuery, &mut query(), Some(&multi)).unwrap_err(),
+            );
             assert_eq!(err.kind(), ErrorKind::ClientError, "{multi:?}");
         }
     }
