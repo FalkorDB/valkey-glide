@@ -349,7 +349,7 @@ def test_graph_statistics_read_as_core_sends_them():
     assert stats.lines == ["Nodes created: 2"]
 
 
-def test_graph_request_is_built_only_for_graph_queries():
+def test_graph_request_builds_queries_and_cannot_become_a_non_graph_request():
     query = _GraphRequest.query(b"g", "RETURN 1")
     assert (query.request_type, query.args) == (
         RequestType.GraphQuery,
@@ -357,8 +357,6 @@ def test_graph_request_is_built_only_for_graph_queries():
     )
     ro = _GraphRequest.ro_query("g", "RETURN 1")
     assert (ro.request_type, ro.args) == (RequestType.GraphRoQuery, ["g", "RETURN 1"])
-    with pytest.raises(ValueError, match="not a graph request type"):
-        _GraphRequest(RequestType.FlushAll, ["g", "RETURN 1"])
     with pytest.raises(ValueError, match="not a graph request type"):
         dataclasses.replace(query, request_type=RequestType.FlushAll)
     with pytest.raises(dataclasses.FrozenInstanceError):
@@ -372,6 +370,37 @@ def test_graph_delete_and_copy_requests_carry_their_names():
     assert (delete.request_type, delete.args) == (RequestType.GraphDelete, [b"{s}"])
     copy = _GraphRequest.copy("{s}", b"{s}b")
     assert (copy.request_type, copy.args) == (RequestType.GraphCopy, ["{s}", b"{s}b"])
+
+
+_GRAPH_REQUEST_TYPES = sorted(
+    name for name in vars(RequestType) if name.startswith("Graph")
+)
+
+
+@pytest.mark.parametrize("name", _GRAPH_REQUEST_TYPES, ids=_GRAPH_REQUEST_TYPES)
+def test_graph_request_accepts_every_graph_request_type(name):
+    request = _GraphRequest(getattr(RequestType, name), [])
+    assert request.request_type == getattr(RequestType, name)
+
+
+def test_graph_request_accepts_a_graph_request_type_added_later(monkeypatch):
+    # A later branch's Graph* type, by an unused number, so the check reads the
+    # name instead of listing today's types.
+    future, name = 99998, RequestType.Name
+    monkeypatch.setattr(
+        RequestType, "Name", lambda v: "GraphFuture" if v == future else name(v)
+    )
+    assert _GraphRequest(future, []).request_type == future
+
+
+@pytest.mark.parametrize(
+    "request_type",
+    [RequestType.FlushAll, RequestType.LatencyGraph, 99999, None],
+    ids=["non-graph", "graph-not-a-prefix", "unknown-number", "not-an-int"],
+)
+def test_graph_request_refuses_a_non_graph_request_type(request_type):
+    with pytest.raises(ValueError, match="not a graph request type"):
+        _GraphRequest(request_type, [])
 
 
 def test_graph_format_version_must_be_the_integer_one():
