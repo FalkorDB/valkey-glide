@@ -218,7 +218,7 @@ class TestSyncGraph:
                 False,
                 "",
                 "CREATE (n:N {d: date('99999-01-01')}) RETURN n.d",
-                "^The graph query ran on the server, but its reply could not be "
+                "^The graph command ran on the server, but its reply could not be "
                 "decoded - graph row 1, column 1: a date outside Python's years "
                 "1 to 9999$",
                 id="undecodable",

@@ -210,7 +210,7 @@ def test_graph_date_past_year_9999_fails_naming_its_position():
     with pytest.raises(RequestError) as raised:
         _decode_query_reply(to_python(case["tagged"]))
     assert str(raised.value) == (
-        "The graph query ran on the server, but its reply could not be decoded"
+        "The graph command ran on the server, but its reply could not be decoded"
         " - graph row 1, column 1: a date outside Python's years 1 to 9999"
     )
     assert raised.value.__context__ is None
@@ -531,7 +531,7 @@ def test_graph_unknown_tag_fails_the_call_naming_its_position():
             [1, [b"user_secret_column"], [[[3, 1]], [[99, None]]], statistics()]
         )
     assert str(raised.value) == (
-        "The graph query ran on the server, but its reply could not be decoded"
+        "The graph command ran on the server, but its reply could not be decoded"
         " - graph row 2, column 1: unknown graph value tag 99"
     )
 

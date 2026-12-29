@@ -566,7 +566,7 @@ class GraphResult:
 
 
 _RAN_BUT_UNDECODABLE = (
-    "The graph query ran on the server, but its reply could not be decoded"
+    "The graph command ran on the server, but its reply could not be decoded"
 )
 
 
