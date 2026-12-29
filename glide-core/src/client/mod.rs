@@ -41,6 +41,7 @@ use std::time::{Duration, Instant};
 use tokio::runtime::{Builder, Handle};
 pub use types::*;
 
+pub(crate) use self::value_conversion::convert_config_get_reply;
 use self::value_conversion::{
     convert_to_expected_type, expected_type_for_cmd, expected_type_for_cmd_name, get_value_type,
 };
@@ -1975,6 +1976,38 @@ impl Client {
             .await
     }
 
+    /// Sends a server-wide graph command, `GRAPH.LIST` or `GRAPH.CONFIG GET` /
+    /// `SET`, and returns the reply each [`crate::graph::GraphAdminCommand`]
+    /// constructor describes, the same form the bindings get for
+    /// `RequestType::GraphList`, `GraphConfigGet` and `GraphConfigSet`.
+    ///
+    /// Without `routing`, a cluster client's routing table sends it:
+    /// `GRAPH.LIST` to every primary, merged; `GRAPH.CONFIG GET` to a random
+    /// node; `GRAPH.CONFIG SET` to every node, replicas included. Under a
+    /// multi-node route, whatever reply policy it carries, core checks each
+    /// node's reply for `QUEUED`, then merges them as the command's own
+    /// policy would. A standalone client ignores `routing`: it sends
+    /// `GRAPH.CONFIG SET` to the primary and every replica it knows, and the
+    /// other two by its read-from setting.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::send_graph_command`]: refused before sending while a raw
+    /// `MULTI` is open, `ClientError` if the server (or one node of several)
+    /// queued it, and the server's own errors (an unknown field, one that
+    /// can't be set at run time) unchanged.
+    pub async fn send_graph_admin_command(
+        &mut self,
+        command: &crate::graph::GraphAdminCommand,
+        routing: Option<RoutingInfo>,
+    ) -> RedisResult<Value> {
+        let mut cmd = command.to_cmd();
+        self.admit(&cmd).await?;
+        self.refuse_typed_graph_call_in_multi()?;
+        self.send_graph_admin(&mut cmd, command.kind(), routing)
+            .await
+    }
+
     /// The checks before a typed graph call from a Rust method is sent: the
     /// ones every command passes ([`Self::admit`]), then the open-`MULTI`
     /// refusal, in that order, so a discarded pool client still answers
@@ -1996,6 +2029,10 @@ impl Client {
         // First, so a refused command is left as it was given.
         self.refuse_typed_graph_call_in_multi()?;
         match crate::graph::TypedGraphCall::of(cmd)? {
+            crate::graph::TypedGraphCall::Admin(kind) => {
+                crate::graph::check_admin_args(kind, cmd)?;
+                self.send_graph_admin(cmd, kind, routing).await
+            }
             crate::graph::TypedGraphCall::Query(kind) => {
                 let prefix_len = crate::graph::prepare(kind, cmd, routing.as_ref())?;
                 self.send_graph_query(cmd, routing, prefix_len)
@@ -2005,9 +2042,25 @@ impl Client {
         }
     }
 
+    /// Sends a complete, admitted server-wide graph command through the
+    /// normal path and shapes its reply. An error reply returns unchanged.
+    async fn send_graph_admin(
+        &mut self,
+        cmd: &mut Cmd,
+        kind: crate::graph::GraphAdminKind,
+        routing: Option<RoutingInfo>,
+    ) -> RedisResult<Value> {
+        let (routing, per_node) = crate::graph::per_node_routing(cmd, routing, self.is_cluster);
+        let cmd_name = CmdName::of(cmd);
+        let reply = self.send_command_ungated(cmd, cmd_name, routing).await?;
+        crate::graph::refuse_queued_admin_reply(&reply)?;
+        let reply = crate::graph::combine_admin_reply(kind, reply, per_node)?;
+        Ok(crate::graph::shape_admin_reply(kind, reply)?)
+    }
+
     /// Refuses a typed graph call while a raw `MULTI` is open: the server
     /// would only queue the command, and `EXEC` would return its reply
-    /// undecoded.
+    /// unshaped.
     fn refuse_typed_graph_call_in_multi(&self) -> RedisResult<()> {
         if self.multi_active.load(Ordering::Acquire) {
             return Err(crate::graph::GraphError::Unsupported(
@@ -6778,6 +6831,35 @@ mod tests {
                 .contains("a typed graph command goes to one node; route it to a single node"),
             "{err}"
         );
+        assert!(client.is_lazy(), "nothing was sent");
+    }
+
+    /// The bindings' server-wide graph calls with the wrong number of
+    /// arguments fail before sending; the server would answer with its own
+    /// "wrong number of arguments" error.
+    #[test]
+    fn test_a_typed_admin_call_with_wrong_arguments_is_refused() {
+        use crate::request_type::RequestType;
+        let mut client = create_test_client();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for (request, args) in [
+            (RequestType::GraphList, &["extra"][..]),
+            (RequestType::GraphConfigGet, &[]),
+            (RequestType::GraphConfigSet, &["TIMEOUT"]),
+        ] {
+            let mut cmd = request.get_command().unwrap();
+            for arg in args {
+                cmd.arg(*arg);
+            }
+            let err = rt
+                .block_on(client.send_command(&mut cmd, None))
+                .unwrap_err();
+            assert_eq!(err.kind(), redis::ErrorKind::ClientError, "{err}");
+            assert!(
+                err.to_string().starts_with("Invalid typed graph command"),
+                "{err}"
+            );
+        }
         assert!(client.is_lazy(), "nothing was sent");
     }
 

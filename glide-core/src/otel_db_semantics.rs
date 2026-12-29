@@ -396,6 +396,16 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_admin_command_is_masked_like_the_raw_one() {
+        let mut typed = crate::graph::typed_admin_command(crate::graph::GraphAdminKind::ConfigSet);
+        typed.arg("TIMEOUT").arg("5");
+        let raw = make_cmd("GRAPH.CONFIG", &["SET", "TIMEOUT", "5"]);
+        let text = serialize_query_text(&raw).unwrap();
+        assert_eq!(serialize_query_text(&typed).unwrap(), text);
+        assert!(!text.contains("TIMEOUT") && !text.contains('5'), "{text}");
+    }
+
+    #[test]
     fn test_serialize_query_text() {
         for (cmd_name, args, expected) in QUERY_TEXT_CASES {
             let cmd = make_cmd(cmd_name, args);
