@@ -84,12 +84,14 @@ class TestSyncGraph:
                 "graph name can't contain a NUL byte",
                 id="refused",
             ),
-            # A value core can't decode yet.
+            # A value this binding can't decode yet (core decodes points): the
+            # error says the write ran and names the cell and the tag.
             pytest.param(
                 False,
                 "",
                 "CREATE (n:N {p: point({latitude: 1, longitude: 2})}) RETURN n.p",
-                "row 1, column 1.*point",
+                "^The graph query ran on the server, but its reply could not be "
+                "decoded - graph row 1, column 1: unknown graph value tag 11$",
                 id="undecodable",
             ),
         ],

@@ -40,6 +40,14 @@
 //!   argument (checked on 4.10.3), and the call fails with "server does not
 //!   support SCHEMA_HASH; FalkorDB 6.2.0 or later is required" after the
 //!   query ran.
+//! - Points, vectors and temporal values can be returned but not sent as
+//!   parameters: FalkorDB's `CYPHER` prefix accepts only literals, and these
+//!   values have none (checked on 6.4.1). Build them in the query from plain
+//!   parameters instead: `point($p)` with `p` a map of `latitude` and
+//!   `longitude`, `vecf32($v)` with a list of numbers, `date($s)`,
+//!   `localdatetime($s)` and `localtime($s)` with ISO 8601 strings, and
+//!   `duration($m)` with a map such as `{days: 1}`; [`GraphParam`] has an
+//!   example.
 //! - FalkorDB enforces a write's `TIMEOUT` only when the server sets
 //!   `TIMEOUT_DEFAULT` or `TIMEOUT_MAX`, so the client can give up on a write
 //!   that later finishes.
@@ -72,8 +80,9 @@ pub(crate) use schema::SchemaCache;
 pub use decode::decode_query_reply;
 pub use params::{GraphParam, GraphParams};
 pub use value::{
-    GRAPH_REPLY_FORMAT_VERSION, GraphEdge, GraphMap, GraphNode, GraphPath, GraphReply,
-    GraphStatistics, GraphString, GraphValue,
+    GRAPH_REPLY_FORMAT_VERSION, GraphDate, GraphDateTime, GraphDuration, GraphEdge, GraphMap,
+    GraphNode, GraphPath, GraphPoint, GraphReply, GraphStatistics, GraphString, GraphTime,
+    GraphValue,
 };
 
 /// Which typed graph query a [`GraphQuery`] runs.

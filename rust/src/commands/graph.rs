@@ -205,6 +205,19 @@ impl GraphValue {
                     .map(|(k, v)| Ok((k, GraphValue::from_core(v)?)))
                     .collect::<Result<_, &str>>()?,
             ),
+            // Types core decodes that this client has no type for yet, named.
+            Core::Point(_) => return Err("a point, which this client version has no type for"),
+            Core::VectorF32(_) => {
+                return Err("a vector_f32, which this client version has no type for");
+            }
+            Core::DateTime(_) => {
+                return Err("a datetime, which this client version has no type for");
+            }
+            Core::Date(_) => return Err("a date, which this client version has no type for"),
+            Core::Time(_) => return Err("a time, which this client version has no type for"),
+            Core::Duration(_) => {
+                return Err("a duration, which this client version has no type for");
+            }
             // Core's enum is non-exhaustive, so a type core adds later lands
             // here with no build error.
             _ => return Err(NO_CLIENT_TYPE),
@@ -866,6 +879,42 @@ mod tests {
         );
     }
 
+    /// Points, vectors and temporal values, which core decodes, fail by name
+    /// until this client has types for them.
+    #[test]
+    fn a_core_value_without_a_client_type_is_named() {
+        use redis::Value;
+        let cell = |tag: i64, payload: Value| Value::Array(vec![Value::Int(tag), payload]);
+        let bulk = |s: &str| Value::BulkString(s.as_bytes().to_vec().into());
+        for (cell, name) in [
+            (
+                cell(11, Value::Array(vec![bulk("1"), bulk("2")])),
+                "a point",
+            ),
+            (cell(12, Value::Array(vec![])), "a vector_f32"),
+            (cell(13, Value::Int(0)), "a datetime"),
+            (cell(14, Value::Int(0)), "a date"),
+            (cell(15, Value::Int(0)), "a time"),
+            (cell(16, Value::Int(0)), "a duration"),
+        ] {
+            let reply = glide_core::graph::decode_query_reply(Value::Array(vec![
+                Value::Array(vec![Value::Array(vec![Value::Int(1), bulk("v")])]),
+                Value::Array(vec![Value::Array(vec![cell])]),
+                Value::Array(vec![]),
+            ]))
+            .unwrap();
+            let Err(GlideError::Request(text)) = GraphResult::from_core(reply) else {
+                panic!("{name}: a request error");
+            };
+            assert!(
+                text.ends_with(&format!(
+                    "row 1, column 1: {name}, which this client version has no type for"
+                )),
+                "{text}"
+            );
+        }
+    }
+
     /// A value type core decodes but this client has no type for reads as
     /// core's own error for a type it doesn't support: same wording, same
     /// position format, only the detail differs.
@@ -933,6 +982,8 @@ mod tests {
             // Nodes, edges and paths decode in this client from the next
             // change on; core decodes them already.
             .filter(|path| !path.ends_with("query_entities.json"))
+            // Points, vectors and temporal values likewise.
+            .filter(|path| !path.ends_with("query_point_vector_temporal.json"))
             .collect();
         paths.sort();
         assert!(!paths.is_empty(), "no fixture files in {}", dir.display());

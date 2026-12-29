@@ -43,6 +43,33 @@ const INITIAL_CAPACITY: usize = 64;
 
 /// One query parameter value.
 ///
+/// There is no point, vector or temporal variant: FalkorDB's `CYPHER` prefix
+/// accepts only literals, and these values have none (checked on 6.4.1:
+/// `point({…})`, `vecf32([…])`, `date('…')` and the like are refused there).
+/// Build them in the query from plain parameters instead:
+///
+/// ```
+/// use glide_core::graph::{GraphParam, GraphParams};
+///
+/// // CREATE (:Place {at: point($at), embedding: vecf32($v), opened: date($day),
+/// //                 open_for: duration($span)})
+/// let text = |s: &str| s.to_string();
+/// let params = GraphParams::new(vec![
+///     (text("at"), GraphParam::Map(vec![
+///         (text("latitude"), GraphParam::Double(32.0705)),
+///         (text("longitude"), GraphParam::Double(34.7818)),
+///     ])),
+///     (text("v"), GraphParam::List(vec![GraphParam::Double(0.5), GraphParam::Double(1.5)])),
+///     (text("day"), GraphParam::String(text("2020-01-02"))),
+///     (text("span"), GraphParam::Map(vec![(text("days"), GraphParam::Integer(1))])),
+/// ])
+/// .unwrap();
+/// assert!(!params.is_empty());
+/// ```
+///
+/// `localdatetime($s)` and `localtime($s)` take ISO 8601 strings the same
+/// way.
+///
 /// `S` is the string type: `String` for callers. Core parses a binding's
 /// tokens into `GraphParam<&str>`, borrowing the command's arguments, so a
 /// large string parameter isn't copied before the prefix is written.
