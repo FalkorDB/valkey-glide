@@ -18,17 +18,17 @@
 //! change to the tagged form, regenerate its `tagged` fields with
 //! `GRAPH_FIXTURES_BLESS=1` and review the diff.
 //!
-//! `graph_fixtures/plans.json` does the same for `GRAPH.EXPLAIN` plans: the
-//! server's lines, the tree they parse into and the flat form core returns
-//! the bindings.
+//! `graph_fixtures/plans.json` does the same for `GRAPH.EXPLAIN` and
+//! `GRAPH.PROFILE` plans: the server's lines, the tree they parse into and
+//! the flat form core returns the bindings.
 
 mod constants;
 mod utilities;
 
 use glide_core::graph::{
     GRAPH_REPLY_FORMAT_VERSION, GraphEdge, GraphMap, GraphNode, GraphParam, GraphParams,
-    GraphQuery, GraphQueryKind, GraphReply, GraphValue, Operation, decode_explain_reply,
-    decode_query_reply,
+    GraphQuery, GraphQueryKind, GraphReply, GraphValue, Operation, ProfiledOperation,
+    decode_explain_reply, decode_profile_reply, decode_query_reply,
 };
 use redis::Value;
 use serde_json::{Value as Json, json};
@@ -391,29 +391,52 @@ fn operation_json(op: &Operation) -> Json {
     })
 }
 
+/// A profiled operation and its children as the fixtures' `expected` tree:
+/// the time in milliseconds, exactly as the server printed it.
+fn profiled_operation_json(op: &ProfiledOperation) -> Json {
+    json!({
+        "name": op.name,
+        "args": op.args,
+        "records_produced": op.records_produced,
+        "execution_time": op.execution_time.as_nanos() as f64 / 1e6,
+        "children": op.children.iter().map(profiled_operation_json).collect::<Vec<_>>(),
+    })
+}
+
 /// Every case's lines parse into its `expected` tree and steps, and the plan
-/// gives the bindings its `tagged` form.
+/// or profile gives the bindings its `tagged` form.
 #[test]
 fn plan_fixtures_decode_to_their_expected_tree_and_tagged_form() {
     let bless = std::env::var_os("GRAPH_FIXTURES_BLESS").is_some();
     let mut fixtures = load(PLAN_FIXTURES);
     for case in fixtures["cases"].as_array_mut().expect("cases") {
         let name = case["name"].as_str().expect("name").to_string();
-        let tagged = match case["command"].as_str().expect("command") {
+        let (tree, tagged) = match case["command"].as_str().expect("command") {
             "GRAPH.EXPLAIN" => {
                 let plan = decode_explain_reply(plan_reply(case))
                     .unwrap_or_else(|e| panic!("{name}: {e}"));
                 let (root, steps) = plan.clone().into_parts();
                 let tree = json!({ "root": operation_json(&root), "steps": steps });
-                assert_eq!(tree, case["expected"], "{name}: expected");
-                assert_eq!(
-                    case["expected"]["steps"], case["server_lines"],
-                    "{name}: the steps are the server's lines"
-                );
-                value_to_json(&plan.into_value())
+                (tree, plan.into_value())
+            }
+            "GRAPH.PROFILE" => {
+                let profile = decode_profile_reply(plan_reply(case))
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                let (root, steps) = profile.clone().into_parts();
+                let tree = json!({ "root": profiled_operation_json(&root), "steps": steps });
+                let tagged = profile
+                    .into_value()
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                (tree, tagged)
             }
             other => panic!("{name}: unexpected command {other}"),
         };
+        assert_eq!(tree, case["expected"], "{name}: expected");
+        assert_eq!(
+            case["expected"]["steps"], case["server_lines"],
+            "{name}: the steps are the server's lines"
+        );
+        let tagged = value_to_json(&tagged);
         if bless {
             case["tagged"] = tagged;
         } else {
@@ -438,6 +461,7 @@ fn plan_fixture_decode_errors_name_the_line() {
         let reply = value_from_json(&case["server_reply"]);
         let err = match case["command"].as_str().expect("command") {
             "GRAPH.EXPLAIN" => decode_explain_reply(reply).map(drop),
+            "GRAPH.PROFILE" => decode_profile_reply(reply).and_then(|p| p.into_value().map(drop)),
             other => panic!("{name}: unexpected command {other}"),
         }
         .expect_err(name)
@@ -690,9 +714,38 @@ mod graph_query {
         });
     }
 
+    /// A plan as typed JSON without profile times: each line's
+    /// `Execution time: … ms` and each flat operation's fifth field, the time,
+    /// go. A plan without them is unchanged.
+    fn without_times(plan: &Json) -> Json {
+        match plan {
+            Json::Object(o) if o.contains_key("bulk") => {
+                let line = o["bulk"].as_str().unwrap();
+                match line.find(TIME) {
+                    Some(at) => json!({ "bulk": format!("{}{TIME}… ms", &line[..at]) }),
+                    None => plan.clone(),
+                }
+            }
+            Json::Object(o) if o.contains_key("array") => {
+                let items = o["array"].as_array().unwrap();
+                // A profiled operation: [parent, name, args, records, time].
+                let keep = if items.len() == 5 && items[4].get("double").is_some() {
+                    4
+                } else {
+                    items.len()
+                };
+                json!({ "array": items[..keep].iter().map(without_times).collect::<Vec<_>>() })
+            }
+            other => other.clone(),
+        }
+    }
+
+    const TIME: &str = "Execution time: ";
+
     /// Runs every plan fixture's query on the graph its `setup` builds, raw
     /// and typed, and checks the server still sends the fixture's lines and
-    /// core still returns its tagged form.
+    /// core still returns its tagged form, profile times aside, which change
+    /// per call.
     #[rstest]
     #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
     #[serial_test::serial]
@@ -722,21 +775,22 @@ mod graph_query {
                     .await
                     .unwrap_or_else(|e| panic!("{name}: {e}"));
                 assert_eq!(
-                    raw_reply,
-                    plan_reply(case),
+                    without_times(&value_to_json(&raw_reply)),
+                    without_times(&value_to_json(&plan_reply(case))),
                     "{name}: the server's lines changed; recapture the fixture"
                 );
 
                 let request = match command {
                     "GRAPH.EXPLAIN" => RequestType::GraphExplain,
+                    "GRAPH.PROFILE" => RequestType::GraphProfile,
                     other => panic!("{name}: unexpected command {other}"),
                 };
                 let tagged = send(&mut client, typed(request, &graph, query))
                     .await
                     .unwrap_or_else(|e| panic!("{name}: {e}"));
                 assert_eq!(
-                    value_to_json(&tagged),
-                    case["tagged"],
+                    without_times(&value_to_json(&tagged)),
+                    without_times(&case["tagged"]),
                     "{name}: tagged form"
                 );
             }

@@ -207,6 +207,14 @@ impl Profile {
         &self.steps
     }
 
+    /// The tree and the lines, moved out, as [`Plan::into_parts`] gives them.
+    pub fn into_parts(self) -> (ProfiledOperation, Vec<String>) {
+        // `Profile` has no `Drop`, so it can be taken apart by moving its
+        // fields.
+        let Profile { root, steps } = self;
+        (root, steps)
+    }
+
     /// Parses a `GRAPH.PROFILE` reply.
     pub(crate) fn from_reply(reply: Value) -> GraphResult<Self> {
         let syntax = Syntax {
@@ -235,7 +243,8 @@ impl Profile {
     ///
     /// A count past `i64::MAX`, which a binding's integer can't hold, naming
     /// the operation's line.
-    pub(crate) fn into_value(mut self) -> GraphResult<Value> {
+    #[doc(hidden)]
+    pub fn into_value(mut self) -> RedisResult<Value> {
         let operations = flatten(&mut self.root, |op, parent, line| {
             let records = i64::try_from(op.records_produced).map_err(|_| {
                 GraphError::Undecodable(format!(
@@ -261,6 +270,13 @@ impl Profile {
 #[doc(hidden)]
 pub fn decode_explain_reply(reply: Value) -> RedisResult<Plan> {
     Plan::from_reply(reply).map_err(Into::into)
+}
+
+/// Parses a `GRAPH.PROFILE` reply, as the client does: for the shared
+/// fixtures' test, as [`decode_explain_reply`].
+#[doc(hidden)]
+pub fn decode_profile_reply(reply: Value) -> RedisResult<Profile> {
+    Profile::from_reply(reply).map_err(Into::into)
 }
 
 /// What tells the two replies apart when parsing.
@@ -552,8 +568,8 @@ mod tests {
     }
 
     /// The message of a decode error, checked to be a `TypeError`.
-    fn undecodable(err: GraphError) -> String {
-        let err = RedisError::from(err);
+    fn undecodable(err: impl Into<RedisError>) -> String {
+        let err: RedisError = err.into();
         assert_eq!(err.kind(), ErrorKind::TypeError, "{err}");
         err.to_string()
     }
@@ -805,8 +821,8 @@ mod tests {
         assert!(op != *profile.root(), "a time differs");
     }
 
-    /// The parts are the plan's own tree and lines, moved, not copies: each
-    /// name keeps its buffer.
+    /// The parts are the plan's or the profile's own tree and lines, moved,
+    /// not copies: each name keeps its buffer.
     #[test]
     fn into_parts_moves_the_tree_and_the_lines_out() {
         let plan = Plan::from_reply(reply(&CALL_SUBQUERY)).unwrap();
@@ -820,6 +836,18 @@ mod tests {
         assert_eq!(moved, names, "the names were copied");
         let moved: Vec<*const u8> = steps.iter().map(|l| l.as_ptr()).collect();
         assert_eq!(moved, lines, "the lines were copied");
+
+        let profile = Profile::from_reply(reply(&PROFILED_UNION)).unwrap();
+        let expected = profile.clone();
+        let names: Vec<*const u8> = profile.operations().map(|op| op.name.as_ptr()).collect();
+        let lines: Vec<*const u8> = profile.steps().iter().map(|l| l.as_ptr()).collect();
+        let (root, steps) = profile.into_parts();
+        assert!(root == *expected.root());
+        assert_eq!(steps, expected.steps());
+        let moved: Vec<*const u8> = depth_first(&root).map(|op| op.name.as_ptr()).collect();
+        assert_eq!(moved, names, "the profile's names were copied");
+        let moved: Vec<*const u8> = steps.iter().map(|l| l.as_ptr()).collect();
+        assert_eq!(moved, lines, "the profile's lines were copied");
     }
 
     #[test]
@@ -843,7 +871,8 @@ mod tests {
     /// recursive drop overflows at a few hundred levels. Line d is indented
     /// 4·d spaces, so the input grows with the square of the depth: 2,000
     /// levels is about 8 MB per copy, and the test holds about five copies
-    /// (40 MB).
+    /// (40 MB); the deep profile it then takes apart takes the place of
+    /// the dropped copy.
     #[test]
     fn a_deep_plan_is_handled_without_recursion() {
         const DEPTH: usize = 2_000;
@@ -861,6 +890,19 @@ mod tests {
                 assert!(copy == plan);
                 // The root moved out of a plan drops once, without recursing.
                 let (root, steps) = copy.into_parts();
+                assert_eq!(depth_first(&root).count(), DEPTH);
+                drop(steps);
+                drop(root);
+                let profile = Profile::from_reply(Value::Array(
+                    (0..DEPTH)
+                        .map(|d| {
+                            let stats = "Records produced: 1, Execution time: 0.001 ms";
+                            s(&format!("{}P | {stats}", " ".repeat(d * INDENT)))
+                        })
+                        .collect(),
+                ))
+                .unwrap();
+                let (root, steps) = profile.into_parts();
                 assert_eq!(depth_first(&root).count(), DEPTH);
                 drop(steps);
                 drop(root);

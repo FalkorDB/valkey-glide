@@ -76,9 +76,9 @@ pub(crate) use schema::SchemaCache;
 #[doc(hidden)]
 pub use decode::decode_query_reply;
 pub use params::{GraphParam, GraphParams};
-#[doc(hidden)]
-pub use plan::decode_explain_reply;
 pub use plan::{Operation, Plan, Profile, ProfiledOperation};
+#[doc(hidden)]
+pub use plan::{decode_explain_reply, decode_profile_reply};
 pub use value::{
     GRAPH_REPLY_FORMAT_VERSION, GraphEdge, GraphMap, GraphNode, GraphPath, GraphReply,
     GraphStatistics, GraphString, GraphValue,
