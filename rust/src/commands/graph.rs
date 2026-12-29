@@ -65,11 +65,42 @@
 //! # Ok(()) }
 //! ```
 //!
-//! A query that returns a point, a vector or a temporal value fails with a
-//! [`GlideError::Request`] that gives the cell's row and column by position,
-//! counting from 1 (`row 1, column 2` is `get(1)` of the first row). The
-//! query still runs on the server, so a write is applied even when its
-//! result can't be decoded: return the value's parts (`p.latitude`) instead.
+//! Points ([`Point`]), 32-bit float vectors (`Vec<f32>`) and temporal values
+//! ([`GraphDateTime`], [`GraphDate`], [`GraphTime`], [`GraphDuration`]) decode
+//! too. Temporal values are whole seconds and a datetime is UTC. A datetime
+//! also reads as `SystemTime` and a duration as `std::time::Duration`; with
+//! the `chrono` or `time` feature, every type reads as that crate's. FalkorDB
+//! takes no parameter of these types: build them in the query from plain
+//! parameters.
+//!
+//! ```rust,no_run
+//! use glide::commands::graph::{GraphCommands, GraphDate, GraphQueryOptions, Point};
+//! use glide::{GraphParam, params};
+//! # async fn demo(client: glide::GlideClient) -> glide::ValkeyResult<()> {
+//! let p = GraphParam::Map(vec![
+//!     ("latitude".into(), 32.07.into()),
+//!     ("longitude".into(), 34.78.into()),
+//! ]);
+//! let res = client
+//!     .graph_query(
+//!         "places",
+//!         "CREATE (c:City {at: point($p), since: date($d), shape: vecf32($v)}) \
+//!          RETURN c.at, c.since, c.shape",
+//!         GraphQueryOptions::default().params(params! {
+//!             "p" => p,
+//!             "d" => "2020-01-02",
+//!             "v" => GraphParam::List(vec![0.5.into(), 1.5.into()]),
+//!         }),
+//!     )
+//!     .await?;
+//! for row in &res {
+//!     let at: Point = row.get(0)?;
+//!     let since: GraphDate = row.get(1)?;
+//!     let shape: Vec<f32> = row.get(2)?;
+//!     println!("{} {} {}", at.latitude(), since.days_since_epoch(), shape.len());
+//! }
+//! # Ok(()) }
+//! ```
 //!
 //! Typed graph calls need FalkorDB 6.2.0 or later; on an older server they
 //! fail with "server does not support SCHEMA_HASH" after the query ran.
@@ -134,10 +165,20 @@ use std::time::Duration;
 
 mod entities;
 mod params;
+mod values;
+
+/// Seals [`FromGraphValue::from_graph_list`]: only this crate can name
+/// [`private::Token`], so nothing outside it can call or override the method.
+mod private {
+    /// The token `from_graph_list` takes.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Token;
+}
 pub use entities::{Edge, EdgeId, Node, NodeId, Path, Properties};
 #[doc(hidden)]
 pub use params::check_param_name;
 pub use params::{GraphParam, GraphParams};
+pub use values::{GraphDate, GraphDateTime, GraphDuration, GraphTime, Point};
 
 /// Sends a typed graph request to glide-core's `Client::send_graph_command`
 /// and converts the decoded reply into this crate's types; no `Cmd` is built.
@@ -361,6 +402,19 @@ pub enum GraphValue {
     Edge(Edge),
     /// A path: nodes joined by edges.
     Path(Path),
+    /// A geographic point.
+    Point(Point),
+    /// A vector of 32-bit floats, as `vecf32` builds it; elements can be
+    /// infinite or NaN.
+    VectorF32(Vec<f32>),
+    /// A point in time, UTC.
+    DateTime(GraphDateTime),
+    /// A date.
+    Date(GraphDate),
+    /// A time of day.
+    Time(GraphTime),
+    /// A signed duration.
+    Duration(GraphDuration),
 }
 
 impl GraphValue {
@@ -397,18 +451,15 @@ impl GraphValue {
                         .collect::<Result<_, _>>()?,
                 })
             }
-            // Types core decodes that this client has no type for yet, named.
-            Core::Point(_) => return Err("a point, which this client version has no type for"),
-            Core::VectorF32(_) => {
-                return Err("a vector_f32, which this client version has no type for");
+            Core::Point(p) => GraphValue::Point(Point::from_core(p)),
+            Core::VectorF32(v) => GraphValue::VectorF32(v),
+            Core::DateTime(t) => {
+                GraphValue::DateTime(GraphDateTime::from_unix_seconds(t.unix_seconds()))
             }
-            Core::DateTime(_) => {
-                return Err("a datetime, which this client version has no type for");
-            }
-            Core::Date(_) => return Err("a date, which this client version has no type for"),
-            Core::Time(_) => return Err("a time, which this client version has no type for"),
-            Core::Duration(_) => {
-                return Err("a duration, which this client version has no type for");
+            Core::Date(d) => GraphValue::Date(GraphDate::from_unix_seconds(d.unix_seconds())),
+            Core::Time(t) => GraphValue::Time(GraphTime::from_core(t)),
+            Core::Duration(d) => {
+                GraphValue::Duration(GraphDuration::from_seconds(d.total_seconds()))
             }
             // Core's enum is non-exhaustive, so a type core adds later lands
             // here with no build error.
@@ -429,6 +480,12 @@ impl GraphValue {
             GraphValue::Node(_) => "node",
             GraphValue::Edge(_) => "edge",
             GraphValue::Path(_) => "path",
+            GraphValue::Point(_) => "point",
+            GraphValue::VectorF32(_) => "vector_f32",
+            GraphValue::DateTime(_) => "datetime",
+            GraphValue::Date(_) => "date",
+            GraphValue::Time(_) => "time",
+            GraphValue::Duration(_) => "duration",
         }
     }
 }
@@ -739,6 +796,17 @@ impl GraphColumnIndex for &String {
 pub trait FromGraphValue: Sized {
     /// Converts `value`, or fails naming the expected and actual types.
     fn from_graph_value(value: &GraphValue) -> ValkeyResult<Self>;
+
+    /// Converts `value` as a `Vec<Self>`: a list of `Self` values. `f32`
+    /// overrides it to read a vector, whose elements are only `f32` there.
+    /// Sealed by the token: only this crate can call or override it.
+    #[doc(hidden)]
+    fn from_graph_list(value: &GraphValue, _: private::Token) -> ValkeyResult<Vec<Self>> {
+        match value {
+            GraphValue::List(items) => items.iter().map(Self::from_graph_value).collect(),
+            other => mismatch("a list", other),
+        }
+    }
 }
 
 pub(super) fn mismatch<T>(expected: &str, got: &GraphValue) -> ValkeyResult<T> {
@@ -799,12 +867,10 @@ impl<T: FromGraphValue> FromGraphValue for Option<T> {
     }
 }
 
+/// A list of `T`; for `Vec<f32>`, a vector.
 impl<T: FromGraphValue> FromGraphValue for Vec<T> {
     fn from_graph_value(value: &GraphValue) -> ValkeyResult<Self> {
-        match value {
-            GraphValue::List(items) => items.iter().map(T::from_graph_value).collect(),
-            other => mismatch("a list", other),
-        }
+        T::from_graph_list(value, private::Token)
     }
 }
 
@@ -1177,42 +1243,6 @@ mod tests {
         );
     }
 
-    /// Points, vectors and temporal values, which core decodes, fail by name
-    /// until this client has types for them.
-    #[test]
-    fn a_core_value_without_a_client_type_is_named() {
-        use redis::Value;
-        let cell = |tag: i64, payload: Value| Value::Array(vec![Value::Int(tag), payload]);
-        let bulk = |s: &str| Value::BulkString(s.as_bytes().to_vec().into());
-        for (cell, name) in [
-            (
-                cell(11, Value::Array(vec![bulk("1"), bulk("2")])),
-                "a point",
-            ),
-            (cell(12, Value::Array(vec![])), "a vector_f32"),
-            (cell(13, Value::Int(0)), "a datetime"),
-            (cell(14, Value::Int(0)), "a date"),
-            (cell(15, Value::Int(0)), "a time"),
-            (cell(16, Value::Int(0)), "a duration"),
-        ] {
-            let reply = glide_core::graph::decode_query_reply(Value::Array(vec![
-                Value::Array(vec![Value::Array(vec![Value::Int(1), bulk("v")])]),
-                Value::Array(vec![Value::Array(vec![cell])]),
-                Value::Array(vec![]),
-            ]))
-            .unwrap();
-            let Err(GlideError::Request(text)) = GraphResult::from_core(reply) else {
-                panic!("{name}: a request error");
-            };
-            assert!(
-                text.ends_with(&format!(
-                    "row 1, column 1: {name}, which this client version has no type for"
-                )),
-                "{text}"
-            );
-        }
-    }
-
     /// A value type core decodes but this client has no type for reads as
     /// core's own error for a type it doesn't support: same wording, same
     /// position format, only the detail differs.
@@ -1276,9 +1306,6 @@ mod tests {
         let mut paths: Vec<_> = entries
             .map(|entry| entry.unwrap().path())
             .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-            // Points, vectors and temporal values decode in this client from
-            // the next change on; core decodes them already.
-            .filter(|path| !path.ends_with("query_point_vector_temporal.json"))
             .collect();
         paths.sort();
         assert!(!paths.is_empty(), "no fixture files in {}", dir.display());
@@ -1320,12 +1347,9 @@ mod tests {
                 (GraphValue::Double(g), Json::Number(w)) if w.is_f64() => {
                     w.as_f64().unwrap().to_bits() == g.to_bits()
                 }
-                (GraphValue::Double(g), Json::Object(w)) => match w["double"].as_str().unwrap() {
-                    "inf" => *g == f64::INFINITY,
-                    "-inf" => *g == f64::NEG_INFINITY,
-                    "nan" => g.is_nan(),
-                    other => panic!("unknown non-finite double {other}"),
-                },
+                (GraphValue::Double(g), Json::Object(w)) => {
+                    same_double(*g, &Json::Object(w.clone()))
+                }
                 (GraphValue::List(g), Json::Array(w)) => {
                     g.len() == w.len() && g.iter().zip(w).all(|(g, w)| same(g, w))
                 }
@@ -1335,6 +1359,29 @@ mod tests {
                 }
                 (GraphValue::Edge(g), Json::Object(w)) => {
                     w.get("edge").is_some_and(|w| same_edge(g, w))
+                }
+                (GraphValue::Point(g), Json::Object(w)) => w.get("point").is_some_and(|w| {
+                    same_double(g.latitude(), &w["latitude"])
+                        && same_double(g.longitude(), &w["longitude"])
+                }),
+                (GraphValue::VectorF32(g), Json::Object(w)) => {
+                    w.get("vector_f32").is_some_and(|w| {
+                        let w = w.as_array().unwrap();
+                        g.len() == w.len()
+                            && g.iter().zip(w).all(|(g, w)| same_double((*g).into(), w))
+                    })
+                }
+                (GraphValue::DateTime(g), Json::Object(w)) => {
+                    w.get("datetime").and_then(Json::as_i64) == Some(g.unix_seconds())
+                }
+                (GraphValue::Date(g), Json::Object(w)) => {
+                    w.get("date").and_then(Json::as_i64) == Some(g.unix_seconds())
+                }
+                (GraphValue::Time(g), Json::Object(w)) => {
+                    w.get("time").and_then(Json::as_u64) == Some(g.seconds_since_midnight().into())
+                }
+                (GraphValue::Duration(g), Json::Object(w)) => {
+                    w.get("duration").and_then(Json::as_i64) == Some(g.total_seconds())
                 }
                 (GraphValue::Path(g), Json::Object(w)) => w.get("path").is_some_and(|w| {
                     let (nodes, edges) = (
@@ -1346,6 +1393,19 @@ mod tests {
                         && g.nodes.iter().zip(nodes).all(|(g, w)| same_node(g, w))
                         && g.edges.iter().zip(edges).all(|(g, w)| same_edge(g, w))
                 }),
+                _ => false,
+            }
+        }
+        // A double, bit for bit; a non-finite one is {"double": "inf"}, "-inf" or "nan".
+        fn same_double(g: f64, w: &Json) -> bool {
+            match w {
+                Json::Number(w) => w.as_f64().unwrap().to_bits() == g.to_bits(),
+                Json::Object(w) => match w["double"].as_str().unwrap() {
+                    "inf" => g == f64::INFINITY,
+                    "-inf" => g == f64::NEG_INFINITY,
+                    "nan" => g.is_nan(),
+                    other => panic!("unknown non-finite double {other}"),
+                },
                 _ => false,
             }
         }
