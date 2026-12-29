@@ -114,6 +114,8 @@ from .commands.server_modules.graph import (
     GraphStatistics,
     Node,
     Path,
+    Plan,
+    Profile,
 )
 from .commands.server_modules.json_options import (
     JsonArrIndexOptions,
@@ -369,6 +371,8 @@ __all__ = [
     "Node",
     "Path",
     "GraphStatistics",
+    "Plan",
+    "Profile",
     # Json
     "json_batch",
     "JsonGetOptions",

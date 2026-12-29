@@ -146,6 +146,11 @@ excluded_shared_symbols = [
     "RequestType",  # Assignment
     # python/glide-shared/glide_shared/logger.py
     "Level",  # ClassDef
+    # python/glide-shared/glide_shared/commands/server_modules/graph.py: plan
+    # operations, re-exported through the `glide_graph` modules, not at the
+    # package root (generic names)
+    "Operation",  # ClassDef
+    "ProfiledOperation",  # ClassDef
 ]
 
 allowed_missing_re_exports_in_async = [
