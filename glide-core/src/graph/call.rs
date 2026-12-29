@@ -17,8 +17,9 @@ pub(crate) enum TypedGraphCall {
     /// `GRAPH.QUERY` or `GRAPH.RO_QUERY`: checked and completed by `prepare`,
     /// its reply decoded into rows.
     Query(GraphQueryKind),
-    /// `GRAPH.LIST`, `GRAPH.CONFIG GET` or `GRAPH.CONFIG SET`: its arguments
-    /// counted by `check_admin_args`, sent on any route, its reply shaped.
+    /// A server-wide command, `GRAPH.LIST`, `GRAPH.CONFIG GET` / `SET` or
+    /// `GRAPH.UDF LOAD` / `LIST` / `DELETE` / `FLUSH`: checked and completed by
+    /// `prepare_admin`, sent on any route, its reply shaped.
     Admin(GraphAdminKind),
 }
 
@@ -80,6 +81,10 @@ mod tests {
             GraphAdminKind::List,
             GraphAdminKind::ConfigGet,
             GraphAdminKind::ConfigSet,
+            GraphAdminKind::UdfLoad,
+            GraphAdminKind::UdfList,
+            GraphAdminKind::UdfDelete,
+            GraphAdminKind::UdfFlush,
         ] {
             let call = TypedGraphCall::of(&typed_admin_command(kind)).unwrap();
             assert_eq!(call, TypedGraphCall::Admin(kind));
