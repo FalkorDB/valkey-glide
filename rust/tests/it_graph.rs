@@ -20,7 +20,8 @@ use glide::{
     GlideClusterClientConfiguration, GlideError, ProtocolVersion, ValkeyValue,
 };
 use glide::{
-    Edge, GraphCommands, GraphParam, GraphParams, GraphQueryOptions, GraphValue, Node, Path, params,
+    Edge, ExplainOptions, GraphCommands, GraphParam, GraphParams, GraphQueryOptions, GraphValue,
+    Node, Path, params,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -438,6 +439,204 @@ graph_test!(
     }
 );
 
+/// The number of keys named `key` (`EXISTS`).
+async fn exists<C: CustomCommand>(client: &C, key: &str) -> i64 {
+    match client.custom_command(&["EXISTS", key]).await.unwrap() {
+        ValkeyValue::Int(n) => n,
+        other => panic!("EXISTS replied {other:?}"),
+    }
+}
+
+/// The number of `:P` nodes in `graph`.
+async fn count_p<C: GraphCommands>(client: &C, graph: &str) -> i64 {
+    let res = client
+        .graph_ro_query(
+            graph,
+            "MATCH (p:P) RETURN count(p)",
+            GraphQueryOptions::default(),
+        )
+        .await
+        .unwrap();
+    res.rows().next().unwrap().get(0).unwrap()
+}
+
+/// Two node scans under a cartesian product, under a projection: siblings
+/// in the server's order. FalkorDB 6.4.1 plans it as
+///
+/// ```text
+/// Project
+///     Cartesian Product
+///         Node By Label Scan | (a:P)
+///         Node By Label Scan | (b:P)
+/// ```
+const TWO_SCANS: &str = "MATCH (a:P), (b:P) RETURN a.v, b.v";
+
+graph_test!(graph_explain_returns_the_plan, client, {
+    let graph = graph_name("explain");
+    two_nodes(&client, &graph).await;
+    let plan = client
+        .graph_explain(graph.as_str(), TWO_SCANS, ExplainOptions::default())
+        .await
+        .unwrap();
+    let ops: Vec<(&str, Option<&str>, usize)> = plan
+        .operations()
+        .map(|op| (op.name.as_str(), op.args.as_deref(), op.children.len()))
+        .collect();
+    assert_eq!(
+        ops,
+        [
+            ("Project", None, 1),
+            ("Cartesian Product", None, 2),
+            ("Node By Label Scan", Some("(a:P)"), 0),
+            ("Node By Label Scan", Some("(b:P)"), 0),
+        ]
+    );
+    assert_eq!(plan.root().name, "Project");
+    assert_eq!(plan.steps()[2], "        Node By Label Scan | (a:P)");
+    assert_eq!(plan.to_string(), plan.steps().join("\n"));
+    assert_eq!(
+        format!("{plan:?}"),
+        r#"Plan { steps: 4, root: Operation { name: "Project", args: None, children: 1 } }"#
+    );
+    // The same query gives an equal plan, another query a different one.
+    let again = client
+        .graph_explain(graph.as_str(), TWO_SCANS, ExplainOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(plan, again);
+    let other = client
+        .graph_explain(
+            graph.as_str(),
+            "MATCH (a:P) RETURN a",
+            ExplainOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(plan, other);
+    delete(&client, &graph).await;
+});
+
+graph_test!(graph_explain_of_a_write_runs_nothing, client, {
+    let graph = graph_name("explain-write");
+    two_nodes(&client, &graph).await;
+    let write = client
+        .graph_explain(
+            graph.as_str(),
+            "CREATE (:P {v: 3})",
+            ExplainOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(write.root().name, "Commit");
+    assert_eq!(count_p(&client, &graph).await, 2);
+    delete(&client, &graph).await;
+});
+
+/// FalkorDB 6.4.1 folds `WHERE $f` away when `f` is `true`; without the
+/// parameter a `Filter` stays. The missing `Filter` proves the parameter
+/// was sent.
+const FOLDED_FILTER: &str = "MATCH (p:P) WHERE $f RETURN p";
+
+graph_test!(graph_explain_takes_parameters, client, {
+    let graph = graph_name("explain-params");
+    two_nodes(&client, &graph).await;
+    let plan = client
+        .graph_explain(
+            graph.as_str(),
+            FOLDED_FILTER,
+            ExplainOptions::default().params(params! { "f" => true }),
+        )
+        .await
+        .unwrap();
+    let names: Vec<&str> = plan.operations().map(|op| op.name.as_str()).collect();
+    assert_eq!(names, ["Project", "Node By Label Scan"]);
+    delete(&client, &graph).await;
+});
+
+graph_test!(
+    graph_explain_of_a_missing_graph_is_the_servers_error,
+    client,
+    {
+        let graph = graph_name("explain-missing");
+        match client
+            .graph_explain(graph.as_str(), "RETURN 1", ExplainOptions::default())
+            .await
+        {
+            Err(GlideError::Request(msg)) => assert!(msg.contains("empty key"), "{msg}"),
+            other => panic!("expected the server's error, got {other:?}"),
+        }
+        assert_eq!(exists(&client, &graph).await, 0, "the graph isn't created");
+    }
+);
+
+graph_test!(graph_profile_returns_what_each_operation_did, client, {
+    let graph = graph_name("profile");
+    two_nodes(&client, &graph).await;
+    let profile = client
+        .graph_profile(graph.as_str(), TWO_SCANS, GraphQueryOptions::default())
+        .await
+        .unwrap();
+    let ops: Vec<(&str, Option<&str>, u64)> = profile
+        .operations()
+        .map(|op| (op.name.as_str(), op.args.as_deref(), op.records_produced))
+        .collect();
+    assert_eq!(
+        ops,
+        [
+            ("Project", None, 4),
+            ("Cartesian Product", None, 4),
+            ("Node By Label Scan", Some("(a:P)"), 2),
+            ("Node By Label Scan", Some("(b:P)"), 2),
+        ]
+    );
+    assert!(profile.steps()[0].starts_with("Project | Records produced: 4, Execution time: "));
+    // The times are the server's, a few microseconds to milliseconds each,
+    // and a scan takes some.
+    assert!(
+        profile
+            .operations()
+            .all(|op| op.execution_time < Duration::from_secs(5)),
+        "{profile:?}"
+    );
+    assert!(
+        profile
+            .operations()
+            .any(|op| op.execution_time > Duration::ZERO),
+        "{profile:?}"
+    );
+    // Equal to itself, unequal to another query's.
+    assert_eq!(profile, profile.clone());
+    let second = client
+        .graph_profile(
+            graph.as_str(),
+            "MATCH (a:P) RETURN a",
+            GraphQueryOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(profile, second);
+    delete(&client, &graph).await;
+});
+
+graph_test!(graph_profile_runs_a_write, client, {
+    let graph = graph_name("profile-write");
+    let profile = client
+        .graph_profile(
+            graph.as_str(),
+            "CREATE (:P {v: $v})",
+            GraphQueryOptions::default().params(params! { "v" => 1 }),
+        )
+        .await
+        .unwrap();
+    let create = &profile.root().children[0];
+    assert_eq!(
+        (create.name.as_str(), create.records_produced),
+        ("Create", 1)
+    );
+    assert_eq!(count_p(&client, &graph).await, 1, "the write ran");
+    delete(&client, &graph).await;
+});
+
 /// About 1.2 s on FalkorDB 6.4: longer than the 200 ms request timeout of
 /// the clients `timeout_test!` builds.
 const SLOW: &str = "UNWIND range(1, 60000000) AS x RETURN count(x)";
@@ -543,6 +742,30 @@ timeout_test!(
     }
 );
 
+timeout_test!(
+    a_profile_past_its_server_timeout_is_falkordbs_error,
+    client,
+    patient,
+    {
+        let graph = graph_name("profile-stopped");
+        // `SLOW` needs no graph, but the cleanup's delete needs one, and
+        // whether a profile that timed out created it isn't known.
+        two_nodes(&patient, &graph).await;
+        let res = client
+            .graph_profile(
+                &graph,
+                SLOW,
+                GraphQueryOptions::default().server_timeout(Duration::from_millis(20)),
+            )
+            .await;
+        match res {
+            Err(GlideError::Request(msg)) => assert!(msg.contains("timed out"), "{msg}"),
+            other => panic!("expected FalkorDB's timeout, got {other:?}"),
+        }
+        delete(&patient, &graph).await;
+    }
+);
+
 /// One blocking-method test per behaviour, on both blocking clients. Plain
 /// `#[test]`s: a blocking method panics inside a Tokio runtime.
 #[cfg(feature = "sync")]
@@ -613,4 +836,53 @@ blocking_test!(blocking_refusals_are_request_errors, client, {
         GraphQueryOptions::default().server_timeout(Duration::ZERO),
     );
     assert!(matches!(zero, Err(GlideError::Request(_))), "{zero:?}");
+});
+
+#[cfg(feature = "sync")]
+blocking_test!(blocking_explain_returns_the_plan, client, {
+    let graph = graph_name("sync-explain");
+    client
+        .graph_query(&graph, "CREATE (:P {v: 1})", GraphQueryOptions::default())
+        .expect("blocking query");
+    let plan = client
+        .graph_explain(
+            &graph,
+            FOLDED_FILTER,
+            ExplainOptions::default().params(params! { "f" => true }),
+        )
+        .expect("blocking explain");
+    // No `Filter`: the parameter was sent (`FOLDED_FILTER`).
+    let names: Vec<&str> = plan.operations().map(|op| op.name.as_str()).collect();
+    assert_eq!(names, ["Project", "Node By Label Scan"]);
+    client
+        .custom_command(&["GRAPH.DELETE", graph.as_str()])
+        .unwrap();
+});
+
+#[cfg(feature = "sync")]
+blocking_test!(blocking_profile_returns_what_each_operation_did, client, {
+    let graph = graph_name("sync-profile");
+    client
+        .graph_query(&graph, "CREATE (:P {v: 1})", GraphQueryOptions::default())
+        .expect("blocking query");
+    let profile = client
+        .graph_profile(
+            &graph,
+            "MATCH (p:P) WHERE p.v = $v RETURN p",
+            GraphQueryOptions::default()
+                .params(params! { "v" => 1 })
+                .server_timeout(Duration::from_secs(1)),
+        )
+        .expect("blocking profile");
+    let ops: Vec<(&str, u64)> = profile
+        .operations()
+        .map(|op| (op.name.as_str(), op.records_produced))
+        .collect();
+    assert_eq!(
+        ops,
+        [("Project", 1), ("Filter", 1), ("Node By Label Scan", 1)]
+    );
+    client
+        .custom_command(&["GRAPH.DELETE", graph.as_str()])
+        .unwrap();
 });

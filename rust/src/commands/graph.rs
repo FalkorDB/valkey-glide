@@ -122,6 +122,12 @@
 //!
 //! Graph queries can't be added to a pipeline yet; send raw `GRAPH.*`
 //! commands there.
+//!
+//! [`GraphCommands::graph_explain`] returns a query's [`Plan`] without
+//! running it, and [`GraphCommands::graph_profile`] runs the query and
+//! returns its [`Profile`]: the plan with the records each operation produced
+//! and the time it took. Both are trees of operations, as deep as the query
+//! is nested (up to FalkorDB's 10,000 levels), handled without recursion.
 
 use crate::ValkeyFuture;
 use crate::ValkeyResult;
@@ -134,10 +140,12 @@ use std::time::Duration;
 
 mod entities;
 mod params;
+mod plan;
 pub use entities::{Edge, EdgeId, Node, NodeId, Path, Properties};
 #[doc(hidden)]
 pub use params::check_param_name;
 pub use params::{GraphParam, GraphParams};
+pub use plan::{Operation, Plan, Profile, ProfiledOperation};
 
 /// Sends a typed graph request to glide-core's `Client::send_graph_command`
 /// and converts the decoded reply into this crate's types; no `Cmd` is built.
@@ -146,6 +154,12 @@ pub use params::{GraphParam, GraphParams};
 #[sealed::sealed(pub(crate))]
 pub trait GraphDispatch {
     fn glide_graph_command<'a>(&'a self, request: GraphRequest) -> ValkeyFuture<'a, GraphResult>;
+
+    /// Sends an explain to glide-core's `Client::send_graph_explain`.
+    fn glide_graph_explain<'a>(&'a self, request: GraphRequest) -> ValkeyFuture<'a, Plan>;
+
+    /// Sends a profile to glide-core's `Client::send_graph_profile`.
+    fn glide_graph_profile<'a>(&'a self, request: GraphRequest) -> ValkeyFuture<'a, Profile>;
 }
 
 /// A typed graph request: glide-core's `GraphQuery`, already checked (no NUL
@@ -196,8 +210,9 @@ impl GraphRequest {
     }
 }
 
-/// Options for [`GraphCommands::graph_query`] and
-/// [`GraphCommands::graph_ro_query`]. Start from
+/// Options for [`GraphCommands::graph_query`],
+/// [`GraphCommands::graph_ro_query`] and [`GraphCommands::graph_profile`].
+/// Start from
 /// `GraphQueryOptions::default()` and set options with its methods, so adding
 /// an option later doesn't break callers:
 ///
@@ -237,6 +252,52 @@ impl GraphQueryOptions {
     pub fn server_timeout(mut self, timeout: Duration) -> Self {
         self.server_timeout = Some(timeout);
         self
+    }
+}
+
+/// Options for [`GraphCommands::graph_explain`]: the query's parameters, as
+/// [`GraphQueryOptions::params`]. `GRAPH.EXPLAIN` takes no server timeout, so
+/// there is none to set:
+///
+/// ```
+/// use glide::{ExplainOptions, params};
+/// let options = ExplainOptions::default().params(params! { "id" => 7 });
+/// ```
+///
+/// ```compile_fail
+/// use std::time::Duration;
+/// let options = glide::ExplainOptions::default().server_timeout(Duration::from_secs(1));
+/// ```
+///
+/// A struct literal doesn't compile either:
+///
+/// ```compile_fail
+/// let options = glide::ExplainOptions {};
+/// ```
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct ExplainOptions {
+    params: GraphParams,
+}
+
+impl ExplainOptions {
+    /// The query's parameters, referred to as `$name` in the query. They
+    /// replace any set before.
+    pub fn params(mut self, params: GraphParams) -> Self {
+        self.params = params;
+        self
+    }
+}
+
+impl ExplainOptions {
+    /// The query options to send: these parameters, no server timeout.
+    fn into_query_options(self) -> GraphQueryOptions {
+        // Destructured so that a new option fails to compile until it is sent.
+        let ExplainOptions { params } = self;
+        GraphQueryOptions {
+            params,
+            server_timeout: None,
+        }
     }
 }
 
@@ -283,6 +344,60 @@ pub trait GraphCommands: GraphDispatch + Sync {
         )?)
         .await
     }
+
+    /// Returns the plan FalkorDB would run for `query` on `graph`
+    /// (`GRAPH.EXPLAIN`), without running it, from the primary that owns the
+    /// graph's key (FalkorDB flags the command as a write, so a replica
+    /// refuses it). It takes the query's parameters, and no server timeout.
+    ///
+    /// Nothing runs on the server whatever the outcome, so sending it again
+    /// is safe once the cause is fixed. Fails with a [`GlideError::Request`]:
+    /// before anything is sent for a parameter or a NUL byte refused as by
+    /// [`Self::graph_query`]; with FalkorDB's error for a query it can't plan
+    /// or a graph that doesn't exist ("Invalid graph operation on empty
+    /// key"), which it doesn't create; for a reply this client can't read,
+    /// saying the server ran nothing and naming the line by position, never
+    /// its text. It can also fail as any command does, with a
+    /// [`GlideError::Timeout`], a [`GlideError::Connection`] or a
+    /// [`GlideError::Closing`]; the query still didn't run.
+    async fn graph_explain<K: ToSingleValkeyArg + Send>(
+        &self,
+        graph: K,
+        query: &str,
+        options: ExplainOptions,
+    ) -> ValkeyResult<Plan> {
+        self.glide_graph_explain(GraphRequest::new(
+            GraphQueryKind::Explain,
+            graph,
+            query,
+            options.into_query_options(),
+        )?)
+        .await
+    }
+
+    /// Runs `query` on `graph` (`GRAPH.PROFILE`), writes included, on the
+    /// primary that owns the graph's key, and returns its plan with the
+    /// records each operation produced and the time it took. The query's
+    /// result and statistics are not returned. Like [`Self::graph_query`], it
+    /// creates a graph that doesn't exist and takes a server timeout.
+    ///
+    /// Fails as [`Self::graph_query`] does. A reply this client can't read
+    /// fails with a [`GlideError::Request`] that names the line by position,
+    /// after the query ran: a write is not undone.
+    async fn graph_profile<K: ToSingleValkeyArg + Send>(
+        &self,
+        graph: K,
+        query: &str,
+        options: GraphQueryOptions,
+    ) -> ValkeyResult<Profile> {
+        self.glide_graph_profile(GraphRequest::new(
+            GraphQueryKind::Profile,
+            graph,
+            query,
+            options,
+        )?)
+        .await
+    }
 }
 
 impl<T: GraphDispatch + Sync + ?Sized> GraphCommands for T {}
@@ -294,6 +409,10 @@ impl<T: GraphDispatch + Sync + ?Sized> GraphCommands for T {}
 #[sealed::sealed(pub(crate))]
 pub trait GraphDispatchSync {
     fn glide_graph_command(&self, request: GraphRequest) -> ValkeyResult<GraphResult>;
+
+    fn glide_graph_explain(&self, request: GraphRequest) -> ValkeyResult<Plan>;
+
+    fn glide_graph_profile(&self, request: GraphRequest) -> ValkeyResult<Profile>;
 }
 
 /// FalkorDB graph commands on the blocking clients: [`GraphCommands`]
@@ -325,6 +444,36 @@ pub trait GraphCommandsSync: GraphDispatchSync {
     ) -> ValkeyResult<GraphResult> {
         self.glide_graph_command(GraphRequest::new(
             GraphQueryKind::RoQuery,
+            graph,
+            query,
+            options,
+        )?)
+    }
+
+    /// Blocking [`GraphCommands::graph_explain`].
+    fn graph_explain<K: ToSingleValkeyArg>(
+        &self,
+        graph: K,
+        query: &str,
+        options: ExplainOptions,
+    ) -> ValkeyResult<Plan> {
+        self.glide_graph_explain(GraphRequest::new(
+            GraphQueryKind::Explain,
+            graph,
+            query,
+            options.into_query_options(),
+        )?)
+    }
+
+    /// Blocking [`GraphCommands::graph_profile`].
+    fn graph_profile<K: ToSingleValkeyArg>(
+        &self,
+        graph: K,
+        query: &str,
+        options: GraphQueryOptions,
+    ) -> ValkeyResult<Profile> {
+        self.glide_graph_profile(GraphRequest::new(
+            GraphQueryKind::Profile,
             graph,
             query,
             options,
@@ -855,6 +1004,63 @@ mod tests {
         );
     }
 
+    /// An explain's parameter core refuses (a repeated map key) fails before
+    /// anything is sent, naming its position, never its value.
+    #[test]
+    fn graph_explain_refuses_a_parameter_before_sending() {
+        let options = ExplainOptions::default().params(crate::params! {
+            "ok" => 1,
+            "m" => GraphParam::Map(vec![
+                ("k".to_string(), GraphParam::from("secret-value")),
+                ("k".to_string(), GraphParam::from(2)),
+            ]),
+        });
+        match GraphRequest::new(
+            GraphQueryKind::Explain,
+            "g",
+            "RETURN $m",
+            options.into_query_options(),
+        ) {
+            Err(GlideError::Request(m)) => {
+                assert!(m.contains("parameter 2"), "{m}");
+                assert!(!m.contains("secret-value"), "{m}");
+            }
+            Err(other) => panic!("expected a request error, got {other:?}"),
+            Ok(_) => panic!("a repeated map key was accepted"),
+        }
+    }
+
+    /// A profile's zero server timeout fails before anything is sent.
+    #[test]
+    fn graph_profile_refuses_a_zero_server_timeout() {
+        let options = GraphQueryOptions::default().server_timeout(Duration::ZERO);
+        match GraphRequest::new(GraphQueryKind::Profile, "g", "RETURN 1", options) {
+            Err(GlideError::Request(m)) => assert!(m.contains("server timeout"), "{m}"),
+            Err(other) => panic!("expected a request error, got {other:?}"),
+            Ok(_) => panic!("a zero server timeout was accepted"),
+        }
+    }
+
+    /// An explain's parameters reach core's explain query, without a server
+    /// timeout, which core would refuse for an explain.
+    #[test]
+    fn explain_options_carry_the_parameters_only() {
+        let options = ExplainOptions::default()
+            .params(crate::params! { "a" => 1 })
+            .params(crate::params! { "b" => 2 });
+        let query = GraphRequest::new(
+            GraphQueryKind::Explain,
+            "g",
+            "RETURN $b",
+            options.into_query_options(),
+        )
+        .unwrap()
+        .into_query();
+        assert_eq!(query.kind(), GraphQueryKind::Explain);
+        assert_eq!(format!("{:?}", query.params()), r#"{"b": ?}"#);
+        assert_eq!(query.server_timeout(), None);
+    }
+
     /// The options reach core's query: parameters, and the server timeout
     /// rounded up to whole milliseconds.
     #[test]
@@ -1212,8 +1418,9 @@ mod tests {
         // crate, so `include_str!` would break building the published crate's
         // tests. They are always there in the repository, which `tests/` (not
         // packaged) marks; only an unpacked crate skips.
-        // Every `*.json` file in the folder, so a fixture file added later
-        // reaches this conversion too.
+        // Every query fixture file (`query_*.json`) in the folder, so one
+        // added later reaches this conversion too; `plans.json` holds plans,
+        // in another format.
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let dir = manifest.join("../glide-core/tests/graph_fixtures");
         let entries = match std::fs::read_dir(&dir) {
@@ -1226,7 +1433,10 @@ mod tests {
         };
         let mut paths: Vec<_> = entries
             .map(|entry| entry.unwrap().path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .filter(|path| {
+                let name = path.file_name().unwrap().to_string_lossy();
+                name.starts_with("query_") && name.ends_with(".json")
+            })
             .collect();
         paths.sort();
         assert!(!paths.is_empty(), "no fixture files in {}", dir.display());

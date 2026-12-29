@@ -273,6 +273,26 @@ macro_rules! impl_sync_graph_dispatch {
                     request,
                 ))
             }
+
+            fn glide_graph_explain(
+                &self,
+                request: crate::commands::graph::GraphRequest,
+            ) -> ValkeyResult<crate::commands::graph::Plan> {
+                runtime().block_on(crate::commands::graph::GraphDispatch::glide_graph_explain(
+                    &self.inner,
+                    request,
+                ))
+            }
+
+            fn glide_graph_profile(
+                &self,
+                request: crate::commands::graph::GraphRequest,
+            ) -> ValkeyResult<crate::commands::graph::Profile> {
+                runtime().block_on(crate::commands::graph::GraphDispatch::glide_graph_profile(
+                    &self.inner,
+                    request,
+                ))
+            }
         }
     };
 }
