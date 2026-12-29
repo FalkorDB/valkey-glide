@@ -499,6 +499,8 @@ enum RequestType {
 
     //// FalkorDB graph commands (typed calls; glide-core builds and decodes them)
     // Only ever appended: never renumber or reuse a value.
+    // A Graph* request type exists only for a typed graph call: the Python binding
+    // accepts every request type whose name starts with "Graph" as one.
     GraphQuery                     = 2201;
     GraphRoQuery                   = 2202;
 }
