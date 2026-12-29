@@ -110,6 +110,7 @@ from .commands.server_modules.ft_options.ft_search_options import (
 )
 from .commands.server_modules.graph import (
     Edge,
+    GraphIndex,
     GraphResult,
     GraphStatistics,
     Node,
@@ -369,6 +370,7 @@ __all__ = [
     "Node",
     "Path",
     "GraphStatistics",
+    "GraphIndex",
     # Json
     "json_batch",
     "JsonGetOptions",

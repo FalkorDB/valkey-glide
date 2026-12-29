@@ -100,6 +100,7 @@ from glide_shared import (
     GlideClusterClientConfiguration,
     GlideCredentialProvider,
     GlideError,
+    GraphIndex,
     GraphResult,
     GraphStatistics,
     HashFieldConditionalChange,
@@ -447,6 +448,7 @@ __all__ = [
     "Node",
     "Path",
     "GraphStatistics",
+    "GraphIndex",
     # Json
     "glide_json",
     "json_batch",

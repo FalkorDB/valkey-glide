@@ -146,6 +146,17 @@ excluded_shared_symbols = [
     "RequestType",  # Assignment
     # python/glide-shared/glide_shared/logger.py
     "Level",  # ClassDef
+    # python/glide-shared/glide_shared/commands/server_modules/graph.py: index
+    # types and builders, re-exported through the `glide_graph` modules, not
+    # at the package root (generic names)
+    "Entity",  # ClassDef
+    "RangeIndex",  # ClassDef
+    "UnsupportedIndex",  # ClassDef
+    "IndexState",  # ClassDef
+    "IndexStatus",  # ClassDef
+    "TIndex",  # Assignment
+    "node",  # FunctionDef
+    "edge",  # FunctionDef
 ]
 
 allowed_missing_re_exports_in_async = [

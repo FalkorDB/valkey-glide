@@ -9,6 +9,7 @@ the ones `utils/start-falkordb-docker.sh` starts do:
         --cluster-endpoints=$GRAPH_CLUSTER_ENDPOINTS
 """
 
+import asyncio
 import os
 
 import pytest
@@ -31,6 +32,20 @@ async def require_graph_module(client: TGlideClient) -> None:
         "GRAPH_STANDALONE_ENDPOINTS"
     ), "the FalkorDB servers don't load the graph module"
     pytest.skip("the server doesn't load the FalkorDB graph module")
+
+
+async def settled_indices(client: TGlideClient, graph: str) -> list:
+    """The index listing once no index is under construction: FalkorDB builds
+    an index after the create returns, even on an empty graph. Gives up after
+    about 2 s."""
+    for _ in range(100):
+        listed = await glide_graph.list_indices(client, graph)
+        if all(
+            i.status.state != glide_graph.IndexState.UNDER_CONSTRUCTION for i in listed
+        ):
+            return listed
+        await asyncio.sleep(0.02)
+    raise AssertionError("indexes still building after 2 s")
 
 
 # Quotes, a backslash, a NUL and Cypher-looking text: sent as data, not query text.
@@ -320,3 +335,88 @@ class TestGraph:
             assert not isinstance(info.value, TimeoutError)
         finally:
             await client.close()
+
+    # ---- Range indexes -------------------------------------------------------
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_graph_create_index_then_list_shows_it(
+        self, glide_client: TGlideClient
+    ):
+        await require_graph_module(glide_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        # Names that need quoting, and a property after another.
+        on_node = glide_graph.RangeIndex(glide_graph.node("My Label"), ["名前", "age"])
+        on_edge = glide_graph.RangeIndex(glide_graph.edge("KNOWS"), ["since"])
+        assert await glide_graph.create_index(glide_client, graph, on_node) == "OK"
+        assert await glide_graph.create_index(glide_client, graph, on_edge) == "OK"
+        listed = await settled_indices(glide_client, graph)
+        # Built once FalkorDB finishes, which can be after the create returns.
+        operational = glide_graph.IndexStatus(
+            glide_graph.IndexState.OPERATIONAL, None, None
+        )
+        assert [(i.index, i.status) for i in listed] == [
+            (on_node, operational),
+            (on_edge, operational),
+        ]
+        assert isinstance(listed[0].info, dict)
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    async def test_graph_drop_index_removes_it(self, glide_client: TGlideClient):
+        await require_graph_module(glide_client)
+        graph = f"py-graph-{get_random_string(8)}".encode()
+        index = glide_graph.RangeIndex(glide_graph.node("P"), ["a"])
+        await glide_graph.create_index(glide_client, graph, index)
+        assert await glide_graph.drop_index(glide_client, graph, index) == "OK"
+        assert await glide_graph.list_indices(glide_client, graph) == []
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    async def test_graph_a_listed_index_drops_as_is(self, glide_client: TGlideClient):
+        await require_graph_module(glide_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        # Two creates; the listing holds both properties in one index.
+        for key in ("a", "b"):
+            await glide_graph.create_index(
+                glide_client,
+                graph,
+                glide_graph.RangeIndex(glide_graph.node("P"), [key]),
+            )
+        (listed,) = await glide_graph.list_indices(glide_client, graph)
+        assert listed.index == glide_graph.RangeIndex(glide_graph.node("P"), ["a", "b"])
+        await glide_graph.drop_index(glide_client, graph, listed)
+        assert await glide_graph.list_indices(glide_client, graph) == []
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    async def test_graph_a_duplicate_index_create_is_falkordbs_error(
+        self, glide_client: TGlideClient
+    ):
+        await require_graph_module(glide_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        index = glide_graph.RangeIndex(glide_graph.node("P"), ["a"])
+        await glide_graph.create_index(glide_client, graph, index)
+        with pytest.raises(RequestError, match="already indexed"):
+            await glide_graph.create_index(glide_client, graph, index)
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_graph_a_listed_fulltext_index_is_refused_before_sending(
+        self, glide_client: TGlideClient
+    ):
+        await require_graph_module(glide_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        await glide_graph.query(
+            glide_client, graph, "CREATE FULLTEXT INDEX FOR (d:Doc) ON (d.text)"
+        )
+        listed = await glide_graph.list_indices(glide_client, graph)
+        assert [i.index for i in listed] == [
+            glide_graph.UnsupportedIndex("FULLTEXT", "NODE", "Doc", ["text"])
+        ]
+        with pytest.raises(
+            RequestError, match="indexes of kind FULLTEXT can't be created or dropped"
+        ) as info:
+            await glide_graph.drop_index(glide_client, graph, listed[0])
+        assert "Doc" not in str(info.value)
+        assert await glide_graph.list_indices(glide_client, graph) == listed
