@@ -46,6 +46,12 @@
 //! | 8 | node | array `[id, labels, properties]` |
 //! | 9 | path | array `[nodes, edges]` |
 //! | 10 | map | map of bulk-string keys (valid UTF-8, unique) to cells, in the server's key order |
+//! | 11 | point | array `[latitude, longitude]` of two doubles, in degrees |
+//! | 12 | vector_f32 | array of doubles, each a 32-bit float widened exactly; may be infinite or NaN (see below) |
+//! | 13 | datetime | integer: seconds since the Unix epoch, UTC |
+//! | 14 | date | integer: seconds since the Unix epoch at midnight UTC, not days; see below |
+//! | 15 | time | integer: seconds since midnight, 0 to 86399 |
+//! | 16 | duration | integer: signed seconds |
 //!
 //! In a node, an edge and a path:
 //!
@@ -60,8 +66,28 @@
 //!   (tag 7), one fewer than the nodes. Edge `i` joins nodes `i` and `i + 1`,
 //!   in either direction.
 //!
-//! Tags 11–16 are reserved for the types later versions add (point, vector,
-//! temporal values); a binding fails a reply with a tag it doesn't know.
+//! Points, vectors and temporal values:
+//!
+//! - A point's latitude is in -90 to 90 and its longitude in -180 to 180,
+//!   both finite. The server stores each as a 32-bit float and sends 15
+//!   significant digits of it, which core passes on as it reads them.
+//! - A point's coordinates are the `f32` values the server stores, widened
+//!   exactly: core narrows the 15 digits it reads and widens them back.
+//! - A vector's elements narrow back to `f32` exactly. They are sent as an
+//!   array of doubles on purpose: every binding already converts that, with
+//!   no new type at the boundary. It costs about 56 bytes per element in core's
+//!   `Value` against 4 packed, about 224 KiB for a 4096-dimension vector;
+//!   switching to packed `f32` bytes would change tag 12's payload, so it
+//!   would need a new format version.
+//! - Temporal values are whole seconds: the server drops fractions. A datetime
+//!   is a UTC instant (FalkorDB's `localdatetime` arrives as UTC). A duration's
+//!   months and years were counted from 1970-01-01 when it was built, so one
+//!   month arrives as 31 days and can't be told apart from `P31D`; a binding
+//!   that splits it into years, months and days does so from 1970-01-01, as
+//!   falkordb-py does. A date can lie past year 9999: the server accepts
+//!   `date('99999-01-01')`. A date plus a duration of less than a day comes
+//!   back off midnight (`date('2020-01-02') + duration({seconds: 1})` is
+//!   1577923201), which a binding reads as the day it falls on.
 //!
 //! A binding checks the format version and fails an unknown tag; it relies
 //! on everything else this section guarantees (the layout, each payload's
@@ -139,6 +165,133 @@ pub enum GraphValue {
     Edge(GraphEdge),
     /// A path: nodes joined by edges.
     Path(GraphPath),
+    /// A geographic point.
+    Point(GraphPoint),
+    /// A vector of 32-bit floats, as `vecf32` builds; elements can be
+    /// infinite or NaN.
+    VectorF32(Vec<f32>),
+    /// A point in time, UTC, in whole seconds.
+    DateTime(GraphDateTime),
+    /// A calendar date.
+    Date(GraphDate),
+    /// A time of day, in whole seconds.
+    Time(GraphTime),
+    /// A signed duration, in whole seconds.
+    Duration(GraphDuration),
+}
+
+/// A geographic point: latitude and longitude in degrees, both finite and in
+/// range, as the decoder checks. The server stores each as a 32-bit float and
+/// sends 15 significant digits of it; the decoder narrows those back to the
+/// stored `f32`, so `point({latitude: 32.0705, …})` reads as
+/// `32.0705f32 as f64` (32.070499420166016). Only the decoder builds one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GraphPoint {
+    latitude: f64,
+    longitude: f64,
+}
+
+impl GraphPoint {
+    /// A point, if `latitude` is in -90 to 90 and `longitude` in -180 to 180
+    /// (neither NaN), the server's own bounds.
+    pub(crate) fn new(latitude: f64, longitude: f64) -> Option<Self> {
+        ((-90.0..=90.0).contains(&latitude) && (-180.0..=180.0).contains(&longitude)).then_some(
+            GraphPoint {
+                latitude,
+                longitude,
+            },
+        )
+    }
+    /// The latitude, in degrees, from -90 to 90.
+    pub fn latitude(&self) -> f64 {
+        self.latitude
+    }
+    /// The longitude, in degrees, from -180 to 180.
+    pub fn longitude(&self) -> f64 {
+        self.longitude
+    }
+}
+
+/// A point in time, UTC: seconds since the Unix epoch, negative before 1970.
+/// FalkorDB's `localdatetime` arrives as this, read as UTC. Only the decoder
+/// builds one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct GraphDateTime(i64);
+
+impl GraphDateTime {
+    pub(crate) fn from_unix_seconds(seconds: i64) -> Self {
+        GraphDateTime(seconds)
+    }
+    /// Seconds since 1970-01-01T00:00:00 UTC.
+    pub fn unix_seconds(&self) -> i64 {
+        self.0
+    }
+}
+
+/// Seconds in a day.
+const DAY: i64 = 86_400;
+
+/// A date: the server sends the Unix seconds of its midnight UTC, not days,
+/// so `date('2020-01-02')` arrives as 1577923200. A date isn't always a
+/// midnight: FalkorDB 6.4.1 sends a date plus or minus a duration of less
+/// than a day off midnight, `date('2020-01-02') + duration({seconds: 1})` as
+/// 1577923201, and core keeps it as sent. `Eq`, `Hash` and `Ord` compare those
+/// seconds, so two values of the same calendar day can differ; compare
+/// [`Self::days_since_epoch`] for calendar equality. Only the decoder builds
+/// one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct GraphDate(i64);
+
+impl GraphDate {
+    pub(crate) fn from_unix_seconds(seconds: i64) -> Self {
+        GraphDate(seconds)
+    }
+    /// The Unix seconds the server sent: the date's midnight UTC, except
+    /// as the type's docs say.
+    pub fn unix_seconds(&self) -> i64 {
+        self.0
+    }
+    /// Days since 1970-01-01, negative before it: 18263 for 2020-01-02. A
+    /// value that isn't a midnight counts as the day it falls on.
+    pub fn days_since_epoch(&self) -> i64 {
+        self.0.div_euclid(DAY)
+    }
+}
+
+/// A time of day: seconds since midnight, 0 to 86399. FalkorDB's `localtime`
+/// arrives as this. Only the decoder builds one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct GraphTime(u32);
+
+impl GraphTime {
+    /// A time, if `seconds` is in 0 to 86399.
+    pub(crate) fn from_seconds_since_midnight(seconds: i64) -> Option<Self> {
+        u32::try_from(seconds)
+            .ok()
+            .filter(|&s| i64::from(s) < DAY)
+            .map(GraphTime)
+    }
+    /// Seconds since midnight, 0 to 86399.
+    pub fn seconds_since_midnight(&self) -> u32 {
+        self.0
+    }
+}
+
+/// A signed duration in seconds, exact as the server sent it. The server
+/// counts a duration's months and years from 1970-01-01 when it builds it, so
+/// `duration({months: 1})` arrives as 2678400 (31 days), the same as
+/// `duration('P31D')`. Only the decoder builds one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct GraphDuration(i64);
+
+impl GraphDuration {
+    pub(crate) fn from_seconds(seconds: i64) -> Self {
+        GraphDuration(seconds)
+    }
+    /// The duration in seconds, negative for a negative duration.
+    pub fn total_seconds(&self) -> i64 {
+        self.0
+    }
 }
 
 /// A graph string: UTF-8, checked once when it is built, over the [`Bytes`]
@@ -614,6 +767,18 @@ impl GraphValue {
             GraphValue::Node(node) => (tag::NODE, node.into_value()),
             GraphValue::Edge(edge) => (tag::EDGE, edge.into_value()),
             GraphValue::Path(path) => (tag::PATH, path.into_value()),
+            GraphValue::Point(p) => (
+                tag::POINT,
+                Value::Array(vec![Value::Double(p.latitude), Value::Double(p.longitude)]),
+            ),
+            GraphValue::VectorF32(v) => (
+                tag::VECTOR_F32,
+                Value::Array(v.into_iter().map(|x| Value::Double(x.into())).collect()),
+            ),
+            GraphValue::DateTime(t) => (tag::DATETIME, Value::Int(t.unix_seconds())),
+            GraphValue::Date(d) => (tag::DATE, Value::Int(d.unix_seconds())),
+            GraphValue::Time(t) => (tag::TIME, Value::Int(t.seconds_since_midnight().into())),
+            GraphValue::Duration(d) => (tag::DURATION, Value::Int(d.total_seconds())),
             GraphValue::List(_) | GraphValue::Map(_) => {
                 unreachable!("into_value builds lists and maps")
             }
@@ -1004,5 +1169,134 @@ mod tests {
             panic!("statistics are a map");
         };
         assert!(map.contains(&(bulk("nodes_created"), Value::Int(i64::MAX))));
+    }
+
+    fn pair(tag: i64, payload: Value) -> Value {
+        Value::Array(vec![Value::Int(tag), payload])
+    }
+
+    #[rstest::rstest]
+    #[case::point(
+        GraphValue::Point(GraphPoint::new(f64::from(32.0705f32), -180.0).unwrap()),
+        pair(11, Value::Array(vec![Value::Double(f64::from(32.0705f32)), Value::Double(-180.0)]))
+    )]
+    // Widened exactly: 0.1f32 is 0.10000000149011612.
+    #[case::vector(
+        GraphValue::VectorF32(vec![0.1, f32::NEG_INFINITY, f32::MAX]),
+        pair(12, Value::Array(vec![
+            Value::Double(0.10000000149011612),
+            Value::Double(f64::NEG_INFINITY),
+            Value::Double(3.4028234663852886e38),
+        ]))
+    )]
+    #[case::empty_vector(GraphValue::VectorF32(vec![]), pair(12, Value::Array(vec![])))]
+    #[case::datetime_min(
+        GraphValue::DateTime(GraphDateTime::from_unix_seconds(i64::MIN)),
+        pair(13, Value::Int(i64::MIN))
+    )]
+    #[case::datetime_max(
+        GraphValue::DateTime(GraphDateTime::from_unix_seconds(i64::MAX)),
+        pair(13, Value::Int(i64::MAX))
+    )]
+    #[case::date_min(
+        GraphValue::Date(GraphDate::from_unix_seconds(i64::MIN)),
+        pair(14, Value::Int(i64::MIN))
+    )]
+    #[case::date_max(
+        GraphValue::Date(GraphDate::from_unix_seconds(i64::MAX)),
+        pair(14, Value::Int(i64::MAX))
+    )]
+    #[case::time_last_second(
+        GraphValue::Time(GraphTime::from_seconds_since_midnight(86399).unwrap()),
+        pair(15, Value::Int(86399))
+    )]
+    #[case::duration_min(
+        GraphValue::Duration(GraphDuration::from_seconds(i64::MIN)),
+        pair(16, Value::Int(i64::MIN))
+    )]
+    #[case::duration_max(
+        GraphValue::Duration(GraphDuration::from_seconds(i64::MAX)),
+        pair(16, Value::Int(i64::MAX))
+    )]
+    fn tagged_form_of_a_new_value(#[case] value: GraphValue, #[case] want: Value) {
+        assert_eq!(value.into_value(), want);
+    }
+
+    /// The single double of a one-element vector's tagged form.
+    fn tagged_element(x: f32) -> f64 {
+        let Value::Array(pair) = GraphValue::VectorF32(vec![x]).into_value() else {
+            panic!("a pair");
+        };
+        match &pair[..] {
+            [Value::Int(12), Value::Array(items)] => match items[..] {
+                [Value::Double(d)] => d,
+                _ => panic!("one double"),
+            },
+            _ => panic!("a vector cell"),
+        }
+    }
+
+    #[test]
+    fn a_nan_vector_element_stays_nan_in_the_tagged_form() {
+        // NaN != NaN, so the case table above can't compare it.
+        assert!(tagged_element(f32::NAN).is_nan());
+    }
+
+    #[test]
+    fn a_negative_zero_vector_element_keeps_its_sign_in_the_tagged_form() {
+        // -0.0 == 0.0, so the case table above can't tell them apart.
+        let d = tagged_element(-0.0);
+        assert!(d == 0.0 && d.is_sign_negative());
+    }
+
+    #[rstest::rstest]
+    #[case::south_west(-90.0, -180.0, true)]
+    #[case::north_east(90.0, 180.0, true)]
+    #[case::latitude_north(90.000001, 0.0, false)]
+    #[case::latitude_south(-90.000001, 0.0, false)]
+    #[case::longitude_east(0.0, 180.000001, false)]
+    #[case::longitude_west(0.0, -180.000001, false)]
+    #[case::latitude_nan(f64::NAN, 0.0, false)]
+    #[case::longitude_nan(0.0, f64::NAN, false)]
+    #[case::infinite(f64::INFINITY, 0.0, false)]
+    fn a_point_holds_only_coordinates_in_the_servers_bounds(
+        #[case] latitude: f64,
+        #[case] longitude: f64,
+        #[case] valid: bool,
+    ) {
+        assert_eq!(GraphPoint::new(latitude, longitude).is_some(), valid);
+    }
+
+    #[rstest::rstest]
+    #[case::midnight(0, true)]
+    #[case::last_second(86399, true)]
+    #[case::negative(-1, false)]
+    #[case::a_day(86400, false)]
+    #[case::past_u32(i64::from(u32::MAX) + 1, false)]
+    #[case::u32_max(i64::from(u32::MAX), false)]
+    #[case::i64_min(i64::MIN, false)]
+    #[case::i64_max(i64::MAX, false)]
+    fn a_time_holds_only_seconds_within_a_day(#[case] seconds: i64, #[case] valid: bool) {
+        let time = GraphTime::from_seconds_since_midnight(seconds);
+        assert_eq!(time.is_some(), valid);
+        if let Some(t) = time {
+            assert_eq!(i64::from(t.seconds_since_midnight()), seconds);
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::epoch(0, 0)]
+    #[case::end_of_first_day(86399, 0)]
+    #[case::day_before(-86400, -1)]
+    #[case::second_before(-1, -1)]
+    #[case::off_midnight(1577923201, 18263)]
+    #[case::i64_min(i64::MIN, -106751991167301)]
+    #[case::i64_max(i64::MAX, 106751991167300)]
+    fn a_date_counts_the_day_its_seconds_fall_on(#[case] seconds: i64, #[case] days: i64) {
+        let date = GraphDate::from_unix_seconds(seconds);
+        assert_eq!(
+            (date.unix_seconds(), date.days_since_epoch()),
+            (seconds, days)
+        );
     }
 }

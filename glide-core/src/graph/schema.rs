@@ -26,10 +26,11 @@
 //! still replace each other's entry until the replica catches up, which costs
 //! a reply with names, never a wrong name. A reply offers its names once its
 //! rows are decoded, also when a row fails only because this client can't
-//! decode it (a point, say), so the cache doesn't keep a stale entry. Another
-//! query may replace the entry while a large reply decodes; the offer then
-//! finds a hash other than the one its query sent and changes nothing. The
-//! FalkorDB Rust client (falkordb-rs) caches names by the same rules.
+//! decode it (an unknown tag, say), so the cache doesn't keep a stale entry.
+//! Another query may replace the entry while a large reply decodes; the
+//! offer then finds a hash other than the one its query sent and changes
+//! nothing. The FalkorDB Rust client (falkordb-rs) caches names by the same
+//! rules.
 //!
 //! An entry holds every name of its graph, so the cache's size follows the
 //! graphs' schemas: 256 graphs of a few hundred names each take well under

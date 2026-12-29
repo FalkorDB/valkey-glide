@@ -1,0 +1,93 @@
+{
+  "about": "Shared graph reply fixtures (R3: points, vectors and temporal values). See README.md in this directory for the format. Regenerate 'tagged' with GRAPH_FIXTURES_BLESS=1 cargo test --features proto --test test_graph_query fixtures.",
+  "cases": [
+    {
+      "command": "GRAPH.RO_QUERY",
+      "expected": {"columns":["p","bounds"],"rows":[[{"point":{"latitude":32.070499420166016,"longitude":34.78179931640625}},{"point":{"latitude":-90.0,"longitude":180.0}}]]},
+      "name": "points",
+      "query": "RETURN point({latitude: 32.0705, longitude: 34.7818}) AS p, point({latitude: -90, longitude: 180}) AS bounds",
+      "server_reply": {"array":[{"array":[{"array":[{"int":1},{"bulk":"p"}]},{"array":[{"int":1},{"bulk":"bounds"}]}]},{"array":[{"array":[{"array":[{"int":11},{"array":[{"bulk":"32.070499420166"},{"bulk":"34.7817993164062"}]}]},{"array":[{"int":11},{"array":[{"bulk":"-90"},{"bulk":"180"}]}]}]}]},{"array":[{"bulk":"Cached execution: 0"},{"bulk":"Query internal execution time: 0.020783 milliseconds"},{"bulk":"Graph version: 0"}]}]},
+      "tagged": {"array":[{"int":1},{"array":[{"bulk":"p"},{"bulk":"bounds"}]},{"array":[{"array":[{"array":[{"int":11},{"array":[{"double":32.070499420166016},{"double":34.78179931640625}]}]},{"array":[{"int":11},{"array":[{"double":-90.0},{"double":180.0}]}]}]}]},{"map":[[{"bulk":"labels_added"},{"int":0}],[{"bulk":"labels_removed"},{"int":0}],[{"bulk":"nodes_created"},{"int":0}],[{"bulk":"nodes_deleted"},{"int":0}],[{"bulk":"properties_set"},{"int":0}],[{"bulk":"properties_removed"},{"int":0}],[{"bulk":"relationships_created"},{"int":0}],[{"bulk":"relationships_deleted"},{"int":0}],[{"bulk":"indices_created"},{"int":0}],[{"bulk":"indices_deleted"},{"int":0}],[{"bulk":"cached_execution"},{"bool":false}],[{"bulk":"internal_execution_time"},{"double":0.020783}],[{"bulk":"lines"},{"array":[{"bulk":"Cached execution: 0"},{"bulk":"Query internal execution time: 0.020783 milliseconds"},{"bulk":"Graph version: 0"}]}]]}]}
+    },
+    {
+      "command": "GRAPH.RO_QUERY",
+      "expected": {"columns":["v","empty","edge"],"rows":[[{"vector_f32":[0.10000000149011612,1.5,-0.0]},{"vector_f32":[]},{"vector_f32":[{"double":"nan"},{"double":"inf"},{"double":"-inf"},1.401298464324817e-45,3.4028234663852886e+38]}]]},
+      "name": "vectors",
+      "query": "RETURN vecf32([0.1, 1.5, -0.0]) AS v, vecf32([]) AS empty, vecf32([0.0/0.0, 1.0/0.0, -1.0/0.0, 1.0e-45, 3.4028234663852886e38]) AS edge",
+      "server_reply": {"array":[{"array":[{"array":[{"int":1},{"bulk":"v"}]},{"array":[{"int":1},{"bulk":"empty"}]},{"array":[{"int":1},{"bulk":"edge"}]}]},{"array":[{"array":[{"array":[{"int":12},{"array":[{"bulk":"0.10000000149011612"},{"bulk":"1.5"},{"bulk":"-0"}]}]},{"array":[{"int":12},{"array":[]}]},{"array":[{"int":12},{"array":[{"bulk":"nan"},{"bulk":"inf"},{"bulk":"-inf"},{"bulk":"1.401298464324817e-45"},{"bulk":"3.4028234663852886e+38"}]}]}]}]},{"array":[{"bulk":"Cached execution: 0"},{"bulk":"Query internal execution time: 0.027023 milliseconds"},{"bulk":"Graph version: 0"}]}]},
+      "server_reply_resp3": {"array":[{"array":[{"array":[{"int":1},{"bulk":"v"}]},{"array":[{"int":1},{"bulk":"empty"}]},{"array":[{"int":1},{"bulk":"edge"}]}]},{"array":[{"array":[{"array":[{"int":12},{"array":[{"double":0.10000000149011612},{"double":1.5},{"double":-0.0}]}]},{"array":[{"int":12},{"array":[]}]},{"array":[{"int":12},{"array":[{"double":"nan"},{"double":"inf"},{"double":"-inf"},{"double":1.401298464324817e-45},{"double":3.4028234663852886e+38}]}]}]}]},{"array":[{"bulk":"Cached execution: 0"},{"bulk":"Query internal execution time: 0.027023 milliseconds"},{"bulk":"Graph version: 0"}]}]},
+      "tagged": {"array":[{"int":1},{"array":[{"bulk":"v"},{"bulk":"empty"},{"bulk":"edge"}]},{"array":[{"array":[{"array":[{"int":12},{"array":[{"double":0.10000000149011612},{"double":1.5},{"double":-0.0}]}]},{"array":[{"int":12},{"array":[]}]},{"array":[{"int":12},{"array":[{"double":"nan"},{"double":"inf"},{"double":"-inf"},{"double":1.401298464324817e-45},{"double":3.4028234663852886e+38}]}]}]}]},{"map":[[{"bulk":"labels_added"},{"int":0}],[{"bulk":"labels_removed"},{"int":0}],[{"bulk":"nodes_created"},{"int":0}],[{"bulk":"nodes_deleted"},{"int":0}],[{"bulk":"properties_set"},{"int":0}],[{"bulk":"properties_removed"},{"int":0}],[{"bulk":"relationships_created"},{"int":0}],[{"bulk":"relationships_deleted"},{"int":0}],[{"bulk":"indices_created"},{"int":0}],[{"bulk":"indices_deleted"},{"int":0}],[{"bulk":"cached_execution"},{"bool":false}],[{"bulk":"internal_execution_time"},{"double":0.027023}],[{"bulk":"lines"},{"array":[{"bulk":"Cached execution: 0"},{"bulk":"Query internal execution time: 0.027023 milliseconds"},{"bulk":"Graph version: 0"}]}]]}]}
+    },
+    {
+      "command": "GRAPH.RO_QUERY",
+      "expected": {"columns":["dt","before_1970","d","old","t","negative","month","p31d","p30d"],"rows":[[{"datetime":1577874030},{"datetime":-1},{"date":1577923200},{"date":-2208988800},{"time":37230},{"duration":-86400},{"duration":2678400},{"duration":2678400},{"duration":2592000}]]},
+      "name": "temporal",
+      "query": "RETURN localdatetime('2020-01-01T10:20:30.123') AS dt, localdatetime('1969-12-31T23:59:59') AS before_1970, date('2020-01-02') AS d, date('1900-01-01') AS old, localtime('10:20:30.5') AS t, duration({days: -1}) AS negative, duration({months: 1}) AS month, duration('P31D') AS p31d, duration('P30D') AS p30d",
+      "server_reply": {"array":[{"array":[{"array":[{"int":1},{"bulk":"dt"}]},{"array":[{"int":1},{"bulk":"before_1970"}]},{"array":[{"int":1},{"bulk":"d"}]},{"array":[{"int":1},{"bulk":"old"}]},{"array":[{"int":1},{"bulk":"t"}]},{"array":[{"int":1},{"bulk":"negative"}]},{"array":[{"int":1},{"bulk":"month"}]},{"array":[{"int":1},{"bulk":"p31d"}]},{"array":[{"int":1},{"bulk":"p30d"}]}]},{"array":[{"array":[{"array":[{"int":13},{"int":1577874030}]},{"array":[{"int":13},{"int":-1}]},{"array":[{"int":14},{"int":1577923200}]},{"array":[{"int":14},{"int":-2208988800}]},{"array":[{"int":15},{"int":37230}]},{"array":[{"int":16},{"int":-86400}]},{"array":[{"int":16},{"int":2678400}]},{"array":[{"int":16},{"int":2678400}]},{"array":[{"int":16},{"int":2592000}]}]}]},{"array":[{"bulk":"Cached execution: 0"},{"bulk":"Query internal execution time: 0.012701 milliseconds"},{"bulk":"Graph version: 0"}]}]},
+      "tagged": {"array":[{"int":1},{"array":[{"bulk":"dt"},{"bulk":"before_1970"},{"bulk":"d"},{"bulk":"old"},{"bulk":"t"},{"bulk":"negative"},{"bulk":"month"},{"bulk":"p31d"},{"bulk":"p30d"}]},{"array":[{"array":[{"array":[{"int":13},{"int":1577874030}]},{"array":[{"int":13},{"int":-1}]},{"array":[{"int":14},{"int":1577923200}]},{"array":[{"int":14},{"int":-2208988800}]},{"array":[{"int":15},{"int":37230}]},{"array":[{"int":16},{"int":-86400}]},{"array":[{"int":16},{"int":2678400}]},{"array":[{"int":16},{"int":2678400}]},{"array":[{"int":16},{"int":2592000}]}]}]},{"map":[[{"bulk":"labels_added"},{"int":0}],[{"bulk":"labels_removed"},{"int":0}],[{"bulk":"nodes_created"},{"int":0}],[{"bulk":"nodes_deleted"},{"int":0}],[{"bulk":"properties_set"},{"int":0}],[{"bulk":"properties_removed"},{"int":0}],[{"bulk":"relationships_created"},{"int":0}],[{"bulk":"relationships_deleted"},{"int":0}],[{"bulk":"indices_created"},{"int":0}],[{"bulk":"indices_deleted"},{"int":0}],[{"bulk":"cached_execution"},{"bool":false}],[{"bulk":"internal_execution_time"},{"double":0.012701}],[{"bulk":"lines"},{"array":[{"bulk":"Cached execution: 0"},{"bulk":"Query internal execution time: 0.012701 milliseconds"},{"bulk":"Graph version: 0"}]}]]}]}
+    },
+    {
+      "command": "GRAPH.RO_QUERY",
+      "expected": {"columns":["d","dt"],"rows":[[{"date":3093496444800},{"datetime":253402300799}]]},
+      "name": "far_dates",
+      "query": "RETURN date('99999-01-01') AS d, localdatetime('9999-12-31T23:59:59') AS dt",
+      "server_reply": {"array":[{"array":[{"array":[{"int":1},{"bulk":"d"}]},{"array":[{"int":1},{"bulk":"dt"}]}]},{"array":[{"array":[{"array":[{"int":14},{"int":3093496444800}]},{"array":[{"int":13},{"int":253402300799}]}]}]},{"array":[{"bulk":"Cached execution: 0"},{"bulk":"Query internal execution time: 0.010127 milliseconds"},{"bulk":"Graph version: 0"}]}]},
+      "tagged": {"array":[{"int":1},{"array":[{"bulk":"d"},{"bulk":"dt"}]},{"array":[{"array":[{"array":[{"int":14},{"int":3093496444800}]},{"array":[{"int":13},{"int":253402300799}]}]}]},{"map":[[{"bulk":"labels_added"},{"int":0}],[{"bulk":"labels_removed"},{"int":0}],[{"bulk":"nodes_created"},{"int":0}],[{"bulk":"nodes_deleted"},{"int":0}],[{"bulk":"properties_set"},{"int":0}],[{"bulk":"properties_removed"},{"int":0}],[{"bulk":"relationships_created"},{"int":0}],[{"bulk":"relationships_deleted"},{"int":0}],[{"bulk":"indices_created"},{"int":0}],[{"bulk":"indices_deleted"},{"int":0}],[{"bulk":"cached_execution"},{"bool":false}],[{"bulk":"internal_execution_time"},{"double":0.010127}],[{"bulk":"lines"},{"array":[{"bulk":"Cached execution: 0"},{"bulk":"Query internal execution time: 0.010127 milliseconds"},{"bulk":"Graph version: 0"}]}]]}]}
+    },
+    {
+      "command": "GRAPH.RO_QUERY",
+      "expected": {"columns":["t","du"],"rows":[[{"time":86399},{"duration":-1}]]},
+      "name": "truncation",
+      "query": "RETURN localtime('23:59:59.999') AS t, duration({seconds: -1.5}) AS du",
+      "server_reply": {"array":[{"array":[{"array":[{"int":1},{"bulk":"t"}]},{"array":[{"int":1},{"bulk":"du"}]}]},{"array":[{"array":[{"array":[{"int":15},{"int":86399}]},{"array":[{"int":16},{"int":-1}]}]}]},{"array":[{"bulk":"Cached execution: 0"},{"bulk":"Query internal execution time: 0.012492 milliseconds"},{"bulk":"Graph version: 0"}]}]},
+      "tagged": {"array":[{"int":1},{"array":[{"bulk":"t"},{"bulk":"du"}]},{"array":[{"array":[{"array":[{"int":15},{"int":86399}]},{"array":[{"int":16},{"int":-1}]}]}]},{"map":[[{"bulk":"labels_added"},{"int":0}],[{"bulk":"labels_removed"},{"int":0}],[{"bulk":"nodes_created"},{"int":0}],[{"bulk":"nodes_deleted"},{"int":0}],[{"bulk":"properties_set"},{"int":0}],[{"bulk":"properties_removed"},{"int":0}],[{"bulk":"relationships_created"},{"int":0}],[{"bulk":"relationships_deleted"},{"int":0}],[{"bulk":"indices_created"},{"int":0}],[{"bulk":"indices_deleted"},{"int":0}],[{"bulk":"cached_execution"},{"bool":false}],[{"bulk":"internal_execution_time"},{"double":0.012492}],[{"bulk":"lines"},{"array":[{"bulk":"Cached execution: 0"},{"bulk":"Query internal execution time: 0.012492 milliseconds"},{"bulk":"Graph version: 0"}]}]]}]}
+    },
+    {
+      "command": "GRAPH.RO_QUERY",
+      "expected": {"columns":["l","m"],"rows":[[[{"point":{"latitude":1.5,"longitude":-2.25}},{"vector_f32":[1.0]},{"date":1577923200}],{"d":{"duration":3600},"t":{"time":3600}}]]},
+      "name": "nested",
+      "query": "RETURN [point({latitude: 1.5, longitude: -2.25}), vecf32([1.0]), date('2020-01-02')] AS l, {d: duration({hours: 1}), t: localtime('01:00')} AS m",
+      "server_reply": {"array":[{"array":[{"array":[{"int":1},{"bulk":"l"}]},{"array":[{"int":1},{"bulk":"m"}]}]},{"array":[{"array":[{"array":[{"int":6},{"array":[{"array":[{"int":11},{"array":[{"bulk":"1.5"},{"bulk":"-2.25"}]}]},{"array":[{"int":12},{"array":[{"bulk":"1"}]}]},{"array":[{"int":14},{"int":1577923200}]}]}]},{"array":[{"int":10},{"array":[{"bulk":"d"},{"array":[{"int":16},{"int":3600}]},{"bulk":"t"},{"array":[{"int":15},{"int":3600}]}]}]}]}]},{"array":[{"bulk":"Cached execution: 0"},{"bulk":"Query internal execution time: 0.008383 milliseconds"},{"bulk":"Graph version: 0"}]}]},
+      "server_reply_resp3": {"array":[{"array":[{"array":[{"int":1},{"bulk":"l"}]},{"array":[{"int":1},{"bulk":"m"}]}]},{"array":[{"array":[{"array":[{"int":6},{"array":[{"array":[{"int":11},{"array":[{"bulk":"1.5"},{"bulk":"-2.25"}]}]},{"array":[{"int":12},{"array":[{"double":1.0}]}]},{"array":[{"int":14},{"int":1577923200}]}]}]},{"array":[{"int":10},{"array":[{"bulk":"d"},{"array":[{"int":16},{"int":3600}]},{"bulk":"t"},{"array":[{"int":15},{"int":3600}]}]}]}]}]},{"array":[{"bulk":"Cached execution: 0"},{"bulk":"Query internal execution time: 0.008383 milliseconds"},{"bulk":"Graph version: 0"}]}]},
+      "tagged": {"array":[{"int":1},{"array":[{"bulk":"l"},{"bulk":"m"}]},{"array":[{"array":[{"array":[{"int":6},{"array":[{"array":[{"int":11},{"array":[{"double":1.5},{"double":-2.25}]}]},{"array":[{"int":12},{"array":[{"double":1.0}]}]},{"array":[{"int":14},{"int":1577923200}]}]}]},{"array":[{"int":10},{"map":[[{"bulk":"d"},{"array":[{"int":16},{"int":3600}]}],[{"bulk":"t"},{"array":[{"int":15},{"int":3600}]}]]}]}]}]},{"map":[[{"bulk":"labels_added"},{"int":0}],[{"bulk":"labels_removed"},{"int":0}],[{"bulk":"nodes_created"},{"int":0}],[{"bulk":"nodes_deleted"},{"int":0}],[{"bulk":"properties_set"},{"int":0}],[{"bulk":"properties_removed"},{"int":0}],[{"bulk":"relationships_created"},{"int":0}],[{"bulk":"relationships_deleted"},{"int":0}],[{"bulk":"indices_created"},{"int":0}],[{"bulk":"indices_deleted"},{"int":0}],[{"bulk":"cached_execution"},{"bool":false}],[{"bulk":"internal_execution_time"},{"double":0.008383}],[{"bulk":"lines"},{"array":[{"bulk":"Cached execution: 0"},{"bulk":"Query internal execution time: 0.008383 milliseconds"},{"bulk":"Graph version: 0"}]}]]}]}
+    },
+    {
+      "command": "GRAPH.RO_QUERY",
+      "expected": {"columns":["later","earlier"],"rows":[[{"date":1577923201},{"date":1577919600}]]},
+      "name": "date_off_midnight",
+      "query": "RETURN date('2020-01-02') + duration({seconds: 1}) AS later, date('2020-01-02') - duration({hours: 1}) AS earlier",
+      "server_reply": {"array":[{"array":[{"array":[{"int":1},{"bulk":"later"}]},{"array":[{"int":1},{"bulk":"earlier"}]}]},{"array":[{"array":[{"array":[{"int":14},{"int":1577923201}]},{"array":[{"int":14},{"int":1577919600}]}]}]},{"array":[{"bulk":"Cached execution: 0"},{"bulk":"Query internal execution time: 0.008250 milliseconds"},{"bulk":"Graph version: 0"}]}]},
+      "tagged": {"array":[{"int":1},{"array":[{"bulk":"later"},{"bulk":"earlier"}]},{"array":[{"array":[{"array":[{"int":14},{"int":1577923201}]},{"array":[{"int":14},{"int":1577919600}]}]}]},{"map":[[{"bulk":"labels_added"},{"int":0}],[{"bulk":"labels_removed"},{"int":0}],[{"bulk":"nodes_created"},{"int":0}],[{"bulk":"nodes_deleted"},{"int":0}],[{"bulk":"properties_set"},{"int":0}],[{"bulk":"properties_removed"},{"int":0}],[{"bulk":"relationships_created"},{"int":0}],[{"bulk":"relationships_deleted"},{"int":0}],[{"bulk":"indices_created"},{"int":0}],[{"bulk":"indices_deleted"},{"int":0}],[{"bulk":"cached_execution"},{"bool":false}],[{"bulk":"internal_execution_time"},{"double":0.00825}],[{"bulk":"lines"},{"array":[{"bulk":"Cached execution: 0"},{"bulk":"Query internal execution time: 0.008250 milliseconds"},{"bulk":"Graph version: 0"}]}]]}]}
+    }
+  ],
+  "decode_errors": [
+    {
+      "error": ["row 1, column 1","tag 11: a point needs a latitude in -90 to 90"],
+      "name": "point_out_of_range",
+      "server_reply": {"array":[{"array":[{"array":[{"int":1},{"bulk":"v"}]}]},{"array":[{"array":[{"array":[{"int":11},{"array":[{"bulk":"91"},{"bulk":"0"}]}]}]}]},{"array":[{"bulk":"Cached execution: 0"}]}]}
+    },
+    {
+      "error": ["row 1, column 1","tag 11: expected [latitude, longitude], got 3 elements"],
+      "name": "point_arity",
+      "server_reply": {"array":[{"array":[{"array":[{"int":1},{"bulk":"v"}]}]},{"array":[{"array":[{"array":[{"int":11},{"array":[{"bulk":"1"},{"bulk":"2"},{"bulk":"3"}]}]}]}]},{"array":[{"bulk":"Cached execution: 0"}]}]}
+    },
+    {
+      "error": ["row 1, column 1","tag 12: element 2: a finite value outside the 32-bit float range"],
+      "name": "vector_element_past_f32",
+      "server_reply": {"array":[{"array":[{"array":[{"int":1},{"bulk":"v"}]}]},{"array":[{"array":[{"array":[{"int":12},{"array":[{"bulk":"1"},{"bulk":"1e39"}]}]}]}]},{"array":[{"bulk":"Cached execution: 0"}]}]}
+    },
+    {
+      "error": ["row 1, column 1","tag 15: a time must be 0 to 86399 seconds since midnight"],
+      "name": "time_past_a_day",
+      "server_reply": {"array":[{"array":[{"array":[{"int":1},{"bulk":"v"}]}]},{"array":[{"array":[{"array":[{"int":15},{"int":86400}]}]}]},{"array":[{"bulk":"Cached execution: 0"}]}]}
+    },
+    {
+      "error": ["row 1, column 1","tag 13: the seconds: expected an integer, got bulk string"],
+      "name": "datetime_not_an_integer",
+      "server_reply": {"array":[{"array":[{"array":[{"int":1},{"bulk":"v"}]}]},{"array":[{"array":[{"array":[{"int":13},{"bulk":"1577874030"}]}]}]},{"array":[{"bulk":"Cached execution: 0"}]}]}
+    }
+  ],
+  "format_version": 1,
+  "tagged_errors": [
+  ]
+}

@@ -7,8 +7,8 @@ use std::sync::Arc;
 use super::error::{GraphError, GraphResult};
 use super::schema::{NameKind, SchemaNames, resolve_names, take_schema_element};
 use super::value::{
-    DUPLICATE_KEY, GraphEdge, GraphMap, GraphNode, GraphPath, GraphReply, GraphStatistics,
-    GraphString, GraphValue, tag,
+    DUPLICATE_KEY, GraphDate, GraphDateTime, GraphDuration, GraphEdge, GraphMap, GraphNode,
+    GraphPath, GraphPoint, GraphReply, GraphStatistics, GraphString, GraphTime, GraphValue, tag,
 };
 use redis::{RedisResult, Value};
 
@@ -63,8 +63,8 @@ pub fn decode_query_reply(reply: Value) -> RedisResult<GraphReply> {
 /// with `sent`'s names. `store` gets the names to cache when the reply
 /// carried them. A reply holding a server error fails and changes nothing, as
 /// the RFC says; a reply that fails only because this client can't decode a
-/// row (a point, say) still stores them, so the cache doesn't keep a stale
-/// hash. The connection fails a reply holding a server error anywhere before
+/// row (an unknown tag, say) still stores them, so the cache doesn't keep a
+/// stale hash. The connection fails a reply holding a server error anywhere before
 /// it gets here (`Value::extract_error`), so the decoder meets one only in a
 /// value passed to it directly, and reports the first error it reaches.
 pub(crate) fn decode_reply(
@@ -329,14 +329,7 @@ fn decode_tagged(
                 _ => Err(here("expected \"true\" or \"false\"".to_string())),
             },
         },
-        tag::DOUBLE => match payload {
-            Value::Double(d) => Ok(GraphValue::Double(d)),
-            other => borrowed_text(&other)
-                .map_err(here)?
-                .parse()
-                .map(GraphValue::Double)
-                .map_err(|_| here("expected a double, got a string that isn't one".to_string())),
-        },
+        tag::DOUBLE => double(payload, here).map(GraphValue::Double),
         tag::LIST | tag::MAP => decode_container(tag, payload, depth, at, scope),
         tag::NODE | tag::EDGE | tag::PATH => {
             let Scope::Cell(names) = scope else {
@@ -350,12 +343,78 @@ fn decode_tagged(
                 _ => decode_path(payload, depth, at, names, &here).map(GraphValue::Path),
             }
         }
-        _ => Err(at.error(match unsupported_tag_name(tag) {
-            Some(name) => format!(
-                "graph value type {name} (tag {tag}) is not supported by this client version"
-            ),
-            None => format!("unknown graph value tag {tag}"),
-        })),
+        tag::POINT => decode_point(payload, &here).map(GraphValue::Point),
+        tag::VECTOR_F32 => decode_vector(payload, &here).map(GraphValue::VectorF32),
+        tag::DATETIME => integer(payload, "the seconds", &here)
+            .map(|s| GraphValue::DateTime(GraphDateTime::from_unix_seconds(s))),
+        tag::DATE => integer(payload, "the seconds", &here)
+            .map(|s| GraphValue::Date(GraphDate::from_unix_seconds(s))),
+        tag::TIME => {
+            GraphTime::from_seconds_since_midnight(integer(payload, "the seconds", &here)?)
+                .map(GraphValue::Time)
+                .ok_or_else(|| here("a time must be 0 to 86399 seconds since midnight".into()))
+        }
+        tag::DURATION => integer(payload, "the seconds", &here)
+            .map(|s| GraphValue::Duration(GraphDuration::from_seconds(s))),
+        _ => Err(at.error(format_args!("unknown graph value tag {tag}"))),
+    }
+}
+
+/// A point: `[latitude, longitude]`, each a string with 15 significant digits
+/// of the `f32` the server stores, under both protocols (a RESP3 double is
+/// accepted too). Each is narrowed to `f32` and widened back, which gives the
+/// stored value exactly, as for a vector's elements, and must lie in the
+/// server's bounds.
+fn decode_point(payload: Value, here: Here) -> GraphResult<GraphPoint> {
+    let [latitude, longitude] = fixed(payload, "[latitude, longitude]", here)?;
+    let stored = |value: f64| f64::from(value as f32);
+    let latitude = stored(double(latitude, |m| here(format!("the latitude: {m}")))?);
+    let longitude = stored(double(longitude, |m| here(format!("the longitude: {m}")))?);
+    GraphPoint::new(latitude, longitude).ok_or_else(|| {
+        here("a point needs a latitude in -90 to 90 and a longitude in -180 to 180".to_string())
+    })
+}
+
+/// A vector: its elements are strings under RESP2 and doubles under RESP3,
+/// each an `f32` widened to `f64`, so narrowing gives back the stored value
+/// exactly. An element that parses finite but narrows to infinity is refused:
+/// the server sends only `f32` values. (Text such as `1e400` parses to
+/// infinity already, and is kept as the infinity it reads as.)
+fn decode_vector(payload: Value, here: Here) -> GraphResult<Vec<f32>> {
+    let items = array_of(payload, "the elements", here)?;
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.into_iter().enumerate() {
+        let wide = double(item, |m| here(format!("element {}: {m}", i + 1)))?;
+        let narrow = wide as f32;
+        if narrow.is_infinite() && wide.is_finite() {
+            return Err(here(format!(
+                "element {}: a finite value outside the 32-bit float range",
+                i + 1
+            )));
+        }
+        out.push(narrow);
+    }
+    Ok(out)
+}
+
+/// A double sent as a RESP3 double or as the text the server printed it as
+/// (`inf`, `-inf` and `nan`, of either sign, included): tag 5's payload, a
+/// point's coordinates and a vector's elements. `error` builds the error from
+/// its detail, only on failure.
+#[inline(always)]
+fn double(value: Value, error: impl FnOnce(String) -> GraphError) -> GraphResult<f64> {
+    match value {
+        Value::Double(d) => Ok(d),
+        Value::ServerError(err) => Err(err.into()),
+        Value::BulkString(_) | Value::SimpleString(_) | Value::VerbatimString { .. } => {
+            match borrowed_text(&value) {
+                Ok(text) => text.parse().map_err(|_| {
+                    error("expected a double, got a string that isn't one".to_string())
+                }),
+                Err(detail) => Err(error(detail)),
+            }
+        }
+        other => Err(error(expected("a double or a string", &other))),
     }
 }
 
@@ -824,20 +883,6 @@ pub(super) fn is_text(value: &Value, text: &[u8]) -> bool {
     }
 }
 
-/// The name of a value type FalkorDB sends that this version doesn't decode
-/// yet, or `None` for a tag that isn't one.
-fn unsupported_tag_name(tag: i64) -> Option<&'static str> {
-    Some(match tag {
-        tag::POINT => "point",
-        tag::VECTOR_F32 => "vector_f32",
-        tag::DATETIME => "datetime",
-        tag::DATE => "date",
-        tag::TIME => "time",
-        tag::DURATION => "duration",
-        _ => return None,
-    })
-}
-
 /// The value's RESP kind, for error messages; never its content, which can
 /// hold user data.
 fn kind(value: &Value) -> &'static str {
@@ -1172,8 +1217,8 @@ mod tests {
     #[test]
     fn a_reply_stores_its_names_even_when_a_row_fails() {
         let mut stored = None;
-        let point = cell(11, Value::Array(vec![bulk("1"), bulk("2")]));
-        decode_reply(entity_reply(vec![point]), true, None, |names| {
+        let unknown = cell(99, Value::Nil);
+        decode_reply(entity_reply(vec![unknown]), true, None, |names| {
             stored = Some(names)
         })
         .unwrap_err();
@@ -1710,20 +1755,7 @@ mod tests {
     }
 
     #[test]
-    fn every_unsupported_tag_is_named_and_others_are_unknown() {
-        for (tag, name) in [
-            (11, "point"),
-            (12, "vector_f32"),
-            (13, "datetime"),
-            (14, "date"),
-            (15, "time"),
-            (16, "duration"),
-        ] {
-            let err = one_cell(cell(tag, Value::Nil)).unwrap_err();
-            let text = err.to_string();
-            assert!(text.contains(&format!("{name} (tag {tag})")), "{text}");
-            assert!(text.contains("not supported"), "{text}");
-        }
+    fn a_tag_outside_1_to_16_is_unknown() {
         for tag in [0, 17, -1, i64::MAX] {
             let err = one_cell(cell(tag, Value::Nil)).unwrap_err();
             assert!(
@@ -1890,5 +1922,426 @@ mod tests {
         .unwrap();
         assert_eq!(got.statistics().nodes_created(), 1);
         assert_eq!(got.statistics().lines()[1], "N\u{fffd}: 1");
+    }
+
+    /// The one value a one-cell reply decodes to.
+    fn decoded(cell: Value) -> GraphValue {
+        let (_, mut rows, _) = one_cell(cell).unwrap().into_parts();
+        rows.remove(0).remove(0)
+    }
+
+    /// The error text a one-cell reply fails with.
+    fn refused(cell: Value) -> String {
+        one_cell(cell).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn decodes_a_point() {
+        // `point({latitude: 32.0705, longitude: 34.7818})` from 6.4.1, the same
+        // strings under RESP2 and RESP3: the stored f32 values, exactly.
+        let point = cell(
+            11,
+            Value::Array(vec![bulk("32.070499420166"), bulk("34.7817993164062")]),
+        );
+        let GraphValue::Point(p) = decoded(point) else {
+            panic!("a point");
+        };
+        assert_eq!(
+            (p.latitude(), p.longitude()),
+            (f64::from(32.0705f32), f64::from(34.7818f32))
+        );
+    }
+
+    #[test]
+    fn a_point_sent_as_resp3_doubles_decodes() {
+        let point = cell(
+            11,
+            Value::Array(vec![Value::Double(1.5), Value::Double(-2.25)]),
+        );
+        let GraphValue::Point(p) = decoded(point) else {
+            panic!("a point");
+        };
+        assert_eq!((p.latitude(), p.longitude()), (1.5, -2.25));
+    }
+
+    #[rstest::rstest]
+    #[case::south_west("-90", "-180")]
+    #[case::north_east("90", "180")]
+    fn a_point_on_the_bounds_decodes(#[case] latitude: &str, #[case] longitude: &str) {
+        let GraphValue::Point(p) = decoded(cell(
+            11,
+            Value::Array(vec![bulk(latitude), bulk(longitude)]),
+        )) else {
+            panic!("a point");
+        };
+        let parse = |s: &str| s.parse::<f64>().unwrap();
+        assert_eq!(
+            (p.latitude(), p.longitude()),
+            (parse(latitude), parse(longitude))
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::latitude_north("90.0001", "0")]
+    #[case::latitude_south("-90.0001", "0")]
+    #[case::longitude_east("0", "180.0001")]
+    #[case::longitude_west("0", "-180.0001")]
+    #[case::nan("nan", "0")]
+    #[case::infinite("0", "-inf")]
+    fn a_point_past_the_bounds_is_refused(#[case] latitude: &str, #[case] longitude: &str) {
+        let err = refused(cell(
+            11,
+            Value::Array(vec![bulk(latitude), bulk(longitude)]),
+        ));
+        assert!(
+            err.contains("row 1, column 1: tag 11: a point needs a latitude in -90 to 90"),
+            "{err}"
+        );
+        assert!(!err.contains("0001") && !err.contains("nan"), "{err}");
+    }
+
+    /// `vecf32([0.1, 1.5, -0.0])` from 6.4.1: strings under RESP2, doubles
+    /// under RESP3.
+    #[rstest::rstest]
+    #[case::resp2(vec![bulk("0.10000000149011612"), bulk("1.5"), bulk("-0")])]
+    #[case::resp3(vec![
+        Value::Double(0.10000000149011612),
+        Value::Double(1.5),
+        Value::Double(-0.0),
+    ])]
+    fn decodes_vector_elements(#[case] elements: Vec<Value>) {
+        let GraphValue::VectorF32(v) = decoded(cell(12, Value::Array(elements))) else {
+            panic!("a vector");
+        };
+        assert_eq!(v, [0.1f32, 1.5, -0.0]);
+        assert!(v[2].is_sign_negative(), "-0 keeps its sign");
+    }
+
+    #[test]
+    fn decodes_an_empty_vector() {
+        assert_eq!(
+            decoded(cell(12, Value::Array(vec![]))),
+            GraphValue::VectorF32(vec![])
+        );
+    }
+
+    /// `vecf32([0.0/0.0, 1.0/0.0, -1.0/0.0, 1e-45, 3.4028234663852886e38])`
+    /// from 6.4.1, plus `-nan`, which glibc prints on x86-64 for a NaN with
+    /// its sign set.
+    #[rstest::rstest]
+    #[case::resp2(false)]
+    #[case::resp3(true)]
+    fn vector_elements_narrow_to_the_stored_f32_and_keep_non_finite_values(#[case] resp3: bool) {
+        let elements: Vec<Value> = [
+            ("nan", f64::NAN),
+            ("-nan", -f64::NAN),
+            ("inf", f64::INFINITY),
+            ("-inf", f64::NEG_INFINITY),
+            ("1.401298464324817e-45", 1.401298464324817e-45),
+            ("3.4028234663852886e+38", 3.4028234663852886e38),
+        ]
+        .into_iter()
+        .map(|(text, d)| if resp3 { Value::Double(d) } else { bulk(text) })
+        .collect();
+        let GraphValue::VectorF32(v) = decoded(cell(12, Value::Array(elements))) else {
+            panic!("a vector");
+        };
+        assert!(v[0].is_nan() && v[1].is_nan());
+        assert_eq!(
+            v[2..],
+            [
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::from_bits(1),
+                f32::MAX
+            ]
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::resp2(bulk("1e39"))]
+    #[case::resp3(Value::Double(-1e39))]
+    fn a_finite_vector_element_past_the_f32_range_is_refused(#[case] element: Value) {
+        let err = refused(cell(12, Value::Array(vec![bulk("0.5"), element])));
+        assert!(
+            err.contains("row 1, column 1: tag 12: element 2: a finite value outside"),
+            "{err}"
+        );
+        assert!(!err.contains("1e39"), "{err}");
+    }
+
+    #[test]
+    fn a_vector_element_whose_text_reads_as_infinity_is_kept() {
+        // Past f64's range the text parses to infinity, which the server can
+        // send too; only a finite value that narrows to infinity is refused.
+        assert_eq!(
+            decoded(cell(12, Value::Array(vec![bulk("1e400")]))),
+            GraphValue::VectorF32(vec![f32::INFINITY])
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::from_6_4_1(1577874030)]
+    #[case::before_1970(-1)]
+    fn decodes_a_datetime(#[case] seconds: i64) {
+        assert_eq!(
+            decoded(cell(13, Value::Int(seconds))),
+            GraphValue::DateTime(GraphDateTime::from_unix_seconds(seconds))
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::midnight(1577923200, 18263)]
+    #[case::before_1970(-2208988800, -25567)]
+    #[case::after_9999(3093496444800, 35804357)]
+    // 6.4.1 sends a date plus or minus a duration under a day off midnight.
+    #[case::after_midnight(1577923201, 18263)]
+    #[case::before_midnight(1577919600, 18262)]
+    fn decodes_a_date(#[case] seconds: i64, #[case] days: i64) {
+        let GraphValue::Date(d) = decoded(cell(14, Value::Int(seconds))) else {
+            panic!("a date");
+        };
+        assert_eq!((d.unix_seconds(), d.days_since_epoch()), (seconds, days));
+    }
+
+    #[rstest::rstest]
+    #[case::from_6_4_1(37230)]
+    #[case::midnight(0)]
+    #[case::last_second(86399)]
+    fn decodes_a_time(#[case] seconds: u32) {
+        let GraphValue::Time(t) = decoded(cell(15, Value::Int(seconds.into()))) else {
+            panic!("a time");
+        };
+        assert_eq!(t.seconds_since_midnight(), seconds);
+    }
+
+    #[rstest::rstest]
+    #[case::negative(-86400)]
+    #[case::one_month(2678400)]
+    fn decodes_a_duration(#[case] seconds: i64) {
+        let GraphValue::Duration(d) = decoded(cell(16, Value::Int(seconds))) else {
+            panic!("a duration");
+        };
+        assert_eq!(d.total_seconds(), seconds);
+    }
+
+    #[rstest::rstest]
+    #[case::negative(-1)]
+    #[case::a_day(86400)]
+    fn a_time_outside_a_day_is_refused(#[case] seconds: i64) {
+        let err = refused(cell(15, Value::Int(seconds)));
+        assert!(
+            err.contains("row 1, column 1: tag 15: a time must be 0 to 86399"),
+            "{err}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::point_not_an_array(
+        cell(11, bulk("1, 2")),
+        "tag 11: [latitude, longitude]: expected an array, got bulk string"
+    )]
+    #[case::point_one_coordinate(
+        cell(11, Value::Array(vec![bulk("1")])),
+        "tag 11: expected [latitude, longitude], got 1 elements"
+    )]
+    #[case::point_three_coordinates(
+        cell(11, Value::Array(vec![bulk("1"), bulk("2"), bulk("3")])),
+        "tag 11: expected [latitude, longitude], got 3 elements"
+    )]
+    #[case::point_text_not_a_number(
+        cell(11, Value::Array(vec![bulk("north"), bulk("2")])),
+        "tag 11: the latitude: expected a double, got a string that isn't one"
+    )]
+    #[case::point_integer(
+        cell(11, Value::Array(vec![bulk("1"), Value::Int(2)])),
+        "tag 11: the longitude: expected a double or a string, got integer"
+    )]
+    #[case::point_not_utf8(
+        cell(11, Value::Array(vec![Value::BulkString(vec![0xff].into()), bulk("2")])),
+        "tag 11: the latitude: a string is not valid UTF-8"
+    )]
+    #[case::vector_not_an_array(
+        cell(12, Value::Nil),
+        "tag 12: the elements: expected an array, got nil"
+    )]
+    #[case::vector_text_not_a_number(
+        cell(12, Value::Array(vec![bulk("1"), bulk("ab%c")])),
+        "tag 12: element 2: expected a double, got a string that isn't one"
+    )]
+    #[case::vector_nested(
+        cell(12, Value::Array(vec![Value::Array(vec![])])),
+        "tag 12: element 1: expected a double or a string, got array"
+    )]
+    #[case::datetime_text(
+        cell(13, bulk("1577874030")),
+        "tag 13: the seconds: expected an integer, got bulk string"
+    )]
+    #[case::date_double(
+        cell(14, Value::Double(0.0)),
+        "tag 14: the seconds: expected an integer, got double"
+    )]
+    #[case::time_nil(
+        cell(15, Value::Nil),
+        "tag 15: the seconds: expected an integer, got nil"
+    )]
+    #[case::duration_array(
+        cell(16, Value::Array(vec![])),
+        "tag 16: the seconds: expected an integer, got array"
+    )]
+    fn malformed_points_vectors_and_temporal_values_name_the_position(
+        #[case] cell: Value,
+        #[case] want: &str,
+    ) {
+        let err = one_cell(cell).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TypeError, "{err}");
+        let text = err.to_string();
+        assert!(text.contains(&format!("row 1, column 1: {want}")), "{text}");
+        for content in ["north", "ab%c", "1577874030"] {
+            assert!(!text.contains(content), "{text}");
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::point_latitude(cell(11, Value::Array(vec![server_error(), bulk("2")])))]
+    #[case::point_longitude(cell(11, Value::Array(vec![bulk("1"), server_error()])))]
+    #[case::vector_first_element(cell(12, Value::Array(vec![server_error(), bulk("1")])))]
+    #[case::vector_later_element(cell(12, Value::Array(vec![bulk("1"), server_error()])))]
+    #[case::datetime(cell(13, server_error()))]
+    #[case::date(cell(14, server_error()))]
+    #[case::time(cell(15, server_error()))]
+    #[case::duration(cell(16, server_error()))]
+    fn a_server_error_inside_a_new_value_fails_the_call_with_that_error(#[case] cell: Value) {
+        let err = one_cell(cell).unwrap_err();
+        assert!(err.is_server_reply(), "{err}");
+        assert!(err.to_string().contains("inner failure"), "{err}");
+    }
+
+    /// One of each new value, decoded and as the tagged form.
+    fn one_of_each() -> (Vec<Value>, Vec<GraphValue>, Vec<Value>) {
+        let input = vec![
+            cell(11, Value::Array(vec![bulk("1.5"), bulk("-2.25")])),
+            cell(12, Value::Array(vec![bulk("0.5"), bulk("-1")])),
+            cell(13, Value::Int(1577874030)),
+            cell(14, Value::Int(-304732800)),
+            cell(15, Value::Int(82801)),
+            cell(16, Value::Int(-172800)),
+        ];
+        let want = vec![
+            GraphValue::Point(GraphPoint::new(1.5, -2.25).unwrap()),
+            GraphValue::VectorF32(vec![0.5, -1.0]),
+            GraphValue::DateTime(GraphDateTime::from_unix_seconds(1577874030)),
+            GraphValue::Date(GraphDate::from_unix_seconds(-304732800)),
+            GraphValue::Time(GraphTime::from_seconds_since_midnight(82801).unwrap()),
+            GraphValue::Duration(GraphDuration::from_seconds(-172800)),
+        ];
+        let tagged = vec![
+            cell(
+                11,
+                Value::Array(vec![Value::Double(1.5), Value::Double(-2.25)]),
+            ),
+            cell(
+                12,
+                Value::Array(vec![Value::Double(0.5), Value::Double(-1.0)]),
+            ),
+            cell(13, Value::Int(1577874030)),
+            cell(14, Value::Int(-304732800)),
+            cell(15, Value::Int(82801)),
+            cell(16, Value::Int(-172800)),
+        ];
+        (input, want, tagged)
+    }
+
+    #[test]
+    fn new_values_nest_in_lists_maps_and_node_properties() {
+        let (input, want, _) = one_of_each();
+        let keys = ["x", "y", "w"];
+        // A list of all six; a map of the first three; a node whose
+        // properties x, y and w hold the last three, as 6.4.1 sends
+        // `[key ID, tag, payload]`.
+        let flat: Vec<Value> = keys
+            .iter()
+            .zip(&input)
+            .flat_map(|(k, c)| [bulk(k), c.clone()])
+            .collect();
+        let properties: Vec<Value> = input[3..]
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let Value::Array(pair) = c.clone() else {
+                    unreachable!()
+                };
+                let mut property = vec![Value::Int(i as i64)];
+                property.extend(pair);
+                Value::Array(property)
+            })
+            .collect();
+        let node = cell(
+            8,
+            Value::Array(vec![
+                Value::Int(0),
+                Value::Array(vec![]),
+                Value::Array(properties),
+            ]),
+        );
+        let got = decode_query_reply(entity_reply(vec![
+            cell(6, Value::Array(input.clone())),
+            cell(10, Value::Array(flat)),
+            node,
+        ]))
+        .unwrap();
+        let named = |values: &[GraphValue]| -> Vec<(String, GraphValue)> {
+            keys.iter()
+                .map(|k| k.to_string())
+                .zip(values.iter().cloned())
+                .collect()
+        };
+        assert_eq!(
+            got.rows()[0],
+            vec![
+                GraphValue::List(want.clone()),
+                map(named(&want[..3])),
+                GraphValue::Node(GraphNode::new(0, vec![], props(named(&want[3..])))),
+            ]
+        );
+    }
+
+    /// The six new values in a list at the deepest level the decoder follows,
+    /// decoded and built back on a 64 KiB stack: they are leaves of the loop,
+    /// not calls of their own. Cost: MAX_DEPTH (128) one-element lists, a few
+    /// KiB in all.
+    #[test]
+    fn new_values_decode_at_the_deepest_level_on_a_small_stack() {
+        let (input, want, tagged) = one_of_each();
+        let (mut deep, mut want_deep, mut tagged_deep) = (
+            cell(6, Value::Array(input)),
+            GraphValue::List(want),
+            cell(6, Value::Array(tagged)),
+        );
+        // The list of six sits at depth MAX_DEPTH - 1, its items at MAX_DEPTH.
+        for _ in 0..MAX_DEPTH - 1 {
+            deep = cell(6, Value::Array(vec![deep]));
+            want_deep = GraphValue::List(vec![want_deep]);
+            tagged_deep = cell(6, Value::Array(vec![tagged_deep]));
+        }
+        let too_deep = one_cell_reply(cell(6, Value::Array(vec![deep.clone()])));
+        // Only decoding and building run on the small stack; cloning,
+        // comparing and dropping recurse per level, on this thread.
+        fn on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+            std::thread::Builder::new()
+                .stack_size(64 * 1024)
+                .spawn(f)
+                .unwrap()
+                .join()
+                .unwrap()
+        }
+        let (_, mut rows, _) =
+            on_small_stack(move || decode_query_reply(one_cell_reply(deep)).unwrap()).into_parts();
+        let decoded = rows.pop().unwrap().pop().unwrap();
+        assert!(decoded == want_deep, "decoded value differs");
+        let tagged = on_small_stack(move || decoded.into_value());
+        assert!(tagged == tagged_deep, "tagged form differs");
+        let err = decode_query_reply(too_deep).unwrap_err().to_string();
+        assert!(err.contains("nests deeper than 128 levels"), "{err}");
     }
 }

@@ -185,8 +185,9 @@ graph_test!(ro_query_passes_the_server_error_for_a_write, client, {
 });
 
 graph_test!(a_point_fails_with_its_cell_position, client, {
-    // A point can't be decoded yet: core's error gives the cell's position
-    // and says that the query ran.
+    // Core decodes a point, but this client has no type for it yet: the
+    // error gives the cell's position, names the type and says the query
+    // ran.
     let graph = graph_name("point");
     two_nodes(&client, &graph).await;
     let err = client
@@ -199,7 +200,8 @@ graph_test!(a_point_fails_with_its_cell_position, client, {
         .unwrap_err();
     assert!(
         matches!(&err, GlideError::Request(m)
-            if m.contains("ran on the server") && m.contains("row 1, column 1") && m.contains("point")),
+            if m.contains("ran on the server")
+                && m.contains("row 1, column 1: a point, which this client version has no type for")),
         "{err:?}"
     );
     delete(&client, &graph).await;
