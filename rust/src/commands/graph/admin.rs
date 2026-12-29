@@ -3,6 +3,7 @@
 
 use crate::ValkeyResult;
 use crate::error::GlideError;
+use crate::routes::Route;
 use crate::types::ClusterValue;
 use crate::value::{FromValkeyValue, ValkeyValue};
 use bytes::Bytes;
@@ -12,7 +13,7 @@ use std::collections::HashMap;
 /// A server-wide graph request: glide-core's `GraphAdminCommand`. Only the
 /// graph command traits (`GraphCommands`, `GraphCommandsSync`) build one, so
 /// nothing else reaches `send_graph_admin_command` through
-/// [`super::GraphDispatch`].
+/// [`super::GraphClient`].
 #[doc(hidden)]
 pub struct GraphAdminRequest {
     command: GraphAdminCommand,
@@ -39,6 +40,27 @@ impl GraphAdminRequest {
 
     pub(crate) fn into_command(self) -> GraphAdminCommand {
         self.command
+    }
+}
+
+impl super::GraphClient {
+    /// Sends a server-wide request to glide-core's
+    /// `Client::send_graph_admin_command` on the nodes `route` names, or by
+    /// the command's own routing without one. glide-core checks each node's
+    /// reply for `QUEUED`, then merges a multi-node route's replies as the
+    /// command's policy would.
+    pub(crate) async fn admin(
+        mut self,
+        request: GraphAdminRequest,
+        route: Option<Route>,
+    ) -> ValkeyResult<ValkeyValue> {
+        let routing = route.map(|r| r.to_routing_info(None));
+        let value = self
+            .0
+            .send_graph_admin_command(&request.into_command(), routing)
+            .await
+            .map_err(GlideError::from_redis_error)?;
+        ValkeyValue::from_redis(value)
     }
 }
 
