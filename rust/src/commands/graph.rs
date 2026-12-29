@@ -480,21 +480,24 @@ fn convert_rows_with<T>(
         .map(|(row, r)| {
             row.into_iter()
                 .zip(1..)
-                .map(|(value, c)| convert(value).map_err(|d| undecodable(r, c, d)))
+                .map(|(value, c)| {
+                    convert(value).map_err(|d| undecodable(format!("row {r}, column {c}: {d}")))
+                })
                 .collect()
         })
         .collect()
 }
 
-/// The error for a cell that doesn't convert, worded as core's error for a
-/// reply it can't decode: the query ran on the server, so a write was
-/// applied. It names the row and the column by position, from 1, never the
-/// value or the column name, which can hold user data.
-fn undecodable(row: usize, column: usize, detail: &str) -> GlideError {
+/// The error for a reply this client can't convert, worded as core's error
+/// for a reply it can't decode: the command ran on the server, so a write
+/// was applied. The caller's `detail` says where, by position (a cell's row
+/// and column, from 1), never the value or a column name, which can hold
+/// user data.
+fn undecodable(detail: String) -> GlideError {
     GlideError::from_redis_error(redis::RedisError::from((
         redis::ErrorKind::TypeError,
-        "The graph query ran on the server, but its reply could not be decoded",
-        format!("row {row}, column {column}: {detail}"),
+        "The graph command ran on the server, but its reply could not be decoded",
+        detail,
     )))
 }
 
@@ -1167,7 +1170,7 @@ mod tests {
         assert_eq!(
             text,
             &format!(
-                "The graph query ran on the server, but its reply could not be decoded - \
+                "The graph command ran on the server, but its reply could not be decoded - \
                  TypeError: row 2, column 2: {NO_CLIENT_TYPE}"
             )
         );
@@ -1200,10 +1203,11 @@ mod tests {
         let GlideError::Request(core) = GlideError::from_redis_error(core) else {
             panic!("core's decode error is a request error");
         };
-        let GlideError::Request(ours) = undecodable(1, 1, NO_CLIENT_TYPE) else {
+        let GlideError::Request(ours) = undecodable(format!("row 1, column 1: {NO_CLIENT_TYPE}"))
+        else {
             panic!("a request error");
         };
-        let prefix = "The graph query ran on the server, but its reply could not be decoded - \
+        let prefix = "The graph command ran on the server, but its reply could not be decoded - \
                       TypeError: row 1, column 1: ";
         assert!(core.starts_with(prefix), "{core}");
         assert_eq!(ours, format!("{prefix}{NO_CLIENT_TYPE}"));
@@ -1236,6 +1240,12 @@ mod tests {
         let mut paths: Vec<_> = entries
             .map(|entry| entry.unwrap().path())
             .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            // Query fixtures only: the listing fixtures have another shape.
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("query_"))
+            })
             .collect();
         paths.sort();
         assert!(!paths.is_empty(), "no fixture files in {}", dir.display());

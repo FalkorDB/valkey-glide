@@ -31,9 +31,9 @@ FIXTURES = (
 
 
 def _load_fixtures() -> dict:
-    # Every fixture file, so one added for a new value type reaches this decoder
-    # without a change here.
-    files = sorted(FIXTURES.glob("*.json"))
+    # Every query fixture file, so one added for a new value type reaches this
+    # decoder without a change here.
+    files = sorted(FIXTURES.glob("query_*.json"))
     assert files, f"no graph fixtures in {FIXTURES}"
     merged: dict = {"cases": [], "tagged_errors": []}
     for path in files:

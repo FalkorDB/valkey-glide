@@ -22,8 +22,9 @@ mod constants;
 mod utilities;
 
 use glide_core::graph::{
-    GRAPH_REPLY_FORMAT_VERSION, GraphEdge, GraphMap, GraphNode, GraphParam, GraphParams,
-    GraphQuery, GraphQueryKind, GraphReply, GraphValue, decode_query_reply,
+    Entity, GRAPH_REPLY_FORMAT_VERSION, GraphEdge, GraphMap, GraphNode, GraphParam, GraphParams,
+    GraphQuery, GraphQueryKind, GraphReply, GraphValue, Index, Label, PropKey, RelType,
+    decode_query_reply,
 };
 use redis::Value;
 use serde_json::{Value as Json, json};
@@ -40,6 +41,13 @@ const ENTITY_FIXTURES: &str = concat!(
 );
 
 const ALL_FIXTURES: [&str; 2] = [FIXTURES, ENTITY_FIXTURES];
+
+/// Index listings: the raw `db.indexes()` reply, the listing form core
+/// returns the bindings, and the indexes it lists.
+const LISTING_INDEX_FIXTURES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/graph_fixtures/listing_indexes.json"
+);
 
 fn load_fixtures() -> Json {
     load(FIXTURES)
@@ -353,6 +361,76 @@ fn fixtures_match_this_format_version() {
         };
         assert_eq!(parts.len(), 4, "{}", case["name"]);
         assert!(case["error"].is_string(), "{}", case["name"]);
+    }
+}
+
+/// A listed index as plain JSON, as `listing_indexes.json` lists it: its
+/// listing-form fields, by name.
+fn listed_index_json(listed: &glide_core::graph::GraphIndex) -> Json {
+    use glide_core::graph::IndexStatus;
+    let (kind, entity, name, properties): (&str, &str, &str, Vec<&str>) = match &listed.index {
+        Index::Range(range) => {
+            let (entity, name) = match range.on() {
+                Entity::Node(label) => ("NODE", label.as_str()),
+                Entity::Edge(rel_type) => ("EDGE", rel_type.as_str()),
+            };
+            let properties = range.properties().iter().map(PropKey::as_str).collect();
+            ("RANGE", entity, name, properties)
+        }
+        Index::Unsupported(other) => {
+            let entity = match other.entity_type() {
+                "RELATIONSHIP" => "EDGE",
+                entity_type => entity_type,
+            };
+            let properties = other.properties().iter().map(String::as_str).collect();
+            (other.kind(), entity, other.name(), properties)
+        }
+        other => panic!("no expected form for {other:?}"),
+    };
+    let (status, indexed, total) = match &listed.status {
+        IndexStatus::Operational => (json!("OPERATIONAL"), Json::Null, Json::Null),
+        IndexStatus::UnderConstruction { indexed, total } => {
+            (json!("UNDER_CONSTRUCTION"), json!(indexed), json!(total))
+        }
+        IndexStatus::Unknown(status) => (json!(status), Json::Null, Json::Null),
+        other => panic!("no expected form for {other:?}"),
+    };
+    json!({
+        "kind": kind,
+        "entity": entity,
+        "name": name,
+        "properties": properties,
+        "status": status,
+        "indexed": indexed,
+        "total": total,
+        "info": graph_to_json(&listed.info),
+    })
+}
+
+/// Each listing fixture's raw reply splits into its expected indexes on the
+/// Rust path, and its listing form carries this core's format version. The
+/// server test checks the raw reply and the listing form against FalkorDB;
+/// the bindings check that the listing form reads as the expected indexes.
+#[test]
+fn listing_index_fixtures_split_into_their_expected_indexes() {
+    let fixtures = load(LISTING_INDEX_FIXTURES);
+    assert_eq!(
+        fixtures["format_version"],
+        json!(GRAPH_REPLY_FORMAT_VERSION)
+    );
+    for case in fixtures["cases"].as_array().expect("cases") {
+        let name = case["name"].as_str().expect("name");
+        let reply = decode_query_reply(value_from_json(&case["server_reply"]))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let listed =
+            glide_core::graph::list_indices(reply).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let listed: Vec<Json> = listed.iter().map(listed_index_json).collect();
+        assert_eq!(Json::Array(listed), case["expected"], "{name}: indexes");
+        assert_eq!(
+            case["listing"]["array"][0],
+            json!({ "int": GRAPH_REPLY_FORMAT_VERSION }),
+            "{name}: listing format version"
+        );
     }
 }
 
@@ -1332,17 +1410,18 @@ mod graph_query {
             let graph = graph_name("scoped");
             reset_stats(servers);
 
-            let err = client
-                .send_command_on_connection(
-                    &typed(RequestType::GraphQuery, &graph, "RETURN 1"),
-                    &mut connection,
-                    &mut auth_generation,
-                    false,
-                )
-                .await
-                .unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::ClientError, "{err}");
-            assert!(err.to_string().contains("scoped connection"), "{err}");
+            let index = index_call(
+                RequestType::GraphCreateIndex,
+                &[&graph, "RANGE", "NODE", "L", "p"],
+            );
+            for cmd in [typed(RequestType::GraphQuery, &graph, "RETURN 1"), index] {
+                let err = client
+                    .send_command_on_connection(&cmd, &mut connection, &mut auth_generation, false)
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::ClientError, "{err}");
+                assert!(err.to_string().contains("scoped connection"), "{err}");
+            }
             assert_eq!(calls_by_role(servers, "graph.QUERY"), (0, 0));
 
             client
@@ -1461,7 +1540,7 @@ mod graph_query {
                 .await
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ClientError, "{err}");
-            assert!(err.to_string().contains("queued the query"), "{err}");
+            assert!(err.to_string().contains("queued the command"), "{err}");
             // The transaction was still open, and discarding it drops the query.
             assert_eq!(
                 send(&mut client, raw(&["DISCARD"])).await.unwrap(),
@@ -1830,6 +1909,819 @@ mod graph_query {
             delete(&mut writer, &graph).await;
         });
     }
+
+    /// A typed index call, built as the bindings build it.
+    fn index_call(request: RequestType, args: &[&str]) -> Cmd {
+        let mut cmd = request.get_command().expect("a graph request type");
+        for arg in args {
+            cmd.arg(*arg);
+        }
+        cmd
+    }
+
+    /// `graph`'s range indexes, read with a typed query: each label or type
+    /// with its range-indexed properties, sorted.
+    async fn range_indexes(client: &mut Client, graph: &str) -> Vec<(String, Vec<String>)> {
+        let query = GraphQuery::new(
+            GraphQueryKind::Query,
+            graph,
+            "CALL db.indexes() YIELD label, types RETURN label, types",
+        )
+        .unwrap();
+        let reply = client.send_graph_command(&query, None).await.unwrap();
+        let text = |v: &GraphValue| match v {
+            GraphValue::String(s) => s.as_str().to_string(),
+            other => panic!("a string, got {other:?}"),
+        };
+        let mut indexes: Vec<(String, Vec<String>)> = reply
+            .rows()
+            .iter()
+            .filter_map(|row| {
+                let GraphValue::Map(types) = &row[1] else {
+                    panic!("a map, got {:?}", row[1]);
+                };
+                let properties: Vec<String> = types
+                    .entries()
+                    .iter()
+                    .filter(|(_, kinds)| {
+                        matches!(kinds, GraphValue::List(k) if k.iter().any(|k| text(k) == "RANGE"))
+                    })
+                    .map(|(property, _)| property.clone())
+                    .collect();
+                (!properties.is_empty()).then(|| (text(&row[0]), properties))
+            })
+            .collect();
+        indexes.sort();
+        indexes
+    }
+
+    fn indexed(label: &str, properties: &[&str]) -> (String, Vec<String>) {
+        (
+            label.to_string(),
+            properties.iter().map(|p| p.to_string()).collect(),
+        )
+    }
+
+    /// Creates `graph`, with no indexes.
+    async fn create_graph(client: &mut Client, graph: &str) {
+        run(client, RequestType::GraphQuery, graph, "RETURN 1")
+            .await
+            .unwrap();
+    }
+
+    /// Range indexes on a node label and a relationship type, with names that
+    /// need backticks, are created and dropped through the bindings' path.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_bindings_range_indexes_are_created_and_dropped(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("bindings-index");
+            let on_node = &[graph.as_str(), "RANGE", "NODE", "My Label", "a b", "c"][..];
+            let on_edge = &[graph.as_str(), "RANGE", "EDGE", "KNOWS", "since"][..];
+            for args in [on_node, on_edge] {
+                let reply = send(&mut client, index_call(RequestType::GraphCreateIndex, args))
+                    .await
+                    .unwrap();
+                assert_eq!(reply, Value::Okay);
+            }
+            assert_eq!(
+                range_indexes(&mut client, &graph).await,
+                [
+                    indexed("KNOWS", &["since"]),
+                    indexed("My Label", &["a b", "c"])
+                ]
+            );
+            for args in [on_node, on_edge] {
+                let reply = send(&mut client, index_call(RequestType::GraphDropIndex, args))
+                    .await
+                    .unwrap();
+                assert_eq!(reply, Value::Okay);
+            }
+            assert_eq!(range_indexes(&mut client, &graph).await, []);
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// The same through the Rust path, whose replies count the indexes.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_rust_range_indexes_are_created_and_dropped(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("rust-index");
+            let on_node = Index::range(
+                Entity::Node(Label::new("My Label").unwrap()),
+                [PropKey::new("a b").unwrap(), PropKey::new("c").unwrap()],
+            )
+            .unwrap();
+            let on_edge = Index::range(
+                Entity::Edge(RelType::new("KNOWS").unwrap()),
+                [PropKey::new("since").unwrap()],
+            )
+            .unwrap();
+            for (index, count) in [(&on_node, 2), (&on_edge, 1)] {
+                let query = index.create_query(graph.as_str()).unwrap();
+                let reply = client.send_graph_command(&query, None).await.unwrap();
+                assert_eq!(reply.statistics().indices_created(), count);
+            }
+            assert_eq!(
+                range_indexes(&mut client, &graph).await,
+                [
+                    indexed("KNOWS", &["since"]),
+                    indexed("My Label", &["a b", "c"])
+                ]
+            );
+            for (index, count) in [(&on_node, 2), (&on_edge, 1)] {
+                let query = index.drop_query(graph.as_str()).unwrap();
+                let reply = client.send_graph_command(&query, None).await.unwrap();
+                assert_eq!(reply.statistics().indices_deleted(), count);
+            }
+            assert_eq!(range_indexes(&mut client, &graph).await, []);
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// Creating an index that exists returns FalkorDB's error unchanged.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_a_duplicate_range_index_create_fails(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("duplicate-index");
+            let index = [graph.as_str(), "RANGE", "NODE", "L", "a"];
+            send(
+                &mut client,
+                index_call(RequestType::GraphCreateIndex, &index),
+            )
+            .await
+            .unwrap();
+            let err = send(
+                &mut client,
+                index_call(RequestType::GraphCreateIndex, &index),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.is_server_reply(), "{err}");
+            assert!(err.to_string().contains("already indexed"), "{err}");
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// Dropping an index that doesn't exist returns FalkorDB's error
+    /// unchanged.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_dropping_a_missing_range_index_fails(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("missing-index");
+            create_graph(&mut client, &graph).await;
+            let missing = [graph.as_str(), "RANGE", "NODE", "L", "b"];
+            let err = send(
+                &mut client,
+                index_call(RequestType::GraphDropIndex, &missing),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.is_server_reply(), "{err}");
+            assert!(err.to_string().contains("no such index"), "{err}");
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// A multi-property create with one property already indexed creates
+    /// none of the others.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_a_multi_property_create_with_one_existing_creates_none(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("create-none");
+            let a = [graph.as_str(), "RANGE", "NODE", "L", "a"];
+            send(&mut client, index_call(RequestType::GraphCreateIndex, &a))
+                .await
+                .unwrap();
+            let both = [graph.as_str(), "RANGE", "NODE", "L", "b", "a"];
+            let err = send(
+                &mut client,
+                index_call(RequestType::GraphCreateIndex, &both),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.is_server_reply(), "{err}");
+            assert_eq!(
+                range_indexes(&mut client, &graph).await,
+                [indexed("L", &["a"])]
+            );
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// A multi-property drop with one property not indexed drops none of the
+    /// others.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_a_multi_property_drop_with_one_missing_drops_none(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("drop-none");
+            let a = [graph.as_str(), "RANGE", "NODE", "L", "a"];
+            send(&mut client, index_call(RequestType::GraphCreateIndex, &a))
+                .await
+                .unwrap();
+            let both = [graph.as_str(), "RANGE", "NODE", "L", "a", "b"];
+            let err = send(&mut client, index_call(RequestType::GraphDropIndex, &both))
+                .await
+                .unwrap_err();
+            assert!(err.is_server_reply(), "{err}");
+            assert_eq!(
+                range_indexes(&mut client, &graph).await,
+                [indexed("L", &["a"])]
+            );
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// The bindings' listing as text: each index's kind, entity, name and
+    /// properties, the tokens a drop takes back; sorted.
+    fn listed(reply: Value) -> Vec<Vec<String>> {
+        let text = |v: &Value| match v {
+            Value::BulkString(b) => String::from_utf8(b.to_vec()).unwrap(),
+            other => panic!("a string, got {other:?}"),
+        };
+        let Value::Array(parts) = reply else {
+            panic!("a listing, got {reply:?}");
+        };
+        assert_eq!(parts[0], Value::Int(GRAPH_REPLY_FORMAT_VERSION));
+        let Value::Array(entries) = &parts[1] else {
+            panic!("entries, got {:?}", parts[1]);
+        };
+        let mut indexes: Vec<Vec<String>> = entries
+            .iter()
+            .map(|entry| {
+                let Value::Array(fields) = entry else {
+                    panic!("an entry, got {entry:?}");
+                };
+                assert_eq!(fields.len(), 8, "{fields:?}");
+                let Value::Array(properties) = &fields[3] else {
+                    panic!("properties, got {:?}", fields[3]);
+                };
+                let mut tokens: Vec<String> = fields[..3].iter().map(text).collect();
+                tokens.extend(properties.iter().map(text));
+                tokens
+            })
+            .collect();
+        indexes.sort();
+        indexes
+    }
+
+    async fn list_tokens(client: &mut Client, graph: &str) -> Vec<Vec<String>> {
+        listed(
+            send(client, index_call(RequestType::GraphListIndices, &[graph]))
+                .await
+                .unwrap(),
+        )
+    }
+
+    fn tokens(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Drops an index through the bindings, passing its listed tokens back.
+    async fn drop_listed(
+        client: &mut Client,
+        graph: &str,
+        listed: &[String],
+    ) -> RedisResult<Value> {
+        let mut args = vec![graph];
+        args.extend(listed.iter().map(String::as_str));
+        send(client, index_call(RequestType::GraphDropIndex, &args)).await
+    }
+
+    async fn create_range(
+        client: &mut Client,
+        graph: &str,
+        entity: &str,
+        name: &str,
+        properties: &[&str],
+    ) {
+        let mut args = vec![graph, "RANGE", entity, name];
+        args.extend(properties);
+        send(client, index_call(RequestType::GraphCreateIndex, &args))
+            .await
+            .unwrap();
+    }
+
+    fn range(on: Entity, properties: &[&str]) -> Index {
+        Index::range(on, properties.iter().map(|p| PropKey::new(*p).unwrap())).unwrap()
+    }
+
+    async fn rust_list(client: &mut Client, graph: &str) -> Vec<glide_core::graph::GraphIndex> {
+        let query = glide_core::graph::list_indices_query(graph).unwrap();
+        glide_core::graph::list_indices(client.send_graph_command(&query, None).await.unwrap())
+            .unwrap()
+    }
+
+    /// Builds each listing fixture's graph, then lists its indexes raw (with
+    /// `--compact SCHEMA_HASH 0`, as the typed call sends them) and typed,
+    /// once no index is still being built, and checks the server still sends
+    /// the fixture's reply (statistics aside) and core still returns its
+    /// listing form. With
+    /// `GRAPH_FIXTURES_BLESS=1`, the standalone RESP2 run writes both into
+    /// the fixture instead.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_listing_index_fixtures_match_the_server(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        let bless = std::env::var_os("GRAPH_FIXTURES_BLESS").is_some()
+            && servers == Servers::Standalone
+            && protocol == ProtocolVersion::RESP2;
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let mut fixtures = load(LISTING_INDEX_FIXTURES);
+            let setup = fixtures["setup"].as_array().unwrap().clone();
+            for case in fixtures["cases"].as_array_mut().unwrap() {
+                let name = case["name"].as_str().unwrap().to_string();
+                let graph = graph_name("listing");
+                for query in &setup {
+                    send(
+                        &mut client,
+                        raw(&["GRAPH.QUERY", &graph, query.as_str().unwrap(), "--compact"]),
+                    )
+                    .await
+                    .unwrap();
+                }
+                // FalkorDB builds an index after the create returns: list
+                // until none is under construction.
+                let mut listing = Value::Nil;
+                for _ in 0..50 {
+                    listing = send(
+                        &mut client,
+                        index_call(RequestType::GraphListIndices, &[&graph]),
+                    )
+                    .await
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                    if !value_to_json(&listing)
+                        .to_string()
+                        .contains("UNDER_CONSTRUCTION")
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                let raw_reply = send(
+                    &mut client,
+                    raw(&[
+                        case["command"].as_str().unwrap(),
+                        &graph,
+                        case["query"].as_str().unwrap(),
+                        "--compact",
+                        "SCHEMA_HASH",
+                        "0",
+                    ]),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+                let raw_json = match protocol {
+                    ProtocolVersion::RESP3 => resp2_schema(value_to_json(&raw_reply)),
+                    _ => value_to_json(&raw_reply),
+                };
+                delete(&mut client, &graph).await;
+                if bless {
+                    case["server_reply"] = raw_json;
+                    case["listing"] = value_to_json(&listing);
+                    continue;
+                }
+                assert_eq!(
+                    without_statistics_before_schema(&raw_json),
+                    without_statistics_before_schema(&case["server_reply"]),
+                    "{name}: the server's reply changed; recapture the fixture"
+                );
+                assert_eq!(
+                    value_to_json(&listing),
+                    case["listing"],
+                    "{name}: listing form"
+                );
+            }
+            if bless {
+                std::fs::write(LISTING_INDEX_FIXTURES, fixtures_text(&fixtures))
+                    .expect("write the fixture");
+            }
+        });
+    }
+
+    /// Range indexes on a node label and a relationship type, with names that
+    /// need backticks, are listed on both paths.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_range_indexes_are_listed_on_both_paths(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("list");
+            create_range(&mut client, &graph, "NODE", "My Label", &["a b", "c"]).await;
+            create_range(&mut client, &graph, "EDGE", "KNOWS", &["since"]).await;
+            assert_eq!(
+                list_tokens(&mut client, &graph).await,
+                [
+                    tokens(&["RANGE", "EDGE", "KNOWS", "since"]),
+                    tokens(&["RANGE", "NODE", "My Label", "a b", "c"]),
+                ]
+            );
+            let mut indexes: Vec<String> = rust_list(&mut client, &graph)
+                .await
+                .into_iter()
+                .map(|listed| format!("{:?}", listed.index))
+                .collect();
+            indexes.sort();
+            let mut expected = vec![
+                format!(
+                    "{:?}",
+                    range(Entity::Edge(RelType::new("KNOWS").unwrap()), &["since"])
+                ),
+                format!(
+                    "{:?}",
+                    range(Entity::Node(Label::new("My Label").unwrap()), &["a b", "c"])
+                ),
+            ];
+            expected.sort();
+            assert_eq!(indexes, expected);
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// A listed range index drops as listed: its tokens through the bindings,
+    /// the listed value through the Rust path.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_a_listed_range_index_drops_as_listed(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("list-drop");
+            create_range(&mut client, &graph, "NODE", "My Label", &["a b", "c"]).await;
+            create_range(&mut client, &graph, "EDGE", "KNOWS", &["since"]).await;
+            for listed in list_tokens(&mut client, &graph).await {
+                assert_eq!(
+                    drop_listed(&mut client, &graph, &listed).await.unwrap(),
+                    Value::Okay
+                );
+            }
+            assert_eq!(
+                list_tokens(&mut client, &graph).await,
+                Vec::<Vec<String>>::new()
+            );
+
+            create_range(&mut client, &graph, "NODE", "My Label", &["a b", "c"]).await;
+            create_range(&mut client, &graph, "EDGE", "KNOWS", &["since"]).await;
+            for listed in rust_list(&mut client, &graph).await {
+                let query = listed.index.drop_query(graph.as_str()).unwrap();
+                client.send_graph_command(&query, None).await.unwrap();
+            }
+            assert_eq!(
+                list_tokens(&mut client, &graph).await,
+                Vec::<Vec<String>>::new()
+            );
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// A full-text index lists as unsupported; dropping it is refused before
+    /// sending on both paths, so it stays.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_a_listed_fulltext_index_is_refused_on_drop_and_stays(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("list-fulltext");
+            for query in [
+                "CREATE FULLTEXT INDEX FOR (d:Doc) ON (d.text)",
+                "CREATE FULLTEXT INDEX FOR ()-[r:REVIEWED]-() ON (r.text)",
+            ] {
+                run(&mut client, RequestType::GraphQuery, &graph, query)
+                    .await
+                    .unwrap();
+            }
+            // A relationship type lists as EDGE, as for a range index.
+            let fulltext = [
+                tokens(&["FULLTEXT", "EDGE", "REVIEWED", "text"]),
+                tokens(&["FULLTEXT", "NODE", "Doc", "text"]),
+            ];
+            assert_eq!(list_tokens(&mut client, &graph).await, fulltext);
+            for listed in &fulltext {
+                let err = drop_listed(&mut client, &graph, listed).await.unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::ClientError, "{err}");
+                assert!(
+                    err.to_string().contains("indexes of kind FULLTEXT can't"),
+                    "{err}"
+                );
+            }
+            for listed in rust_list(&mut client, &graph).await {
+                let err = listed.index.drop_query(graph.as_str()).unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::ClientError, "{err}");
+            }
+            assert_eq!(list_tokens(&mut client, &graph).await, fulltext);
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// Listing a graph that doesn't exist returns the server's error, and,
+    /// unlike `GRAPH.QUERY`, leaves no empty graph behind.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_listing_a_missing_graph_fails_without_creating_it(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("list-missing");
+            let err = send(
+                &mut client,
+                index_call(RequestType::GraphListIndices, &[&graph]),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.is_server_reply(), "{err}");
+            assert!(err.to_string().contains("empty key"), "{err}");
+            let exists = send(&mut client, raw(&["EXISTS", &graph])).await.unwrap();
+            assert_eq!(exists, Value::Int(0));
+        });
+    }
+
+    /// Range indexes created one property at a time list as one index, which
+    /// drops as listed.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_a_range_index_built_in_two_creates_drops_as_listed(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("list-two");
+            create_range(&mut client, &graph, "NODE", "L", &["a"]).await;
+            create_range(&mut client, &graph, "NODE", "L", &["b"]).await;
+            let listing = list_tokens(&mut client, &graph).await;
+            assert_eq!(listing, [tokens(&["RANGE", "NODE", "L", "a", "b"])]);
+            assert_eq!(
+                drop_listed(&mut client, &graph, &listing[0]).await.unwrap(),
+                Value::Okay
+            );
+            assert_eq!(
+                list_tokens(&mut client, &graph).await,
+                Vec::<Vec<String>>::new()
+            );
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// Dropping a range index leaves a full-text index on the same property.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_dropping_a_range_index_keeps_a_fulltext_index_on_the_same_property(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("list-both");
+            create_range(&mut client, &graph, "NODE", "L", &["p"]).await;
+            run(
+                &mut client,
+                RequestType::GraphQuery,
+                &graph,
+                "CREATE FULLTEXT INDEX FOR (n:L) ON (n.p)",
+            )
+            .await
+            .unwrap();
+            let range = tokens(&["RANGE", "NODE", "L", "p"]);
+            let fulltext = tokens(&["FULLTEXT", "NODE", "L", "p"]);
+            assert_eq!(
+                list_tokens(&mut client, &graph).await,
+                [fulltext.clone(), range.clone()]
+            );
+            drop_listed(&mut client, &graph, &range).await.unwrap();
+            assert_eq!(list_tokens(&mut client, &graph).await, [fulltext]);
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// FalkorDB accepts an index on the empty property name, which the client
+    /// can't write: the listing still lists it, and dropping it is refused
+    /// before sending.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_an_index_on_the_empty_property_name_is_listed_and_refused_on_drop(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("list-empty-name");
+            create_range(&mut client, &graph, "NODE", "Other", &["a"]).await;
+            run(
+                &mut client,
+                RequestType::GraphQuery,
+                &graph,
+                "CREATE INDEX FOR (n:L) ON (n.``)",
+            )
+            .await
+            .unwrap();
+            let empty = tokens(&["RANGE", "NODE", "L", ""]);
+            let other = tokens(&["RANGE", "NODE", "Other", "a"]);
+            assert_eq!(
+                list_tokens(&mut client, &graph).await,
+                [empty.clone(), other]
+            );
+            let err = drop_listed(&mut client, &graph, &empty).await.unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ClientError, "{err}");
+            assert!(err.to_string().contains("a name can't be empty"), "{err}");
+            for listed in rust_list(&mut client, &graph).await {
+                let Index::Range(range) = &listed.index else {
+                    panic!("{listed:?}");
+                };
+                let result = listed.index.drop_query(graph.as_str());
+                if range.properties()[0].as_str().is_empty() {
+                    assert_eq!(result.unwrap_err().kind(), ErrorKind::ClientError);
+                } else {
+                    client
+                        .send_graph_command(&result.unwrap(), None)
+                        .await
+                        .unwrap();
+                }
+            }
+            assert_eq!(list_tokens(&mut client, &graph).await, [empty]);
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// The bindings' listing is a `GRAPH.RO_QUERY`, so it follows the
+    /// read-from setting.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_typed_list_indices_follows_read_from(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut writer = connect(servers, protocol).await;
+            let graph = graph_name("list-read-from");
+            seed(&mut writer, &graph).await;
+            for (read_from, expected) in [(None, (5, 0)), (Some(ReadFrom::PreferReplica), (0, 5))] {
+                let mut reader = connect_with(servers, protocol, read_from, false).await;
+                reset_stats(servers);
+                for _ in 0..5 {
+                    send(
+                        &mut reader,
+                        index_call(RequestType::GraphListIndices, &[&graph]),
+                    )
+                    .await
+                    .unwrap();
+                }
+                assert_eq!(
+                    calls_by_role(servers, "graph.RO_QUERY"),
+                    expected,
+                    "read_from {read_from:?}: (primary, replica) calls"
+                );
+            }
+            delete(&mut writer, &graph).await;
+        });
+    }
+}
+
+/// The graph hook gives the bindings a listing's shaped form, not the
+/// query's tagged form. A mock server stands in for FalkorDB.
+#[test]
+fn a_typed_index_listing_returns_the_listing_form_to_the_bindings() {
+    use glide_core::client::Client;
+    use glide_core::request_type::RequestType;
+    use std::collections::HashMap;
+    use utilities::mocks::{Mock, ServerMock};
+    use utilities::*;
+    let bulk = |s: &str| Value::BulkString(s.as_bytes().to_vec().into());
+    let cell = |tag: i64, v: Value| Value::Array(vec![Value::Int(tag), v]);
+    let header = ["label", "types", "entitytype", "status", "info"]
+        .iter()
+        .map(|c| Value::Array(vec![Value::Int(1), bulk(c)]))
+        .collect();
+    let row = Value::Array(vec![
+        cell(2, bulk("L")),
+        cell(
+            10,
+            Value::Array(vec![
+                bulk("p"),
+                cell(6, Value::Array(vec![cell(2, bulk("RANGE"))])),
+            ]),
+        ),
+        cell(2, bulk("NODE")),
+        cell(2, bulk("OPERATIONAL")),
+        cell(10, Value::Array(vec![])),
+    ]);
+    // The header, the rows and the statistics, then the schema element a
+    // typed query that sent `SCHEMA_HASH` gets.
+    let mut reply = b"*4\r\n".to_vec();
+    for part in [
+        Value::Array(header),
+        Value::Array(vec![row]),
+        Value::Array(vec![]),
+    ] {
+        encode_value(&part, &mut reply).unwrap();
+    }
+    let reply = String::from_utf8(reply).unwrap() + &hash_only(0);
+    let scripts = HashMap::from([("GRAPH.RO_QUERY".to_string(), vec![reply])]);
+    let responses = HashMap::from([(
+        "*2\r\n$4\r\nINFO\r\n$11\r\nREPLICATION\r\n".to_string(),
+        Value::BulkString(b"role:master\r\nconnected_slaves:0\r\n".to_vec().into()),
+    )]);
+    let mock = ServerMock::new_with_command_scripts(responses, scripts);
+    block_on_all(async {
+        let request = create_connection_request(&mock.get_addresses(), &Default::default());
+        let mut client = Client::new(request.into(), None).await.unwrap();
+        let mut cmd = RequestType::GraphListIndices.get_command().unwrap();
+        cmd.arg("g");
+        let listing = client.send_command(&mut cmd, None).await.unwrap();
+        assert_eq!(
+            listing,
+            Value::Array(vec![
+                Value::Int(GRAPH_REPLY_FORMAT_VERSION),
+                Value::Array(vec![Value::Array(vec![
+                    bulk("RANGE"),
+                    bulk("NODE"),
+                    bulk("L"),
+                    Value::Array(vec![bulk("p")]),
+                    bulk("OPERATIONAL"),
+                    Value::Nil,
+                    Value::Nil,
+                    cell(10, Value::Map(vec![])),
+                ])]),
+            ])
+        );
+    });
+}
+
+/// The RESP3 schema element with the hash alone, as FalkorDB ends the reply
+/// to a typed query whose `SCHEMA_HASH` matched (or that names nothing).
+fn hash_only(hash: i64) -> String {
+    format!("%1\r\n$4\r\nhash\r\n:{hash}\r\n")
 }
 
 /// The schema cache, against a mock server that checks the exact command:
@@ -1912,11 +2804,6 @@ mod schema_cache {
             bulk("propertyKeys"),
             array(&[]),
         )
-    }
-
-    /// The RESP3 schema element with the hash alone.
-    fn hash_only(hash: i64) -> String {
-        format!("%1\r\n{}{}", bulk("hash"), int(hash))
     }
 
     /// The command a typed query on `graph` sends with `hash`.
@@ -2081,4 +2968,49 @@ mod schema_cache {
             }
         });
     }
+}
+
+/// The graph hook gives the bindings an index call's shaped reply, not the
+/// query's tagged form. A mock server stands in for FalkorDB, so this runs
+/// everywhere.
+#[test]
+fn a_typed_index_create_returns_ok_to_the_bindings() {
+    use glide_core::client::Client;
+    use glide_core::request_type::RequestType;
+    use std::collections::HashMap;
+    use utilities::mocks::{Mock, ServerMock};
+    use utilities::*;
+    // The reply to a typed query that sent `SCHEMA_HASH`: the statistics,
+    // then the schema element.
+    let mut stats = Vec::new();
+    encode_value(
+        &Value::Array(vec![Value::BulkString(
+            b"Indices created: 1".to_vec().into(),
+        )]),
+        &mut stats,
+    )
+    .unwrap();
+    let reply = format!(
+        "*2\r\n{}{}",
+        String::from_utf8(stats).unwrap(),
+        hash_only(0)
+    );
+    let scripts = HashMap::from([("GRAPH.QUERY".to_string(), vec![reply])]);
+    let responses = HashMap::from([(
+        "*2\r\n$4\r\nINFO\r\n$11\r\nREPLICATION\r\n".to_string(),
+        Value::BulkString(b"role:master\r\nconnected_slaves:0\r\n".to_vec().into()),
+    )]);
+    let mock = ServerMock::new_with_command_scripts(responses, scripts);
+    block_on_all(async {
+        let request = create_connection_request(&mock.get_addresses(), &Default::default());
+        let mut client = Client::new(request.into(), None).await.unwrap();
+        let mut cmd = RequestType::GraphCreateIndex.get_command().unwrap();
+        for arg in ["g", "RANGE", "NODE", "L", "p"] {
+            cmd.arg(arg);
+        }
+        assert_eq!(
+            client.send_command(&mut cmd, None).await.unwrap(),
+            Value::Okay
+        );
+    });
 }
