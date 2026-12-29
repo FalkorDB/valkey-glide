@@ -123,7 +123,10 @@ fn masking_pattern(cmd_name: &str) -> MaskingPattern {
 /// Serialize command arguments for `db.query.text`, hiding sensitive values
 /// according to the command's `MaskingPattern`.
 pub fn serialize_query_text(cmd: &Cmd) -> Option<String> {
-    if cmd.is_typed_graph_call() {
+    // The flag first: it keeps every other command off the call lookup.
+    if cmd.is_typed_graph_call()
+        && crate::graph::TypedGraphCall::of(cmd).is_ok_and(|call| call.shows_graph_name())
+    {
         return serialize_typed_graph_call(cmd);
     }
     let mut args = cmd.args_iter().filter_map(|arg| match arg {
@@ -177,16 +180,19 @@ pub fn serialize_query_text(cmd: &Cmd) -> Option<String> {
 }
 
 /// `db.query.text` for a typed graph call: the command and the graph name,
-/// as `SET` shows its key, then one `?` for the query. The query can hold
+/// as `SET` shows its key, then one `?` for the rest, if any: the query, or
+/// a copy's destination, hidden on purpose so a span names only the graph the
+/// call reads. A delete shows no `?`. The query can hold
 /// values written inline, and the binding's arguments after it (the server
 /// timeout and the parameters, in an internal token form) are left out. Raw
 /// `GRAPH.*` commands stay fully masked, the default, since their query can
 /// carry a `CYPHER` prefix with parameter values.
 fn serialize_typed_graph_call(cmd: &Cmd) -> Option<String> {
     let name = String::from_utf8_lossy(cmd.arg_idx(0)?);
-    Some(match cmd.arg_idx(1) {
-        Some(graph) => format!("{name} {} ?", String::from_utf8_lossy(graph)),
-        None => name.into_owned(),
+    Some(match (cmd.arg_idx(1), cmd.arg_idx(2)) {
+        (Some(graph), Some(_)) => format!("{name} {} ?", String::from_utf8_lossy(graph)),
+        (Some(graph), None) => format!("{name} {}", String::from_utf8_lossy(graph)),
+        (None, _) => name.into_owned(),
     })
 }
 
@@ -378,6 +384,33 @@ mod tests {
         assert_eq!(text, "GRAPH.QUERY ? ? ? ? ? ? ? ?");
         let bare = crate::graph::typed_command(crate::graph::GraphQueryKind::Query);
         assert_eq!(serialize_query_text(&bare).unwrap(), "GRAPH.QUERY");
+    }
+
+    /// A delete names no hidden argument; a copy hides its destination.
+    #[test]
+    fn test_a_typed_delete_or_copy_shows_its_graph() {
+        use crate::graph::LifecycleCall;
+        let mut delete = LifecycleCall::Delete.typed_command();
+        delete.arg("social");
+        assert_eq!(
+            serialize_query_text(&delete).unwrap(),
+            "GRAPH.DELETE social"
+        );
+        let mut copy = LifecycleCall::Copy.typed_command();
+        copy.arg("social").arg("backup");
+        assert_eq!(serialize_query_text(&copy).unwrap(), "GRAPH.COPY social ?");
+    }
+
+    /// A marked command whose name no typed call has shows no graph name: it
+    /// is masked as the raw command is.
+    #[test]
+    fn test_a_marked_command_of_no_typed_call_is_masked_like_the_raw_one() {
+        let mut marked = make_cmd("GRAPH.NOPE", &["g", "x"]);
+        marked.set_typed_graph_call(true);
+        let raw = make_cmd("GRAPH.NOPE", &["g", "x"]);
+        let text = serialize_query_text(&raw).unwrap();
+        assert_eq!(serialize_query_text(&marked).unwrap(), text);
+        assert_eq!(text, "GRAPH.NOPE ? ?");
     }
 
     #[test]

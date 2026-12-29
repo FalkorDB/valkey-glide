@@ -365,6 +365,13 @@ def test_graph_request_builds_queries_and_cannot_become_a_non_graph_request():
         query.args = ["g", "RETURN 2"]  # type: ignore[misc]
 
 
+def test_graph_delete_and_copy_requests_carry_their_names():
+    delete = _GraphRequest.delete(b"{s}")
+    assert (delete.request_type, delete.args) == (RequestType.GraphDelete, [b"{s}"])
+    copy = _GraphRequest.copy("{s}", b"{s}b")
+    assert (copy.request_type, copy.args) == (RequestType.GraphCopy, ["{s}", b"{s}b"])
+
+
 _GRAPH_REQUEST_TYPES = sorted(
     name for name in vars(RequestType) if name.startswith("Graph")
 )

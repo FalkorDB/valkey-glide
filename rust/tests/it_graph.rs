@@ -438,6 +438,96 @@ graph_test!(
     }
 );
 
+/// A source graph name and a destination name in its slot: a cluster
+/// copy needs both keys in one slot.
+fn copy_names(test: &str) -> (String, String) {
+    let source = format!("{{{}}}", graph_name(test));
+    let destination = format!("{source}-copy");
+    (source, destination)
+}
+
+/// The number of keys named `key` (`EXISTS`).
+async fn exists<C: CustomCommand>(client: &C, key: &str) -> i64 {
+    match client.custom_command(&["EXISTS", key]).await.unwrap() {
+        ValkeyValue::Int(n) => n,
+        other => panic!("EXISTS replied {other:?}"),
+    }
+}
+
+graph_test!(graph_delete_removes_the_graph, client, {
+    let graph = graph_name("delete");
+    two_nodes(&client, &graph).await;
+    client.graph_delete(graph.as_str()).await.unwrap();
+    assert_eq!(exists(&client, &graph).await, 0);
+});
+
+graph_test!(
+    graph_delete_of_a_missing_graph_is_the_servers_error,
+    client,
+    {
+        match client.graph_delete(graph_name("missing")).await {
+            Err(GlideError::Request(msg)) => assert!(msg.contains("empty key"), "{msg}"),
+            other => panic!("expected the server's error, got {other:?}"),
+        }
+    }
+);
+
+graph_test!(graph_copy_makes_the_destination_with_the_data, client, {
+    let (source, destination) = copy_names("copy");
+    two_nodes(&client, &source).await;
+    client
+        .graph_copy(source.as_str(), destination.as_bytes())
+        .await
+        .unwrap();
+    let res = client
+        .graph_ro_query(
+            destination.as_str(),
+            "MATCH (p:P) RETURN p.v ORDER BY p.v",
+            GraphQueryOptions::default(),
+        )
+        .await
+        .unwrap();
+    let values: Vec<i64> = res.rows().map(|r| r.get(0).unwrap()).collect();
+    assert_eq!(values, [1, 2]);
+    delete(&client, &source).await;
+    delete(&client, &destination).await;
+});
+
+graph_test!(
+    graph_copy_onto_an_existing_graph_is_the_servers_error,
+    client,
+    {
+        let (source, destination) = copy_names("copy-exists");
+        two_nodes(&client, &source).await;
+        two_nodes(&client, &destination).await;
+        match client
+            .graph_copy(source.as_str(), destination.as_str())
+            .await
+        {
+            Err(GlideError::Request(msg)) => assert!(msg.contains("already exists"), "{msg}"),
+            other => panic!("expected the server's error, got {other:?}"),
+        }
+        delete(&client, &source).await;
+        delete(&client, &destination).await;
+    }
+);
+
+graph_test!(
+    a_nul_byte_in_a_delete_name_is_refused_before_sending,
+    client,
+    {
+        // FalkorDB would cut the name at the NUL and delete `graph`.
+        let graph = graph_name("nul");
+        two_nodes(&client, &graph).await;
+        match client.graph_delete(format!("{graph}\0x")).await {
+            Err(GlideError::Request(msg)) => assert!(msg.contains("NUL byte"), "{msg}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert_eq!(exists(&client, &graph).await, 1);
+        delete(&client, &graph).await;
+    }
+);
+
 /// About 1.2 s on FalkorDB 6.4: longer than the 200 ms request timeout of
 /// the clients `timeout_test!` builds.
 const SLOW: &str = "UNWIND range(1, 60000000) AS x RETURN count(x)";
@@ -614,3 +704,49 @@ blocking_test!(blocking_refusals_are_request_errors, client, {
     );
     assert!(matches!(zero, Err(GlideError::Request(_))), "{zero:?}");
 });
+
+#[cfg(feature = "sync")]
+blocking_test!(blocking_graph_copy_makes_the_destination, client, {
+    let (source, destination) = copy_names("sync-copy");
+    client
+        .graph_query(&source, "CREATE (:P {v: 1})", GraphQueryOptions::default())
+        .expect("blocking query");
+    client
+        .graph_copy(&source, &destination)
+        .expect("blocking copy");
+    let res = client
+        .graph_ro_query(
+            &destination,
+            "MATCH (p:P) RETURN p.v",
+            GraphQueryOptions::default(),
+        )
+        .expect("the copy is there");
+    assert_eq!(res.rows().next().unwrap().get::<i64>(0).unwrap(), 1);
+    client.graph_delete(&source).unwrap();
+    client.graph_delete(&destination).unwrap();
+});
+
+#[cfg(feature = "sync")]
+blocking_test!(blocking_graph_delete_removes_the_graph, client, {
+    let graph = graph_name("sync-delete");
+    client
+        .graph_query(&graph, "CREATE (:P)", GraphQueryOptions::default())
+        .expect("blocking query");
+    client.graph_delete(&graph).expect("blocking delete");
+    assert_eq!(
+        client.custom_command(&["EXISTS", graph.as_str()]).unwrap(),
+        ValkeyValue::Int(0)
+    );
+});
+
+#[cfg(feature = "sync")]
+blocking_test!(
+    blocking_graph_delete_of_a_missing_graph_is_the_servers_error,
+    client,
+    {
+        match client.graph_delete(graph_name("sync-missing")) {
+            Err(GlideError::Request(msg)) => assert!(msg.contains("empty key"), "{msg}"),
+            other => panic!("expected the server's error, got {other:?}"),
+        }
+    }
+);

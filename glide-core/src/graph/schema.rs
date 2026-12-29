@@ -342,6 +342,24 @@ impl SchemaCache {
         };
     }
 
+    /// Drops the entry for `graph` in `database`, after the client deleted
+    /// the graph there. Entries of other databases stay. What it drops is
+    /// freed after the lock is released.
+    pub(crate) fn remove(&self, database: u32, graph: &[u8]) {
+        let _freed_unlocked = {
+            let mut lru = self.lock();
+            let Some(entries) = lru.peek_mut(graph) else {
+                return;
+            };
+            let Some(i) = entries.iter().position(|(db, _)| *db == database) else {
+                return;
+            };
+            let names = entries.swap_remove(i);
+            let graph = entries.is_empty().then(|| lru.pop_entry(graph));
+            (names, graph)
+        };
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.lock().len()
@@ -691,6 +709,21 @@ mod tests {
         // Replacing an entry of a full cache drops nothing.
         cache.offer(0, b"c", 0, hashed(5));
         assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn remove_drops_one_databases_entry_and_an_emptied_graph() {
+        let cache = SchemaCache::default();
+        cache.put_new(0, b"g", hashed(1));
+        cache.put_new(1, b"g", hashed(2));
+        cache.remove(1, b"g");
+        assert!(cache.get(1, b"g").is_none());
+        assert_eq!(held(&cache), Some(1), "database 0 keeps its entry");
+        cache.remove(0, b"g");
+        assert_eq!(cache.len(), 0, "no graph name left with no entries");
+        // Nothing held: nothing to do.
+        cache.remove(0, b"g");
+        cache.remove(0, b"h");
     }
 
     #[test]

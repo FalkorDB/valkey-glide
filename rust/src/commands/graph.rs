@@ -122,6 +122,10 @@
 //!
 //! Graph queries can't be added to a pipeline yet; send raw `GRAPH.*`
 //! commands there.
+//!
+//! [`GraphCommands::graph_delete`] and [`GraphCommands::graph_copy`] delete
+//! and copy whole graphs. On a cluster client a copy's two names must share
+//! a slot, through a hash tag such as `{social}` and `{social}backup`.
 
 use crate::ValkeyResult;
 use crate::error::GlideError;
@@ -132,6 +136,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 mod entities;
+mod lifecycle;
 mod params;
 pub use entities::{Edge, EdgeId, Node, NodeId, Path, Properties};
 #[doc(hidden)]
@@ -196,14 +201,7 @@ impl GraphRequest {
             params,
             server_timeout,
         } = options;
-        // A `ToSingleValkeyArg` writes exactly one argument; refuse rather
-        // than send an empty name if an implementation breaks that.
-        let mut args = graph.to_valkey_args().into_iter();
-        let (Some(graph), None) = (args.next(), args.next()) else {
-            return Err(GlideError::Request(
-                "a graph name must be exactly one argument".into(),
-            ));
-        };
+        let graph = one_name(graph, "a graph name")?;
         let mut query =
             GraphQuery::new(kind, graph, query).map_err(GlideError::from_redis_error)?;
         if !params.is_empty() {
@@ -219,6 +217,66 @@ impl GraphRequest {
 
     pub(crate) fn into_query(self) -> GraphQuery {
         self.query
+    }
+}
+
+/// The one argument a `ToSingleValkeyArg` graph name writes. Refused rather
+/// than sent as an empty or merged name if an implementation writes zero or
+/// several.
+fn one_name<K: ToSingleValkeyArg>(name: K, what: &str) -> ValkeyResult<Vec<u8>> {
+    let mut args = name.to_valkey_args().into_iter();
+    match (args.next(), args.next()) {
+        (Some(name), None) => Ok(name),
+        _ => Err(GlideError::Request(format!(
+            "{what} must be exactly one argument"
+        ))),
+    }
+}
+
+/// A typed delete or copy for glide-core's `Client::send_graph_delete` or
+/// `send_graph_copy`. Only [`GraphCommands`] builds one; glide-core checks
+/// the names (no NUL byte) before sending.
+#[doc(hidden)]
+pub struct GraphLifecycleRequest {
+    call: LifecycleCall,
+}
+
+/// The call a [`GraphLifecycleRequest`] makes, with its graph names.
+#[derive(Debug, PartialEq)]
+pub(crate) enum LifecycleCall {
+    Delete {
+        graph: Vec<u8>,
+    },
+    Copy {
+        source: Vec<u8>,
+        destination: Vec<u8>,
+    },
+}
+
+impl GraphLifecycleRequest {
+    fn delete<K: ToSingleValkeyArg>(graph: K) -> ValkeyResult<Self> {
+        let graph = one_name(graph, "a graph name")?;
+        Ok(GraphLifecycleRequest {
+            call: LifecycleCall::Delete { graph },
+        })
+    }
+
+    fn copy<S: ToSingleValkeyArg, D: ToSingleValkeyArg>(
+        source: S,
+        destination: D,
+    ) -> ValkeyResult<Self> {
+        let source = one_name(source, "a source graph name")?;
+        let destination = one_name(destination, "a destination graph name")?;
+        Ok(GraphLifecycleRequest {
+            call: LifecycleCall::Copy {
+                source,
+                destination,
+            },
+        })
+    }
+
+    pub(crate) fn into_call(self) -> LifecycleCall {
+        self.call
     }
 }
 
@@ -299,6 +357,57 @@ pub trait GraphCommands: GraphDispatch + Sync {
         let request = GraphRequest::new(GraphQueryKind::RoQuery, graph, query, options)?;
         self.graph_client().query(request).await
     }
+
+    /// Deletes `graph` (`GRAPH.DELETE`) with its indexes and constraints, on
+    /// the primary that owns its key, then drops the names the client cached
+    /// for it in the selected database.
+    ///
+    /// Fails with a [`GlideError::Request`]: before anything is sent for a NUL
+    /// byte in the name, since FalkorDB would cut the name there and delete
+    /// another graph; with FalkorDB's error for a graph that doesn't exist
+    /// ("Invalid graph operation on empty key") or a key of another type
+    /// ("Existing: key has wrong Redis type").
+    async fn graph_delete<K: ToSingleValkeyArg + Send>(&self, graph: K) -> ValkeyResult<()> {
+        self.graph_client()
+            .lifecycle(GraphLifecycleRequest::delete(graph)?)
+            .await
+    }
+
+    /// Copies graph `source` to a new graph `destination` (`GRAPH.COPY`):
+    /// its nodes, edges, indexes and constraints. On a cluster client both
+    /// names must hash to one slot: give them a shared hash tag, such as
+    /// `{social}` and `{social}backup`.
+    ///
+    /// `GRAPH.COPY` takes no server timeout, so the call waits for the
+    /// client's request timeout. A copy takes about 0.6 s per million nodes
+    /// on FalkorDB 6.4.1: copy a large graph on a client with a longer
+    /// request timeout. On a [`GlideError::Timeout`] GLIDE stops waiting, but
+    /// the server keeps copying.
+    ///
+    /// Fails with a [`GlideError::Request`]: before anything is sent for a NUL
+    /// byte in either name; with FalkorDB's error for a `destination` that
+    /// exists, `source` included ("destination: key already exists"), a
+    /// missing `source` ("Invalid graph operation on empty key"), or a key of
+    /// another type, the destination included ("Existing: key has wrong
+    /// Redis type"); on a cluster client, with the server's `CROSSSLOT` error
+    /// for names in different slots, and nothing is copied.
+    ///
+    /// ```rust,no_run
+    /// use glide::GraphCommands;
+    /// # async fn demo(client: glide::GlideClusterClient) -> glide::ValkeyResult<()> {
+    /// client.graph_copy("{social}", "{social}backup").await?;
+    /// client.graph_delete("{social}").await?;
+    /// # Ok(()) }
+    /// ```
+    async fn graph_copy<S: ToSingleValkeyArg + Send, D: ToSingleValkeyArg + Send>(
+        &self,
+        source: S,
+        destination: D,
+    ) -> ValkeyResult<()> {
+        self.graph_client()
+            .lifecycle(GraphLifecycleRequest::copy(source, destination)?)
+            .await
+    }
 }
 
 impl<T: GraphDispatch + Sync + ?Sized> GraphCommands for T {}
@@ -338,6 +447,26 @@ pub trait GraphCommandsSync: GraphDispatchSync {
     ) -> ValkeyResult<GraphResult> {
         let request = GraphRequest::new(GraphQueryKind::RoQuery, graph, query, options)?;
         crate::sync::block_on(self.graph_client().query(request))
+    }
+
+    /// Blocking [`GraphCommands::graph_delete`].
+    fn graph_delete<K: ToSingleValkeyArg>(&self, graph: K) -> ValkeyResult<()> {
+        crate::sync::block_on(
+            self.graph_client()
+                .lifecycle(GraphLifecycleRequest::delete(graph)?),
+        )
+    }
+
+    /// Blocking [`GraphCommands::graph_copy`].
+    fn graph_copy<S: ToSingleValkeyArg, D: ToSingleValkeyArg>(
+        &self,
+        source: S,
+        destination: D,
+    ) -> ValkeyResult<()> {
+        crate::sync::block_on(
+            self.graph_client()
+                .lifecycle(GraphLifecycleRequest::copy(source, destination)?),
+        )
     }
 }
 
@@ -480,21 +609,24 @@ fn convert_rows_with<T>(
         .map(|(row, r)| {
             row.into_iter()
                 .zip(1..)
-                .map(|(value, c)| convert(value).map_err(|d| undecodable(r, c, d)))
+                .map(|(value, c)| {
+                    convert(value).map_err(|d| undecodable(format!("row {r}, column {c}: {d}")))
+                })
                 .collect()
         })
         .collect()
 }
 
-/// The error for a cell that doesn't convert, worded as core's error for a
-/// reply it can't decode: the query ran on the server, so a write was
-/// applied. It names the row and the column by position, from 1, never the
-/// value or the column name, which can hold user data.
-fn undecodable(row: usize, column: usize, detail: &str) -> GlideError {
+/// The error for a reply this client can't convert, worded as core's error
+/// for a reply it can't decode: the command ran on the server, so a write
+/// was applied. The caller's `detail` says where, by position (a cell's row
+/// and column, from 1), never the value or a column name, which can hold
+/// user data.
+fn undecodable(detail: String) -> GlideError {
     GlideError::from_redis_error(redis::RedisError::from((
         redis::ErrorKind::TypeError,
-        "The graph query ran on the server, but its reply could not be decoded",
-        format!("row {row}, column {column}: {detail}"),
+        "The graph command ran on the server, but its reply could not be decoded",
+        detail,
     )))
 }
 
@@ -922,19 +1054,66 @@ mod tests {
         assert!(!format!("{options:?}").contains("secret-value"));
     }
 
+    /// A broken `ToSingleValkeyArg` that writes `self.0` arguments.
+    struct Args(usize);
+    impl crate::ToValkeyArgs for Args {
+        fn write_valkey_args<W: ?Sized + crate::ValkeyWrite>(&self, out: &mut W) {
+            for _ in 0..self.0 {
+                out.write_arg(b"g");
+            }
+        }
+    }
+    impl ToSingleValkeyArg for Args {}
+
+    /// A delete or a copy carries its names, as bytes, in their order.
+    #[test]
+    fn a_lifecycle_request_carries_its_graph_names() {
+        assert_eq!(
+            GraphLifecycleRequest::delete("{s}").unwrap().into_call(),
+            LifecycleCall::Delete {
+                graph: b"{s}".to_vec()
+            }
+        );
+        assert_eq!(
+            GraphLifecycleRequest::copy(b"{s}".as_slice(), String::from("{s}b"))
+                .unwrap()
+                .into_call(),
+            LifecycleCall::Copy {
+                source: b"{s}".to_vec(),
+                destination: b"{s}b".to_vec(),
+            }
+        );
+    }
+
+    /// A delete's or a copy's name that isn't one argument is refused, each
+    /// naming which name it is.
+    #[test]
+    fn a_lifecycle_name_that_is_not_one_argument_is_refused() {
+        let refused = |result: ValkeyResult<GraphLifecycleRequest>| match result {
+            Err(GlideError::Request(m)) => m,
+            Err(other) => panic!("expected a request error, got {other:?}"),
+            Ok(_) => panic!("accepted"),
+        };
+        for n in [0, 2] {
+            assert_eq!(
+                refused(GraphLifecycleRequest::delete(Args(n))),
+                "a graph name must be exactly one argument"
+            );
+            assert_eq!(
+                refused(GraphLifecycleRequest::copy(Args(n), "d")),
+                "a source graph name must be exactly one argument"
+            );
+            assert_eq!(
+                refused(GraphLifecycleRequest::copy("s", Args(n))),
+                "a destination graph name must be exactly one argument"
+            );
+        }
+    }
+
     /// A broken `ToSingleValkeyArg` (zero or two arguments) is refused, not
     /// sent as an empty or truncated graph name.
     #[test]
     fn a_graph_name_that_is_not_one_argument_is_refused() {
-        struct Args(usize);
-        impl crate::ToValkeyArgs for Args {
-            fn write_valkey_args<W: ?Sized + crate::ValkeyWrite>(&self, out: &mut W) {
-                for _ in 0..self.0 {
-                    out.write_arg(b"g");
-                }
-            }
-        }
-        impl ToSingleValkeyArg for Args {}
         for n in [0, 2] {
             assert!(
                 matches!(
@@ -1167,7 +1346,7 @@ mod tests {
         assert_eq!(
             text,
             &format!(
-                "The graph query ran on the server, but its reply could not be decoded - \
+                "The graph command ran on the server, but its reply could not be decoded - \
                  TypeError: row 2, column 2: {NO_CLIENT_TYPE}"
             )
         );
@@ -1200,10 +1379,11 @@ mod tests {
         let GlideError::Request(core) = GlideError::from_redis_error(core) else {
             panic!("core's decode error is a request error");
         };
-        let GlideError::Request(ours) = undecodable(1, 1, NO_CLIENT_TYPE) else {
+        let GlideError::Request(ours) = undecodable(format!("row 1, column 1: {NO_CLIENT_TYPE}"))
+        else {
             panic!("a request error");
         };
-        let prefix = "The graph query ran on the server, but its reply could not be decoded - \
+        let prefix = "The graph command ran on the server, but its reply could not be decoded - \
                       TypeError: row 1, column 1: ";
         assert!(core.starts_with(prefix), "{core}");
         assert_eq!(ours, format!("{prefix}{NO_CLIENT_TYPE}"));

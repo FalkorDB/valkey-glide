@@ -97,6 +97,16 @@ class _GraphRequest:
             _request_args(graph, query, params, server_timeout),
         )
 
+    @classmethod
+    def delete(cls, graph: TEncodable) -> "_GraphRequest":
+        """`GRAPH.DELETE graph`."""
+        return cls(RequestType.GraphDelete, [graph])
+
+    @classmethod
+    def copy(cls, source: TEncodable, destination: TEncodable) -> "_GraphRequest":
+        """`GRAPH.COPY source destination`."""
+        return cls(RequestType.GraphCopy, [source, destination])
+
 
 def _request_args(
     graph: TEncodable,

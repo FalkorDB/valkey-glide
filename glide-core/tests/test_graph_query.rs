@@ -1344,6 +1344,25 @@ mod graph_query {
             assert_eq!(err.kind(), ErrorKind::ClientError, "{err}");
             assert!(err.to_string().contains("scoped connection"), "{err}");
             assert_eq!(calls_by_role(servers, "graph.QUERY"), (0, 0));
+            for (request, names) in [
+                (RequestType::GraphDelete, vec![graph.clone()]),
+                (
+                    RequestType::GraphCopy,
+                    vec![graph.clone(), format!("{graph}-copy")],
+                ),
+            ] {
+                let mut cmd = request.get_command().unwrap();
+                for name in &names {
+                    cmd.arg(name);
+                }
+                let err = client
+                    .send_command_on_connection(&cmd, &mut connection, &mut auth_generation, false)
+                    .await
+                    .unwrap_err();
+                assert!(err.to_string().contains("scoped connection"), "{err}");
+            }
+            assert_eq!(calls_by_role(servers, "graph.DELETE"), (0, 0));
+            assert_eq!(calls_by_role(servers, "graph.COPY"), (0, 0));
 
             client
                 .send_command_on_connection(
@@ -1461,7 +1480,7 @@ mod graph_query {
                 .await
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ClientError, "{err}");
-            assert!(err.to_string().contains("queued the query"), "{err}");
+            assert!(err.to_string().contains("queued the command"), "{err}");
             // The transaction was still open, and discarding it drops the query.
             assert_eq!(
                 send(&mut client, raw(&["DISCARD"])).await.unwrap(),
@@ -1830,6 +1849,481 @@ mod graph_query {
             delete(&mut writer, &graph).await;
         });
     }
+
+    async fn exists(client: &mut Client, key: &str) -> bool {
+        send(client, raw(&["EXISTS", key])).await.unwrap() == Value::Int(1)
+    }
+
+    /// Two graph names in one slot, through a shared hash tag, so a copy
+    /// between them works on a cluster too.
+    fn same_slot_names(test: &str) -> (String, String) {
+        let tag = graph_name(test);
+        (format!("{{{tag}}}src"), format!("{{{tag}}}dst"))
+    }
+
+    /// A typed delete removes the graph and returns `OK`, on both paths.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_a_typed_delete_removes_the_graph(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let (rust, bindings) = (graph_name("delete-rust"), graph_name("delete-bindings"));
+            for graph in [&rust, &bindings] {
+                run(&mut client, RequestType::GraphQuery, graph, "CREATE (:A)")
+                    .await
+                    .unwrap();
+            }
+            client
+                .send_graph_delete(rust.as_bytes(), None)
+                .await
+                .unwrap();
+            let mut typed = RequestType::GraphDelete.get_command().unwrap();
+            typed.arg(&bindings);
+            assert_eq!(send(&mut client, typed).await.unwrap(), Value::Okay);
+            for graph in [&rust, &bindings] {
+                assert!(!exists(&mut client, graph).await, "{graph}");
+            }
+        });
+    }
+
+    /// Deleting a graph that doesn't exist is the server's error and creates
+    /// no key.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_deleting_a_missing_graph_is_the_servers_error_and_creates_no_key(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let missing = graph_name("missing");
+            let err = client
+                .send_graph_delete(missing.as_bytes(), None)
+                .await
+                .unwrap_err();
+            assert!(err.is_server_reply(), "{err}");
+            assert!(
+                err.to_string()
+                    .contains("Invalid graph operation on empty key"),
+                "{err}"
+            );
+            assert!(!exists(&mut client, &missing).await);
+        });
+    }
+
+    /// Deleting a key of another type is the server's error and leaves the
+    /// key as it was.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_deleting_a_key_of_another_type_is_the_servers_error_and_leaves_it(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let string = graph_name("string");
+            send(&mut client, raw(&["SET", &string, "v"]))
+                .await
+                .unwrap();
+            let err = client
+                .send_graph_delete(string.as_bytes(), None)
+                .await
+                .unwrap_err();
+            assert!(err.is_server_reply(), "{err}");
+            assert!(err.to_string().contains("wrong Redis type"), "{err}");
+            let value = send(&mut client, raw(&["GET", &string])).await.unwrap();
+            assert_eq!(value, Value::BulkString(b"v".to_vec().into()));
+            send(&mut client, raw(&["DEL", &string])).await.unwrap();
+        });
+    }
+
+    /// A delete or a copy with a NUL byte in a graph name fails before
+    /// sending: FalkorDB would cut the name and act on graph `victim`.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_a_nul_byte_in_a_delete_or_copy_name_is_refused_before_sending(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let (victim, copy) = same_slot_names("nul");
+            seed(&mut client, &victim).await;
+            reset_stats(servers);
+            let nul_name = format!("{victim}\0x");
+            let errors = [
+                client.send_graph_delete(nul_name.as_bytes(), None).await,
+                client
+                    .send_graph_copy(nul_name.as_bytes(), copy.as_bytes(), None)
+                    .await,
+                client
+                    .send_graph_copy(copy.as_bytes(), nul_name.as_bytes(), None)
+                    .await,
+            ];
+            for result in errors {
+                let err = result.unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::ClientError, "{err}");
+            }
+            assert_eq!(calls_by_role(servers, "graph.DELETE"), (0, 0));
+            assert_eq!(calls_by_role(servers, "graph.COPY"), (0, 0));
+            let reply = run(&mut client, RequestType::GraphRoQuery, &victim, COUNT_A)
+                .await
+                .unwrap();
+            assert_eq!(rows(reply), one_integer(1), "graph {victim} is untouched");
+            delete(&mut client, &victim).await;
+        });
+    }
+
+    /// A delete or a copy from the bindings with a graph name missing or
+    /// extra fails before sending.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_a_delete_or_copy_with_wrong_arity_is_refused_before_sending(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let (source, destination) = same_slot_names("arity");
+            reset_stats(servers);
+            let names = [source.as_str(), destination.as_str(), "extra"];
+            for (request, count) in [
+                (RequestType::GraphDelete, 0),
+                (RequestType::GraphDelete, 2),
+                (RequestType::GraphCopy, 1),
+                (RequestType::GraphCopy, 3),
+            ] {
+                let mut cmd = request.get_command().unwrap();
+                for name in &names[..count] {
+                    cmd.arg(*name);
+                }
+                let err = send(&mut client, cmd).await.unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::ClientError, "{request:?}: {err}");
+            }
+            assert_eq!(calls_by_role(servers, "graph.DELETE"), (0, 0));
+            assert_eq!(calls_by_role(servers, "graph.COPY"), (0, 0));
+        });
+    }
+
+    /// A route that names a node, here a primary that doesn't own the
+    /// graph's slot, which no default route picks for this write.
+    fn route_to_another_primary(key: &str) -> SingleNodeRoutingInfo {
+        // Three shards of about 5,461 slots each: 8,192 slots away is always
+        // another shard.
+        let slot = (redis::cluster_topology::get_slot(key.as_bytes()) + 8192) % 16384;
+        SingleNodeRoutingInfo::SpecificNode(Route::new(slot, SlotAddr::Master))
+    }
+
+    /// A delete follows its route: the routed primary rejects it with MOVED
+    /// and the owner runs it after the redirect, so the primaries count it
+    /// twice. Without the route only the owner would.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_a_typed_delete_follows_an_explicit_route(
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let servers = Servers::Cluster;
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("delete-route");
+            seed(&mut client, &graph).await;
+            reset_stats(servers);
+            client
+                .send_graph_delete(graph.as_bytes(), Some(route_to_another_primary(&graph)))
+                .await
+                .unwrap();
+            assert_eq!(calls_by_role(servers, "graph.DELETE").0, 2);
+            assert!(!exists(&mut client, &graph).await);
+        });
+    }
+
+    /// As for a delete: a routed copy is rejected by the routed primary,
+    /// then run by the owner.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_a_typed_copy_follows_an_explicit_route(
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let servers = Servers::Cluster;
+            let mut client = connect(servers, protocol).await;
+            let (source, destination) = same_slot_names("copy-route");
+            seed(&mut client, &source).await;
+            reset_stats(servers);
+            client
+                .send_graph_copy(
+                    source.as_bytes(),
+                    destination.as_bytes(),
+                    Some(route_to_another_primary(&source)),
+                )
+                .await
+                .unwrap();
+            assert_eq!(calls_by_role(servers, "graph.COPY").0, 2);
+            assert!(exists(&mut client, &destination).await);
+            for graph in [&source, &destination] {
+                delete(&mut client, graph).await;
+            }
+        });
+    }
+
+    /// A typed copy creates the destination with the source's nodes, edges,
+    /// names and indexes, on both paths. The names share a hash tag, so on a
+    /// cluster this is the same-slot copy that works.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_a_typed_copy_creates_the_destination_with_the_same_data(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let (source, destination) = same_slot_names("copy");
+            let bindings_copy = format!("{destination}2");
+            for query in [
+                "CREATE (:A {x: 1})-[:R]->(:B {y: 2})",
+                "CREATE INDEX FOR (n:A) ON (n.x)",
+            ] {
+                run(&mut client, RequestType::GraphQuery, &source, query)
+                    .await
+                    .unwrap();
+            }
+            client
+                .send_graph_copy(source.as_bytes(), destination.as_bytes(), None)
+                .await
+                .unwrap();
+            let mut typed = RequestType::GraphCopy.get_command().unwrap();
+            typed.arg(&source).arg(&bindings_copy);
+            assert_eq!(send(&mut client, typed).await.unwrap(), Value::Okay);
+            let read = |reply: GraphReply| -> Vec<String> {
+                reply
+                    .rows()
+                    .iter()
+                    .flatten()
+                    .map(|cell| match cell {
+                        GraphValue::Node(node) => {
+                            format!("{}{:?}", node.labels().join(":"), node.properties())
+                        }
+                        GraphValue::Edge(edge) => edge.relationship_type().to_string(),
+                        other => format!("{other:?}"),
+                    })
+                    .collect()
+            };
+            let mut graphs = Vec::new();
+            for graph in [&source, &destination, &bindings_copy] {
+                let mut cells = Vec::new();
+                for text in [
+                    "MATCH (a)-[r]->(b) RETURN a, r, b",
+                    "CALL db.indexes() YIELD label, properties RETURN label, properties",
+                ] {
+                    let query =
+                        GraphQuery::new(GraphQueryKind::RoQuery, graph.as_str(), text).unwrap();
+                    let reply = client.send_graph_command(&query, None).await.unwrap();
+                    cells.extend(read(reply));
+                }
+                graphs.push(cells);
+            }
+            assert_eq!(graphs[0].len(), 5, "{:?}", graphs[0]);
+            assert_eq!(graphs[1], graphs[0]);
+            assert_eq!(graphs[2], graphs[0]);
+            for graph in [&source, &destination, &bindings_copy] {
+                delete(&mut client, graph).await;
+            }
+        });
+    }
+
+    /// A copy onto an existing graph is the server's error and leaves that
+    /// graph as it was.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_a_copy_to_an_existing_destination_is_the_servers_error(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let (source, destination) = same_slot_names("copy-exists");
+            run(
+                &mut client,
+                RequestType::GraphQuery,
+                &source,
+                "CREATE (:A), (:A)",
+            )
+            .await
+            .unwrap();
+            run(
+                &mut client,
+                RequestType::GraphQuery,
+                &destination,
+                "CREATE (:A)",
+            )
+            .await
+            .unwrap();
+            let err = client
+                .send_graph_copy(source.as_bytes(), destination.as_bytes(), None)
+                .await
+                .unwrap_err();
+            assert!(err.is_server_reply(), "{err}");
+            assert!(err.to_string().contains("key already exists"), "{err}");
+            let reply = run(
+                &mut client,
+                RequestType::GraphRoQuery,
+                &destination,
+                COUNT_A,
+            )
+            .await
+            .unwrap();
+            assert_eq!(rows(reply), one_integer(1), "the destination is unchanged");
+            for graph in [&source, &destination] {
+                delete(&mut client, graph).await;
+            }
+        });
+    }
+
+    /// Copying a graph that doesn't exist is the server's error and creates
+    /// no destination.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_copying_a_missing_graph_is_the_servers_error_and_creates_nothing(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let (source, destination) = same_slot_names("copy-missing");
+            let err = client
+                .send_graph_copy(source.as_bytes(), destination.as_bytes(), None)
+                .await
+                .unwrap_err();
+            assert!(err.is_server_reply(), "{err}");
+            assert!(
+                err.to_string()
+                    .contains("Invalid graph operation on empty key"),
+                "{err}"
+            );
+            assert!(!exists(&mut client, &source).await);
+            assert!(!exists(&mut client, &destination).await);
+        });
+    }
+
+    /// Copying a graph onto itself is the server's error, as for any
+    /// existing destination, and leaves the graph as it was.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_copying_a_graph_onto_itself_is_the_servers_error(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("copy-self");
+            run(&mut client, RequestType::GraphQuery, &graph, "CREATE (:A)")
+                .await
+                .unwrap();
+            let err = client
+                .send_graph_copy(graph.as_bytes(), graph.as_bytes(), None)
+                .await
+                .unwrap_err();
+            assert!(err.is_server_reply(), "{err}");
+            assert!(err.to_string().contains("key already exists"), "{err}");
+            let reply = run(&mut client, RequestType::GraphRoQuery, &graph, COUNT_A)
+                .await
+                .unwrap();
+            assert_eq!(rows(reply), one_integer(1));
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// A copy from or to a key of another type is the server's error, and
+    /// the key is left as it was.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_a_copy_to_or_from_a_key_of_another_type_is_the_servers_error(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let (graph, string) = same_slot_names("copy-type");
+            let other = format!("{graph}-other");
+            run(&mut client, RequestType::GraphQuery, &graph, "CREATE (:A)")
+                .await
+                .unwrap();
+            send(&mut client, raw(&["SET", &string, "v"]))
+                .await
+                .unwrap();
+            for (source, destination) in [(&graph, &string), (&string, &other)] {
+                let err = client
+                    .send_graph_copy(source.as_bytes(), destination.as_bytes(), None)
+                    .await
+                    .unwrap_err();
+                assert!(err.is_server_reply(), "{err}");
+                assert!(err.to_string().contains("wrong Redis type"), "{err}");
+            }
+            let value = send(&mut client, raw(&["GET", &string])).await.unwrap();
+            assert_eq!(value, Value::BulkString(b"v".to_vec().into()));
+            assert!(!exists(&mut client, &other).await);
+            send(&mut client, raw(&["DEL", &string])).await.unwrap();
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// On a cluster, a copy between names in two slots is the server's
+    /// `CROSSSLOT` error, unchanged, and creates nothing. Core doesn't check
+    /// the slots itself.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_a_cross_slot_copy_is_the_servers_crossslot_error(
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        use redis::cluster_topology::get_slot;
+        block_on_all(async {
+            let mut client = connect(Servers::Cluster, protocol).await;
+            let source = graph_name("cross-src");
+            let destination = (0..)
+                .map(|i| format!("{source}-copy{i}"))
+                .find(|name| get_slot(name.as_bytes()) != get_slot(source.as_bytes()))
+                .unwrap();
+            run(&mut client, RequestType::GraphQuery, &source, "CREATE (:A)")
+                .await
+                .unwrap();
+            let err = client
+                .send_graph_copy(source.as_bytes(), destination.as_bytes(), None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::CrossSlot, "{err}");
+            assert!(!exists(&mut client, &destination).await);
+            delete(&mut client, &source).await;
+        });
+    }
 }
 
 /// The schema cache, against a mock server that checks the exact command:
@@ -2079,6 +2573,136 @@ mod schema_cache {
                     json!({"array": [{"bulk": "A"}]})
                 );
             }
+        });
+    }
+
+    fn lifecycle(args: &[&str]) -> redis::Cmd {
+        let mut cmd = redis::cmd(args[0]);
+        for arg in &args[1..] {
+            cmd.arg(*arg);
+        }
+        cmd
+    }
+
+    /// A typed delete drops the graph's names, on both paths: the next
+    /// query sends hash 0.
+    #[test]
+    fn a_delete_drops_the_graphs_names() {
+        let mock = primary();
+        let delete = lifecycle(&["GRAPH.DELETE", "g"]);
+        mock.add_response(&sent("g", 0), node_reply(0, names(11, &["A"])));
+        mock.add_response(&delete, "+OK\r\n".to_string());
+        mock.add_response(&sent("g", 0), node_reply(0, names(22, &["B"])));
+        mock.add_response(&delete, "+OK\r\n".to_string());
+        mock.add_response(&sent("g", 0), node_reply(0, names(33, &["C"])));
+        block_on_all(async {
+            let mut client = client(&mock).await;
+            assert_eq!(label_of_the_node(&mut client, "g").await.unwrap(), "A");
+            client.send_graph_delete(b"g", None).await.unwrap();
+            assert_eq!(label_of_the_node(&mut client, "g").await.unwrap(), "B");
+            let mut typed = glide_core::request_type::RequestType::GraphDelete
+                .get_command()
+                .unwrap();
+            typed.arg("g");
+            let reply = client.send_command(&mut typed, None).await.unwrap();
+            assert_eq!(reply, Value::Okay);
+            assert_eq!(label_of_the_node(&mut client, "g").await.unwrap(), "C");
+        });
+    }
+
+    /// A delete in database 1 keeps the graph's names in database 0: the
+    /// next query there sends their hash.
+    #[test]
+    fn a_delete_keeps_another_databases_names() {
+        let mock = primary();
+        mock.add_response(&sent("g", 0), node_reply(0, names(11, &["A"])));
+        mock.add_response(&lifecycle(&["SELECT", "1"]), "+OK\r\n".to_string());
+        mock.add_response(&sent("g", 0), node_reply(0, names(22, &["B"])));
+        mock.add_response(&lifecycle(&["GRAPH.DELETE", "g"]), "+OK\r\n".to_string());
+        mock.add_response(&lifecycle(&["SELECT", "0"]), "+OK\r\n".to_string());
+        mock.add_response(&sent("g", 11), node_reply(0, hash_only(11)));
+        block_on_all(async {
+            let mut client = client(&mock).await;
+            assert_eq!(label_of_the_node(&mut client, "g").await.unwrap(), "A");
+            let mut select = lifecycle(&["SELECT", "1"]);
+            client.send_command(&mut select, None).await.unwrap();
+            assert_eq!(label_of_the_node(&mut client, "g").await.unwrap(), "B");
+            client.send_graph_delete(b"g", None).await.unwrap();
+            let mut select = lifecycle(&["SELECT", "0"]);
+            client.send_command(&mut select, None).await.unwrap();
+            assert_eq!(label_of_the_node(&mut client, "g").await.unwrap(), "A");
+        });
+    }
+
+    /// A copy answered with anything but `OK` fails as undecodable.
+    #[test]
+    fn a_copy_reply_other_than_ok_is_an_error() {
+        let mock = primary();
+        mock.add_response(&lifecycle(&["GRAPH.COPY", "g", "h"]), ":1\r\n".to_string());
+        block_on_all(async {
+            let mut client = client(&mock).await;
+            let err = client.send_graph_copy(b"g", b"h", None).await.unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::TypeError, "{err}");
+            assert!(err.to_string().contains("expected OK"), "{err}");
+        });
+    }
+
+    /// A delete the server fails keeps the names: the next query sends
+    /// their hash.
+    #[test]
+    fn a_failed_delete_keeps_the_graphs_names() {
+        let mock = primary();
+        mock.add_response(&sent("g", 0), node_reply(0, names(11, &["A"])));
+        mock.add_response(
+            &lifecycle(&["GRAPH.DELETE", "g"]),
+            "-ERR Invalid graph operation on empty key\r\n".to_string(),
+        );
+        mock.add_response(&sent("g", 11), node_reply(0, hash_only(11)));
+        block_on_all(async {
+            let mut client = client(&mock).await;
+            label_of_the_node(&mut client, "g").await.unwrap();
+            let err = client.send_graph_delete(b"g", None).await.unwrap_err();
+            assert!(err.to_string().contains("empty key"), "{err}");
+            assert_eq!(label_of_the_node(&mut client, "g").await.unwrap(), "A");
+        });
+    }
+
+    /// A delete the server queued, in a transaction the client's tracking
+    /// missed, is reported as queued and keeps the names: it hasn't run.
+    #[test]
+    fn a_queued_delete_is_reported_and_keeps_the_names() {
+        let mock = primary();
+        mock.add_response(&sent("g", 0), node_reply(0, names(11, &["A"])));
+        mock.add_response(
+            &lifecycle(&["GRAPH.DELETE", "g"]),
+            "+QUEUED\r\n".to_string(),
+        );
+        mock.add_response(&sent("g", 11), node_reply(0, hash_only(11)));
+        block_on_all(async {
+            let mut client = client(&mock).await;
+            label_of_the_node(&mut client, "g").await.unwrap();
+            let err = client.send_graph_delete(b"g", None).await.unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ClientError, "{err}");
+            assert!(err.to_string().contains("queued"), "{err}");
+            assert_eq!(label_of_the_node(&mut client, "g").await.unwrap(), "A");
+        });
+    }
+
+    /// A copy changes no names: the copy has none yet, and the source keeps
+    /// its own.
+    #[test]
+    fn a_copy_leaves_the_names_alone() {
+        let mock = primary();
+        mock.add_response(&sent("g", 0), node_reply(0, names(11, &["A"])));
+        mock.add_response(&lifecycle(&["GRAPH.COPY", "g", "h"]), "+OK\r\n".to_string());
+        mock.add_response(&sent("h", 0), node_reply(0, names(11, &["A"])));
+        mock.add_response(&sent("g", 11), node_reply(0, hash_only(11)));
+        block_on_all(async {
+            let mut client = client(&mock).await;
+            label_of_the_node(&mut client, "g").await.unwrap();
+            client.send_graph_copy(b"g", b"h", None).await.unwrap();
+            assert_eq!(label_of_the_node(&mut client, "h").await.unwrap(), "A");
+            assert_eq!(label_of_the_node(&mut client, "g").await.unwrap(), "A");
         });
     }
 }
