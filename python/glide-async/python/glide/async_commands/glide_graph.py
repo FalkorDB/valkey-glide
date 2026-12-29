@@ -63,18 +63,43 @@ the `MULTI` and the server queued the query, the call fails all the same, and
 `EXEC` runs the query.
 
 Graph queries can't be added to a batch yet; use raw `GRAPH.*` commands there.
+
+`explain` returns a query's `Plan` without running it, and `profile` runs the
+query and returns its `Profile`: the plan with the records each operation
+produced and the time it took. Their operations are `glide_graph.Operation`
+and `glide_graph.ProfiledOperation`.
 """
 
 from typing import Any, Mapping, Optional
 
 from glide_shared.commands.server_modules.graph import (
     GraphResult,
+    Operation,
+    Plan,
+    Profile,
+    ProfiledOperation,
     _decode_query_reply,
     _GraphRequest,
+    _plan_reply,
+    _profile_reply,
 )
 from glide_shared.constants import TEncodable
 
 from ..glide_client import TGlideClient
+
+__all__ = [
+    "query",
+    "ro_query",
+    "explain",
+    "profile",
+    # Result and plan types; the operations are here rather than at the
+    # package root.
+    "GraphResult",
+    "Operation",
+    "Plan",
+    "Profile",
+    "ProfiledOperation",
+]
 
 
 async def query(
@@ -169,3 +194,86 @@ async def ro_query(
         _GraphRequest.ro_query(graph, query, params, server_timeout)
     )
     return _decode_query_reply(reply)
+
+
+async def explain(
+    client: TGlideClient,
+    graph: TEncodable,
+    query: str,
+    *,
+    params: Optional[Mapping[str, Any]] = None,
+) -> Plan:
+    """
+    Returns the plan FalkorDB would run for `query` on `graph`
+    (`GRAPH.EXPLAIN`), without running it, from the primary that owns the
+    graph's key (FalkorDB flags the command as a write, so a replica refuses
+    it). It takes the query's parameters, and no server timeout.
+
+    Nothing runs on the server whatever the outcome, so sending it again is
+    safe. A graph that doesn't exist fails with FalkorDB's error ("Invalid
+    graph operation on empty key"), a `RequestError`, and isn't created. A
+    reply this client can't read raises a `RequestError` that says the server
+    ran nothing and names the line by position, never its text.
+
+    Args:
+        client (TGlideClient): The client to execute the command.
+        graph (TEncodable): The graph name, a key.
+        query (str): The Cypher query. It refers to parameters as `$name`.
+        params (Optional[Mapping[str, Any]]): The query's parameters, by name,
+            checked as `query` checks them.
+
+    Returns:
+        Plan: The plan: `root`, the tree of `Operation`s, `steps`, the
+        server's lines, and `operations()`, depth-first. `print(plan)` shows
+        the lines. Plans nest as deep as the query, up to 10,000 levels:
+        comparing, `repr`, `copy.deepcopy` and `pickle` don't recurse.
+
+    Examples:
+        >>> plan = await glide_graph.explain(client, "social", "MATCH (p:Person) RETURN p")
+        >>> [op.name for op in plan.operations()]
+            ['Project', 'Node By Label Scan']
+    """
+    reply = await client._graph_command(_GraphRequest.explain(graph, query, params))
+    return _plan_reply(reply)
+
+
+async def profile(
+    client: TGlideClient,
+    graph: TEncodable,
+    query: str,
+    *,
+    params: Optional[Mapping[str, Any]] = None,
+    server_timeout: Optional[int] = None,
+) -> Profile:
+    """
+    Runs `query` on `graph` (`GRAPH.PROFILE`), writes included, on the
+    primary that owns the graph's key, and returns its plan with the records
+    each operation produced and the time it took. The query's result and
+    statistics are not returned. Like `query`, it creates a graph that
+    doesn't exist and takes a server timeout.
+
+    It fails as `query` does. A reply this client can't read raises a
+    `RequestError` after the query ran: a write is not undone.
+
+    Args:
+        client (TGlideClient): The client to execute the command.
+        graph (TEncodable): The graph name, a key.
+        query (str): The Cypher query. It refers to parameters as `$name`.
+        params (Optional[Mapping[str, Any]]): The query's parameters, by name,
+            checked as `query` checks them.
+        server_timeout (Optional[int]): FalkorDB's `TIMEOUT` for the query,
+            in milliseconds, as for `query`.
+
+    Returns:
+        Profile: As `explain`'s `Plan`, with `ProfiledOperation`s: each adds
+        `records_produced` (int) and `execution_time` (float, milliseconds).
+
+    Examples:
+        >>> profile = await glide_graph.profile(client, "social", "MATCH (p:Person) RETURN p")
+        >>> max(profile.operations(), key=lambda op: op.execution_time).name
+            'Node By Label Scan'
+    """
+    reply = await client._graph_command(
+        _GraphRequest.profile(graph, query, params, server_timeout)
+    )
+    return _profile_reply(reply)

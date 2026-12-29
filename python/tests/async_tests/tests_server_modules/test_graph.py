@@ -12,7 +12,7 @@ the ones `utils/start-falkordb-docker.sh` starts do:
 import os
 
 import pytest
-from glide import Edge, Node, Path, glide_graph
+from glide import Edge, Node, Path, Plan, Profile, glide_graph
 from glide.glide_client import TGlideClient
 from glide_shared.config import ProtocolVersion
 from glide_shared.exceptions import RequestError, TimeoutError
@@ -54,6 +54,13 @@ REFUSED = [
     ({"server_timeout": 0}, "a server timeout must be a positive"),
 ]
 REFUSED_IDS = ["nan", "past_i64", "zero_timeout"]
+# Two node scans under a cartesian product, under a projection: siblings in
+# the server's order (FalkorDB 6.4.1).
+TWO_SCANS = "MATCH (a:P), (b:P) RETURN a.v, b.v"
+COUNT_P = "MATCH (p:P) RETURN count(p)"
+# FalkorDB 6.4.1 folds `WHERE $f` away when f is true; without the parameter
+# a Filter stays. The missing Filter proves the parameter was sent.
+FOLDED_FILTER = "MATCH (p:P) WHERE $f RETURN p"
 # About 1.2 s on FalkorDB 6.4: longer than the 200 ms request timeout.
 SLOW = "UNWIND range(1, 60000000) AS x RETURN count(x)"
 
@@ -317,6 +324,144 @@ class TestGraph:
             # FalkorDB stops the read itself: its error, not the client's timeout.
             with pytest.raises(RequestError, match="timed out") as info:
                 await glide_graph.ro_query(client, graph, SLOW, server_timeout=20)
+            assert not isinstance(info.value, TimeoutError)
+        finally:
+            await client.close()
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_graph_explain_returns_the_plan(self, glide_client: TGlideClient):
+        await require_graph_module(glide_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        await glide_graph.query(glide_client, graph, "CREATE (:P {v: 1}), (:P {v: 2})")
+        plan = await glide_graph.explain(glide_client, graph, TWO_SCANS)
+        assert isinstance(plan, Plan)
+        assert [(op.name, op.args, len(op.children)) for op in plan.operations()] == [
+            ("Project", None, 1),
+            ("Cartesian Product", None, 2),
+            ("Node By Label Scan", "(a:P)", 0),
+            ("Node By Label Scan", "(b:P)", 0),
+        ]
+        assert plan.steps[2] == "        Node By Label Scan | (a:P)"
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_graph_explain_of_a_write_runs_nothing(
+        self, glide_client: TGlideClient
+    ):
+        await require_graph_module(glide_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        await glide_graph.query(glide_client, graph, "CREATE (:P {v: 1}), (:P {v: 2})")
+        write = await glide_graph.explain(glide_client, graph, "CREATE (:P {v: 3})")
+        assert write.root.name == "Commit"
+        count = await glide_graph.ro_query(glide_client, graph, COUNT_P)
+        assert count.rows == [[2]]
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_graph_explain_takes_parameters(self, glide_client: TGlideClient):
+        await require_graph_module(glide_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        await glide_graph.query(glide_client, graph, "CREATE (:P {v: 1})")
+        plan = await glide_graph.explain(
+            glide_client, graph, FOLDED_FILTER, params={"f": True}
+        )
+        # No Filter: the parameter was sent (FOLDED_FILTER).
+        assert [op.name for op in plan.operations()] == [
+            "Project",
+            "Node By Label Scan",
+        ]
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_graph_explain_of_a_missing_graph_is_falkordbs_error(
+        self, glide_client: TGlideClient
+    ):
+        await require_graph_module(glide_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        with pytest.raises(RequestError, match="empty key"):
+            await glide_graph.explain(glide_client, graph, "RETURN 1")
+        assert await glide_client.exists([graph]) == 0
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    async def test_graph_explain_refused_parameter_fails_before_sending(
+        self, glide_client: TGlideClient
+    ):
+        await require_graph_module(glide_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        with pytest.raises(RequestError, match="parameter 1: a double must be finite"):
+            await glide_graph.explain(
+                glide_client, graph, "RETURN $x", params={"x": float("nan")}
+            )
+        # Nothing was sent: an explain on a missing graph would have failed
+        # with the server's "empty key" error instead.
+        assert await glide_client.exists([graph]) == 0
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_graph_profile_returns_what_each_operation_did(
+        self, glide_client: TGlideClient
+    ):
+        await require_graph_module(glide_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        await glide_graph.query(glide_client, graph, "CREATE (:P {v: 1}), (:P {v: 2})")
+        profile = await glide_graph.profile(glide_client, graph, TWO_SCANS)
+        assert isinstance(profile, Profile)
+        assert [
+            (op.name, op.args, op.records_produced) for op in profile.operations()
+        ] == [
+            ("Project", None, 4),
+            ("Cartesian Product", None, 4),
+            ("Node By Label Scan", "(a:P)", 2),
+            ("Node By Label Scan", "(b:P)", 2),
+        ]
+        # Milliseconds, as the server measured them.
+        assert all(
+            type(op.execution_time) is float and 0 <= op.execution_time < 5000
+            for op in profile.operations()
+        )
+        assert profile.steps[0].startswith("Project | Records produced: 4, ")
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_graph_profile_runs_a_write(self, glide_client: TGlideClient):
+        await require_graph_module(glide_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        profile = await glide_graph.profile(
+            glide_client, graph, "CREATE (:P {v: $v})", params={"v": 1}
+        )
+        create = profile.root.children[0]
+        assert (create.name, create.records_produced) == ("Create", 1)
+        count = await glide_graph.ro_query(glide_client, graph, COUNT_P)
+        assert count.rows == [[1]]
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    async def test_graph_profile_refused_server_timeout_fails_before_sending(
+        self, glide_client: TGlideClient
+    ):
+        await require_graph_module(glide_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        with pytest.raises(RequestError, match="a server timeout must be a positive"):
+            await glide_graph.profile(
+                glide_client, graph, "CREATE (:P)", server_timeout=0
+            )
+        # Nothing was sent: the profile would have created the graph.
+        assert await glide_client.exists([graph]) == 0
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    async def test_graph_profile_past_its_server_timeout_is_falkordbs_error(
+        self, request, cluster_mode: bool, glide_client: TGlideClient
+    ):
+        await require_graph_module(glide_client)
+        # SLOW needs no graph, and the profile creates its own.
+        graph = f"py-graph-{get_random_string(8)}"
+        client = await impatient_client(request, cluster_mode)
+        try:
+            with pytest.raises(RequestError, match="timed out") as info:
+                await glide_graph.profile(client, graph, SLOW, server_timeout=20)
             assert not isinstance(info.value, TimeoutError)
         finally:
             await client.close()

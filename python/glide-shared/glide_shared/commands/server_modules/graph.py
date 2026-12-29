@@ -9,7 +9,20 @@ cell a `[tag, payload]` pair. This module turns that into Python values.
 
 from dataclasses import dataclass, fields
 from itertools import islice
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Generic,
+    Iterable,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Tuple,
+    Type,
+    TypeVar,
+)
 
 from glide_shared.constants import TEncodable
 from glide_shared.exceptions import RequestError
@@ -54,9 +67,10 @@ _COUNTER_KEYS = tuple((name, name.encode()) for name in _COUNTERS)
 
 @dataclass(frozen=True)
 class _GraphRequest:
-    """Internal: a typed graph request, `GRAPH.QUERY` or `GRAPH.RO_QUERY` and
-    nothing else, so a client's `_graph_command` sends only a graph request.
-    Not part of the public API, and free to change."""
+    """Internal: a typed graph request (`GRAPH.QUERY`, `GRAPH.RO_QUERY`,
+    `GRAPH.EXPLAIN` or `GRAPH.PROFILE`) and nothing else, so a client's
+    `_graph_command` sends only a graph request. Not part of the public API,
+    and free to change."""
 
     request_type: int
     args: List[TEncodable]
@@ -65,6 +79,8 @@ class _GraphRequest:
         if self.request_type not in (
             RequestType.GraphQuery,
             RequestType.GraphRoQuery,
+            RequestType.GraphExplain,
+            RequestType.GraphProfile,
         ):
             raise ValueError("not a graph request type")
 
@@ -92,6 +108,32 @@ class _GraphRequest:
         """`GRAPH.RO_QUERY graph query`, with glide-core's tokens for the options."""
         return cls(
             RequestType.GraphRoQuery,
+            _request_args(graph, query, params, server_timeout),
+        )
+
+    @classmethod
+    def explain(
+        cls,
+        graph: TEncodable,
+        query: str,
+        params: Optional[Mapping[str, Any]] = None,
+    ) -> "_GraphRequest":
+        """`GRAPH.EXPLAIN graph query`, with its parameters: it takes no
+        server timeout."""
+        return cls(RequestType.GraphExplain, _request_args(graph, query, params, None))
+
+    @classmethod
+    def profile(
+        cls,
+        graph: TEncodable,
+        query: str,
+        params: Optional[Mapping[str, Any]] = None,
+        server_timeout: Optional[int] = None,
+    ) -> "_GraphRequest":
+        """`GRAPH.PROFILE graph query`, with glide-core's tokens for the
+        options."""
+        return cls(
+            RequestType.GraphProfile,
             _request_args(graph, query, params, server_timeout),
         )
 
@@ -500,3 +542,306 @@ def _decode_query_reply(reply: Any) -> GraphResult:
         # UnicodeDecodeError's `object`), and `from None` would only hide it.
         message = "malformed graph reply"
     raise RequestError(message)
+
+
+class _PlanNode:
+    """Internal: what `Operation` and `ProfiledOperation` share, without
+    recursion (their docstrings say why). `_FIELDS` names the fields besides
+    `children`, in constructor order."""
+
+    __slots__: Tuple[str, ...] = ()
+
+    _FIELDS: Tuple[str, ...] = ()
+
+    children: Tuple[Any, ...]
+
+    def __init__(self, *values: Any) -> None:
+        names = self._FIELDS + ("children",)
+        if len(values) != len(names):
+            raise TypeError(
+                f"{type(self).__name__} takes {len(names)} arguments ({', '.join(names)})"
+            )
+        for name, value in zip(self._FIELDS, values):
+            object.__setattr__(self, name, value)
+        object.__setattr__(self, "children", tuple(values[-1]))
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError(f"{type(self).__name__} is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError(f"{type(self).__name__} is immutable")
+
+    def _values(self) -> Tuple[Any, ...]:
+        return tuple(getattr(self, name) for name in self._FIELDS)
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not type(self):
+            return NotImplemented
+        # Walked together: the same fields and as many children at every
+        # step means the same shape, so the walks end together.
+        stack: List[Tuple[_PlanNode, _PlanNode]] = [(self, other)]  # type: ignore[list-item]
+        while stack:
+            a, b = stack.pop()
+            if a._values() != b._values() or len(a.children) != len(b.children):
+                return False
+            stack.extend(zip(a.children, b.children))
+        return True
+
+    def __repr__(self) -> str:
+        values = ", ".join(f"{name}={getattr(self, name)!r}" for name in self._FIELDS)
+        return f"{type(self).__name__}({values}, children={len(self.children)})"
+
+    def __copy__(self) -> Any:
+        # Immutable, so a shallow copy shares the children.
+        return type(self)(*self._values(), self.children)
+
+    def __reduce__(self) -> Tuple[Any, ...]:
+        # Also what `copy.deepcopy` uses: the subtree, flat.
+        return (_from_flat, (type(self), _to_flat(self)))
+
+
+_N = TypeVar("_N", bound=_PlanNode)
+
+
+def _to_flat(root: _PlanNode) -> List[Tuple[Any, ...]]:
+    """The subtree as glide-core sends a plan: depth-first, each operation's
+    parent index first (`None` for the root), then its fields."""
+    out: List[Tuple[Any, ...]] = []
+    stack: List[Tuple[_PlanNode, Optional[int]]] = [(root, None)]
+    while stack:
+        op, parent = stack.pop()
+        index = len(out)
+        out.append((parent,) + op._values())
+        stack.extend((child, index) for child in reversed(op.children))
+    return out
+
+
+def _from_flat(kind: Type[_N], flat: List[Tuple[Any, ...]]) -> _N:
+    """Rebuilds what `_to_flat` took apart."""
+    return _build(kind, [entry[0] for entry in flat], [entry[1:] for entry in flat])
+
+
+def _build(
+    kind: Type[_N], parents: List[Optional[int]], values: List[Tuple[Any, ...]]
+) -> _N:
+    """The tree of `kind` operations whose fields are `values` and whose
+    parents are `parents` (each an earlier index, `None` for the first), in
+    one pass without recursion: from the last operation back, so each one's
+    children are built before it, as the tuple it keeps."""
+    children: List[List[int]] = [[] for _ in parents]
+    for index, parent in enumerate(parents):
+        if parent is not None:
+            children[parent].append(index)
+    built: List[Any] = [None] * len(parents)
+    for index in range(len(parents) - 1, -1, -1):
+        built[index] = kind(*values[index], [built[c] for c in children[index]])
+    return built[0]
+
+
+class Operation(_PlanNode):
+    """One operation of a `Plan`, such as `Conditional Traverse | (a)->(b)`:
+    `Operation(name, args, children)`, reached as `glide_graph.Operation`.
+
+    A plan is as deep as its query is nested, up to FalkorDB's 10,000 levels,
+    while Python recurses about 1,000 levels deep, so nothing here recurses:
+    `==` walks both trees with a list as the stack, `repr` shows the number of
+    children rather than the children, and `pickle` and `copy.deepcopy` copy
+    the subtree as a flat list. Operations shared between pickled objects
+    come back as separate copies.
+
+    Operations are immutable: the fields can't be set or deleted, and
+    `children` is a tuple, so a tree can't hold a cycle. They compare by
+    value and aren't hashable."""
+
+    __slots__ = ("name", "args", "children")
+    _FIELDS = ("name", "args")
+
+    #: The operation, such as `Conditional Traverse`.
+    name: str
+    #: What it works on, such as `(a)->(b)`, as the server wrote it, or None.
+    #: It is kept whole: FalkorDB writes names without backticks, so a `|`
+    #: in it can belong to a name.
+    args: Optional[str]
+    #: The operations it reads from, in the server's order.
+    children: Tuple["Operation", ...]
+
+    def __init__(
+        self, name: str, args: Optional[str], children: Iterable["Operation"]
+    ) -> None:
+        super().__init__(name, args, children)
+
+
+class ProfiledOperation(_PlanNode):
+    """One operation of a `Profile`: an `Operation` with what it did,
+    `ProfiledOperation(name, args, records_produced, execution_time,
+    children)`, reached as `glide_graph.ProfiledOperation`.
+
+    As for `Operation`: nothing recurses (`==`, `repr` with a child count,
+    `pickle` and `copy.deepcopy` as a flat list), it is immutable with a
+    tuple of children, compares by value and isn't hashable."""
+
+    __slots__ = ("name", "args", "records_produced", "execution_time", "children")
+    _FIELDS = ("name", "args", "records_produced", "execution_time")
+
+    #: The operation, such as `Conditional Traverse`.
+    name: str
+    #: What it works on, as the server wrote it, or None.
+    args: Optional[str]
+    #: The records it produced.
+    records_produced: int
+    #: The time it took, in milliseconds, as falkordb-py gives it.
+    execution_time: float
+    #: The operations it reads from, in the server's order.
+    children: Tuple["ProfiledOperation", ...]
+
+    def __init__(
+        self,
+        name: str,
+        args: Optional[str],
+        records_produced: int,
+        execution_time: float,
+        children: Iterable["ProfiledOperation"],
+    ) -> None:
+        super().__init__(name, args, records_produced, execution_time, children)
+
+
+def _depth_first(root: _N) -> Iterator[_N]:
+    stack = [root]
+    while stack:
+        op = stack.pop()
+        yield op
+        stack.extend(reversed(op.children))
+
+
+class _PlanBase(Generic[_N]):
+    """What `Plan` and `Profile` share: the root, the server's lines (a
+    tuple), and a walk. They are immutable, compare by value (the operations
+    without recursion) and aren't hashable. `repr` gives the number of lines,
+    not the lines: a 10,000-level plan's lines hold about 200 MB of
+    indentation. `str` gives the lines, the tree indented four spaces per
+    level."""
+
+    __slots__ = ("root", "steps")
+
+    #: The first operation, which returns the query's result.
+    root: _N
+    #: The server's lines, one per operation, with their indentation.
+    steps: Tuple[str, ...]
+
+    def __init__(self, root: _N, steps: Iterable[str]) -> None:
+        object.__setattr__(self, "root", root)
+        object.__setattr__(self, "steps", tuple(steps))
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError(f"{type(self).__name__} is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError(f"{type(self).__name__} is immutable")
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not type(self):
+            return NotImplemented
+        return self.steps == other.steps and self.root == other.root  # type: ignore[attr-defined]
+
+    def operations(self) -> Iterator[_N]:
+        """Every operation, depth-first from the root, children in the
+        server's order."""
+        return _depth_first(self.root)
+
+    def __str__(self) -> str:
+        return "\n".join(self.steps)
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}(steps={len(self.steps)})"
+
+    def __reduce__(self) -> Tuple[Any, ...]:
+        # The root pickles flat (`_PlanNode.__reduce__`).
+        return (type(self), (self.root, self.steps))
+
+
+class Plan(_PlanBase[Operation]):
+    """The plan `GRAPH.EXPLAIN` gives for a query, which it doesn't run:
+    `Plan(root, steps)`, a tree of `Operation`s.
+
+    Built by `glide_graph.explain`."""
+
+    __slots__ = ()
+
+
+class Profile(_PlanBase[ProfiledOperation]):
+    """What `GRAPH.PROFILE` reports after running a query: `Profile(root,
+    steps)`, its plan as a tree of `ProfiledOperation`s, with the records
+    each operation produced and the time it took.
+
+    Built by `glide_graph.profile`."""
+
+    __slots__ = ()
+
+
+def _text(value: Any) -> str:
+    # Anything but bytes fails: AttributeError.
+    return value.decode()
+
+
+def _operation(entry: Any) -> Tuple[Any, Tuple[Any, ...]]:
+    parent, name, args = entry
+    return parent, (_text(name), None if args is None else _text(args))
+
+
+def _profiled_operation(entry: Any) -> Tuple[Any, Tuple[Any, ...]]:
+    parent, name, args, records, time = entry
+    # Exact, so that `True` isn't taken for a count.
+    if type(records) is not int or type(time) is not float:
+        raise TypeError
+    return parent, (_text(name), None if args is None else _text(args), records, time)
+
+
+def _plan_tree(
+    reply: Any,
+    kind: Type[_N],
+    operation: Callable[[Any], Tuple[Any, Tuple[Any, ...]]],
+) -> Tuple[_N, List[str]]:
+    """The root and the lines of glide-core's flat plan,
+    `[format version, operations, steps]`, as
+    `glide-core/src/graph/plan.rs` specifies it: each operation
+    `[parent, …]`, depth-first, `parent` the index of an earlier operation or
+    nil for the first. The tree is built from the indexes, without recursion.
+    A shape core never sends raises one `RequestError` that quotes nothing
+    and chains nothing: names and arguments come from the query."""
+    try:
+        version, entries, lines = reply
+        if type(version) is not int:
+            raise TypeError
+        if version != _GRAPH_REPLY_FORMAT_VERSION:
+            raise RequestError(
+                f"graph reply format {version}; this client supports "
+                f"{_GRAPH_REPLY_FORMAT_VERSION}"
+            )
+        parents: List[Optional[int]] = []
+        values: List[Tuple[Any, ...]] = []
+        for parent, fields_ in map(operation, entries):
+            if not parents:
+                if parent is not None:
+                    raise ValueError
+            # Exact, so that `True` isn't taken for 1; earlier, so a cycle
+            # can't be made.
+            elif type(parent) is not int or not 0 <= parent < len(parents):
+                raise ValueError
+            parents.append(parent)
+            values.append(fields_)
+        if not parents:
+            raise ValueError
+        return _build(kind, parents, values), [_text(line) for line in lines]
+    except (TypeError, ValueError, AttributeError):
+        pass
+    raise RequestError("malformed graph plan")
+
+
+def _plan_reply(reply: Any) -> Plan:
+    """glide-core's flat `GRAPH.EXPLAIN` plan as a `Plan`."""
+    return Plan(*_plan_tree(reply, Operation, _operation))
+
+
+def _profile_reply(reply: Any) -> Profile:
+    """glide-core's flat `GRAPH.PROFILE` plan as a `Profile`."""
+    return Profile(*_plan_tree(reply, ProfiledOperation, _profiled_operation))

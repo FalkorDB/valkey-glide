@@ -136,6 +136,8 @@ from glide_shared import (
     Path,
     PeriodicChecksManualInterval,
     PeriodicChecksStatus,
+    Plan,
+    Profile,
     ProtocolVersion,
     PubSubMsg,
     QueryType,
@@ -379,6 +381,8 @@ __all__ = [
     "Node",
     "Path",
     "GraphStatistics",
+    "Plan",
+    "Profile",
     # Json
     "glide_json",
     "json_batch",

@@ -12,18 +12,26 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from glide import glide_graph as async_graph
 from glide_shared.commands.server_modules.graph import (
     Edge,
     GraphResult,
     Node,
+    Operation,
 )
 from glide_shared.commands.server_modules.graph import Path as GraphPath
 from glide_shared.commands.server_modules.graph import (
+    Plan,
+    Profile,
+    ProfiledOperation,
     _decode_query_reply,
     _GraphRequest,
+    _plan_reply,
+    _profile_reply,
 )
 from glide_shared.exceptions import RequestError
 from glide_shared.request_type import RequestType
+from glide_sync import glide_graph as sync_graph
 
 FIXTURES = (
     Path(__file__).resolve().parents[2] / "glide-core" / "tests" / "graph_fixtures"
@@ -31,9 +39,9 @@ FIXTURES = (
 
 
 def _load_fixtures() -> dict:
-    # Every fixture file, so one added for a new value type reaches this decoder
-    # without a change here.
-    files = sorted(FIXTURES.glob("*.json"))
+    # Every query fixture file, so one added for a new value type reaches this
+    # decoder without a change here; plans.json holds plans, in another format.
+    files = sorted(FIXTURES.glob("query_*.json"))
     assert files, f"no graph fixtures in {FIXTURES}"
     merged: dict = {"cases": [], "tagged_errors": []}
     for path in files:
@@ -535,3 +543,374 @@ def test_graph_request_leaves_nesting_to_core_and_stops_runaway_recursion():
     looped.append(looped)
     with pytest.raises(RequestError, match="^parameter 1: .*nested more than 100"):
         _GraphRequest.query("g", "RETURN $p", params={"p": looped})
+
+
+# Explain and profile: glide-core's flat plan, `[1, operations, steps]`.
+
+
+def flat_plan(*ops, steps=None):
+    """A flat `GRAPH.EXPLAIN` plan from `(parent, name, args)` tuples; the
+    steps default to one line per operation."""
+    lines = steps if steps is not None else [op[1] for op in ops]
+    return [1, [list(op) for op in ops], lines]
+
+
+# Project over a cartesian product of two scans: siblings in order.
+SAMPLE_PLAN = flat_plan(
+    (None, b"Project", None),
+    (0, b"Cartesian Product", None),
+    (1, b"Node By Label Scan", b"(a:P)"),
+    (1, b"Node By Label Scan", b"(b | c:P)"),
+    steps=[b"Project", b"    Cartesian Product", b"        Scan a", b"        Scan b"],
+)
+
+
+def sample_shape(plan):
+    return [(op.name, op.args, len(op.children)) for op in plan.operations()]
+
+
+SAMPLE_SHAPE = [
+    ("Project", None, 1),
+    ("Cartesian Product", None, 2),
+    ("Node By Label Scan", "(a:P)", 0),
+    ("Node By Label Scan", "(b | c:P)", 0),
+]
+
+
+def test_graph_explain_request_carries_its_parameters():
+    explain = _GraphRequest.explain(b"g", "RETURN $a", params={"a": 1})
+    assert (explain.request_type, explain.args) == (
+        RequestType.GraphExplain,
+        [b"g", "RETURN $a", "PARAM", b"a", "I", "1"],
+    )
+
+
+def test_graph_profile_request_carries_its_options():
+    profile = _GraphRequest.profile("g", "RETURN $a", params={"a": 1}, server_timeout=5)
+    assert (profile.request_type, profile.args) == (
+        RequestType.GraphProfile,
+        ["g", "RETURN $a", "TIMEOUT", "5", "PARAM", b"a", "I", "1"],
+    )
+
+
+@pytest.mark.parametrize("module", [async_graph, sync_graph], ids=["async", "sync"])
+def test_graph_explain_takes_no_server_timeout(module):
+    # Refused by Python at the call, before a client is touched: GRAPH.EXPLAIN
+    # has no server timeout.
+    with pytest.raises(TypeError, match="server_timeout"):
+        module.explain(None, "g", "RETURN 1", server_timeout=1)
+
+
+def test_graph_modules_reexport_the_operations():
+    assert async_graph.Operation is Operation
+    assert sync_graph.ProfiledOperation is ProfiledOperation
+    for module in (async_graph, sync_graph):
+        assert {"Operation", "ProfiledOperation", "Plan", "Profile"} <= set(
+            module.__all__
+        )
+
+
+def test_graph_plan_is_built_from_the_flat_form():
+    plan = _plan_reply(SAMPLE_PLAN)
+    assert sample_shape(plan) == SAMPLE_SHAPE
+    assert plan.root.children[0].children[1].args == "(b | c:P)"
+    assert plan.steps[1] == "    Cartesian Product"
+    assert plan == _plan_reply(SAMPLE_PLAN)
+
+
+def test_graph_plan_str_is_the_servers_lines():
+    plan = _plan_reply(SAMPLE_PLAN)
+    assert str(plan) == "Project\n    Cartesian Product\n        Scan a\n        Scan b"
+
+
+def test_graph_plan_repr_gives_counts():
+    plan = _plan_reply(SAMPLE_PLAN)
+    assert repr(plan) == "Plan(steps=4)"
+    assert repr(plan.root) == "Operation(name='Project', args=None, children=1)"
+
+
+def test_graph_profile_reads_counts_and_times():
+    profile = _profile_reply(
+        [
+            1,
+            [[None, b"Project", None, 2, 0.5], [0, b"Scan", b"(a:P)", 2, 1.25]],
+            [b"Project | ...", b"    Scan | ..."],
+        ]
+    )
+    scan = profile.root.children[0]
+    assert (scan.name, scan.args, scan.records_produced, scan.execution_time) == (
+        "Scan",
+        "(a:P)",
+        2,
+        1.25,
+    )
+    assert repr(scan) == (
+        "ProfiledOperation(name='Scan', args='(a:P)', records_produced=2, "
+        "execution_time=1.25, children=0)"
+    )
+    assert repr(profile) == "Profile(steps=2)"
+
+
+def _changed_plan(change):
+    ops = [list(op) for op in SAMPLE_PLAN[1]]
+    change(ops)
+    return _plan_reply([1, ops, SAMPLE_PLAN[2]])
+
+
+def _set(index, slot, value):
+    def change(ops):
+        ops[index][slot] = value
+
+    return change
+
+
+def _swap_scans(ops):
+    ops[2], ops[3] = ops[3], ops[2]
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        pytest.param(lambda: _changed_plan(_set(3, 2, None)).root, id="args"),
+        pytest.param(lambda: _changed_plan(_swap_scans).root, id="order"),
+        # The second scan under the first: the same walk, other child counts.
+        pytest.param(lambda: _changed_plan(_set(3, 0, 2)).root, id="shape"),
+        pytest.param(lambda: ProfiledOperation("Project", None, 0, 0.0, []), id="kind"),
+    ],
+)
+def test_graph_operations_differ_in_fields_order_shape_and_kind(other):
+    base = _plan_reply(SAMPLE_PLAN).root
+    assert base != other()
+    assert base == _plan_reply(SAMPLE_PLAN).root
+
+
+def test_graph_profiled_operations_differ_in_their_records():
+    one = ProfiledOperation("Project", None, 0, 0.0, [])
+    assert one == ProfiledOperation("Project", None, 0, 0.0, [])
+    assert one != ProfiledOperation("Project", None, 1, 0.0, [])
+
+
+def test_graph_plans_differ_in_their_steps():
+    plan = _plan_reply(SAMPLE_PLAN)
+    other_steps = _plan_reply([1, SAMPLE_PLAN[1], [b"x"] * 4])
+    assert other_steps.root == plan.root
+    assert other_steps != plan
+
+
+def test_graph_plans_differ_in_their_trees():
+    plan = _plan_reply(SAMPLE_PLAN)
+    other_tree = _changed_plan(_set(3, 2, None))
+    assert other_tree.steps == plan.steps
+    assert other_tree != plan
+
+
+def test_graph_plans_and_operations_are_unequal_to_other_types():
+    plan = _plan_reply(SAMPLE_PLAN)
+    assert plan.root != "Project"
+    assert plan != plan.steps
+
+
+def test_graph_plan_and_operations_are_immutable():
+    plan = _plan_reply(SAMPLE_PLAN)
+    for target, field in ((plan.root, "name"), (plan, "steps")):
+        with pytest.raises(AttributeError, match="immutable"):
+            setattr(target, field, "x")
+        with pytest.raises(AttributeError, match="immutable"):
+            delattr(target, field)
+    # Tuples: nothing can be added, so no cycle can be made.
+    assert type(plan.root.children) is tuple and type(plan.steps) is tuple
+    with pytest.raises(AttributeError):
+        plan.root.children.append(plan.root)  # type: ignore[attr-defined]
+
+
+def test_graph_plan_and_operations_are_unhashable():
+    plan = _plan_reply(SAMPLE_PLAN)
+    for value in (plan, plan.root):
+        with pytest.raises(TypeError, match="unhashable"):
+            hash(value)
+
+
+def test_graph_operation_shallow_copy_shares_children():
+    root = _plan_reply(SAMPLE_PLAN).root
+    shallow = copy.copy(root)
+    assert shallow == root and shallow is not root
+    assert shallow.children is root.children
+
+
+def test_graph_plan_pickles_and_deep_copies_siblings_in_order():
+    plan = _plan_reply(SAMPLE_PLAN)
+    for copied in (copy.deepcopy(plan), pickle.loads(pickle.dumps(plan))):
+        assert sample_shape(copied) == SAMPLE_SHAPE
+        assert copied.root is not plan.root
+
+
+@pytest.mark.parametrize(
+    "reply, profiled",
+    [
+        # One case per check: each shape core never sends, and each
+        # exception type the parser catches.
+        pytest.param(None, False, id="not-a-list"),
+        pytest.param([1, []], False, id="missing-steps"),
+        pytest.param([True, SAMPLE_PLAN[1], []], False, id="version-bool"),
+        pytest.param([1, [], []], False, id="no-operations"),
+        pytest.param(flat_plan((0, b"Root", None)), False, id="root-with-parent"),
+        pytest.param(
+            flat_plan((None, b"Root", None), (None, b"Second", None)),
+            False,
+            id="second-root",
+        ),
+        pytest.param(
+            flat_plan((None, b"Root", None), (1, b"Self", None)),
+            False,
+            id="parent-not-earlier",
+        ),
+        pytest.param(
+            flat_plan((None, b"Root", None), (-1, b"Last", None)),
+            False,
+            id="parent-negative",
+        ),
+        # True would pass as index 1, a valid parent here.
+        pytest.param(
+            flat_plan(
+                (None, b"Root", None), (0, b"Child", None), (True, b"Leaf", None)
+            ),
+            False,
+            id="parent-bool",
+        ),
+        pytest.param(
+            flat_plan((None, "user_secret", None)), False, id="name-not-bytes"
+        ),
+        pytest.param(
+            flat_plan((None, b"user_secret\xff", None)), False, id="name-not-utf8"
+        ),
+        pytest.param(flat_plan((None, b"Root", 7)), False, id="args-not-bytes"),
+        pytest.param(flat_plan((None, b"Root")), False, id="field-missing"),
+        pytest.param(
+            [1, [[None, b"Root", None]], ["user_secret"]], False, id="step-not-bytes"
+        ),
+        pytest.param(SAMPLE_PLAN, True, id="profile-without-statistics"),
+        pytest.param([1, [[None, b"R", None, True, 0.5]], []], True, id="records-bool"),
+        pytest.param([1, [[None, b"R", None, 1, 1]], []], True, id="time-not-float"),
+    ],
+)
+def test_graph_malformed_plan_is_one_request_error(reply, profiled):
+    with pytest.raises(RequestError) as raised:
+        (_profile_reply if profiled else _plan_reply)(reply)
+    assert str(raised.value) == "malformed graph plan"
+    assert raised.value.__context__ is None
+    assert raised.value.__cause__ is None
+
+
+def test_graph_plan_format_version_must_be_one():
+    with pytest.raises(RequestError, match="graph reply format 2;"):
+        _plan_reply([2, SAMPLE_PLAN[1], []])
+
+
+# Twice Python's default recursion limit: anything that recursed once per
+# level would raise RecursionError.
+DEPTH = 2_000
+
+
+def chain_plan(profiled: bool):
+    """A flat plan `DEPTH` operations deep, each the only child of the one
+    before. Its steps are one short line each here; a real reply indents
+    line d by 4·d spaces, about 2·d² bytes: 8 MB at 2,000 levels."""
+    stats = [3, 0.25] if profiled else []
+    ops = [[None, b"Apply", None, *stats]]
+    ops += [[d - 1, b"Apply", b"(a)", *stats] for d in range(1, DEPTH)]
+    return [1, ops, [b"x"] * DEPTH]
+
+
+def _build_and_walk(plan, parse, profiled):
+    assert sum(1 for _ in plan.operations()) == DEPTH
+    *_, leaf = plan.operations()
+    assert leaf.args == "(a)" and leaf.children == ()
+
+
+def _eq(plan, parse, profiled):
+    assert plan == parse(chain_plan(profiled))
+
+
+def _repr(plan, parse, profiled):
+    assert repr(plan.root).endswith("children=1)")
+
+
+def _pickle_plan(plan, parse, profiled):
+    assert pickle.loads(pickle.dumps(plan)) == plan
+
+
+def _pickle_operation(plan, parse, profiled):
+    child = plan.root.children[0]
+    assert pickle.loads(pickle.dumps(child)) == child
+
+
+def _deepcopy(plan, parse, profiled):
+    deep = copy.deepcopy(plan)
+    assert deep == plan
+    assert deep.root.children[0] is not plan.root.children[0]
+
+
+@pytest.mark.parametrize("profiled", [False, True], ids=["explain", "profile"])
+@pytest.mark.parametrize(
+    "check",
+    [
+        pytest.param(_build_and_walk, id="build-and-walk"),
+        pytest.param(_eq, id="eq"),
+        pytest.param(_repr, id="repr"),
+        pytest.param(_pickle_plan, id="pickle-plan"),
+        pytest.param(_pickle_operation, id="pickle-operation"),
+        pytest.param(_deepcopy, id="deepcopy"),
+    ],
+)
+def test_graph_deep_plan_needs_no_recursion(check, profiled):
+    parse = _profile_reply if profiled else _plan_reply
+    check(parse(chain_plan(profiled)), parse, profiled)
+
+
+# glide-core's shared plan fixtures (README, "Plan fixtures"): every binding
+# turns each case's flat form into the expected tree and refuses each
+# tagged error with the same message.
+PLANS = json.loads((FIXTURES / "plans.json").read_text(encoding="utf-8"))
+
+
+def _parse_plan(command: str, flat: Any) -> Any:
+    return {"GRAPH.EXPLAIN": _plan_reply, "GRAPH.PROFILE": _profile_reply}[command](
+        flat
+    )
+
+
+def _tree_json(op: Any) -> dict:
+    """An operation as the fixtures' `expected` writes it (the fixtures'
+    trees are a few levels deep)."""
+    out = {
+        "name": op.name,
+        "args": op.args,
+        "children": [_tree_json(c) for c in op.children],
+    }
+    if isinstance(op, ProfiledOperation):
+        out["records_produced"] = op.records_produced
+        out["execution_time"] = op.execution_time
+    return out
+
+
+def test_graph_plan_fixtures_are_all_read():
+    assert PLANS["format_version"] == 1
+    assert PLANS["cases"] and PLANS["tagged_errors"]
+
+
+@pytest.mark.parametrize("case", PLANS["cases"], ids=lambda c: c["name"])
+def test_graph_plan_fixture_case(case):
+    plan = _parse_plan(case["command"], to_python(case["tagged"]))
+    expected_type = Plan if case["command"] == "GRAPH.EXPLAIN" else Profile
+    assert type(plan) is expected_type
+    # `same` checks types too: a count is an int, a time a float.
+    assert same(_tree_json(plan.root), case["expected"]["root"])
+    assert list(plan.steps) == case["expected"]["steps"]
+
+
+@pytest.mark.parametrize("case", PLANS["tagged_errors"], ids=lambda c: c["name"])
+def test_graph_plan_fixture_tagged_error(case):
+    with pytest.raises(RequestError) as raised:
+        _parse_plan(case["command"], to_python(case["tagged"]))
+    assert case["error"] in str(raised.value)
+    assert raised.value.__context__ is None
