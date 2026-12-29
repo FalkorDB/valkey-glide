@@ -123,7 +123,10 @@ fn masking_pattern(cmd_name: &str) -> MaskingPattern {
 /// Serialize command arguments for `db.query.text`, hiding sensitive values
 /// according to the command's `MaskingPattern`.
 pub fn serialize_query_text(cmd: &Cmd) -> Option<String> {
-    if cmd.is_typed_graph_call() {
+    // The flag first: it keeps every other command off the call lookup.
+    if cmd.is_typed_graph_call()
+        && crate::graph::TypedGraphCall::of(cmd).is_ok_and(|call| call.shows_graph_name())
+    {
         return serialize_typed_graph_call(cmd);
     }
     let mut args = cmd.args_iter().filter_map(|arg| match arg {
@@ -390,6 +393,18 @@ mod tests {
         assert_eq!(text, "GRAPH.QUERY ? ? ? ? ? ? ? ?");
         let bare = crate::graph::typed_command(crate::graph::GraphQueryKind::Query);
         assert_eq!(serialize_query_text(&bare).unwrap(), "GRAPH.QUERY");
+    }
+
+    /// A marked command whose name no typed call has shows no graph name: it
+    /// is masked as the raw command is.
+    #[test]
+    fn test_a_marked_command_of_no_typed_call_is_masked_like_the_raw_one() {
+        let mut marked = make_cmd("GRAPH.NOPE", &["g", "x"]);
+        marked.set_typed_graph_call(true);
+        let raw = make_cmd("GRAPH.NOPE", &["g", "x"]);
+        let text = serialize_query_text(&raw).unwrap();
+        assert_eq!(serialize_query_text(&marked).unwrap(), text);
+        assert_eq!(text, "GRAPH.NOPE ? ?");
     }
 
     #[test]
