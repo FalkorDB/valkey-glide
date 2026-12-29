@@ -1,16 +1,23 @@
 # Graph reply fixtures
 
-`query_plain_values.json` and `query_entities.json` pin how FalkorDB's compact
-query replies decode, in glide-core and in every binding. glide-core's
-`tests/test_graph_query.rs` reads all of both; a binding's fixture test reads
+`query_plain_values.json`, `query_entities.json` and
+`query_point_vector_temporal.json` pin how FalkorDB's compact query replies
+decode, in glide-core and in every binding. glide-core's
+`tests/test_graph_query.rs` reads all of them; a binding's fixture test reads
 their `cases` and `tagged_errors`. The tagged form itself is specified in
-`glide-core/src/graph/value.rs`.
+`glide-core/src/graph/value.rs`. A case may also hold `server_reply_resp3`,
+the reply under RESP3 where it differs from RESP2's (see `cases`).
 
-`query_entities.json` holds nodes, edges and paths. Its cases read the graph
+`query_entities.json` holds nodes, edges and paths, among them nodes and an
+edge whose properties are points, vectors and temporal values. Its cases read the graph
 that its `setup` queries build, run in order on an empty graph, so their IDs
 and property-key order are fixed. Each `server_reply` ends with the schema
 element the server sends for `SCHEMA_HASH 0` (every name, RESP2's flat array),
 which the case decodes with.
+
+`query_point_vector_temporal.json` holds points, vectors and temporal values,
+captured from FalkorDB 6.4.1. A binding reads it from the change that teaches
+it those tags; until then its fixture test skips the file.
 
 ## Top level
 
@@ -37,10 +44,15 @@ which the case decodes with.
 
 - `name`, `command` (`GRAPH.QUERY` or `GRAPH.RO_QUERY`) and `query`.
 - `server_reply`: the compact reply, captured under RESP2 (plain values from
-  FalkorDB 6.2.1, entities from 6.4.0).
-  FalkorDB 6.4.1, the version CI runs, sends the same, and so does RESP3,
-  except the schema element, which it sends as a map; the server test checks
-  both protocols against the running server.
+  FalkorDB 6.2.1; entities, points, vectors and temporal values from 6.4.1).
+  FalkorDB 6.4.1, the version CI runs, sends the same reply under RESP2.
+  Under RESP3 it differs in two ways only: the schema element is a map (the
+  server test turns it into RESP2's flat array before comparing), and vector
+  elements are doubles rather than strings (`server_reply_resp3`). The server
+  test checks both protocols against the running server.
+- `server_reply_resp3` (optional, in any file): the RESP3 reply of a case
+  whose cells differ under RESP3, with RESP2's statistics and schema element
+  form. It decodes to the same `tagged` and `expected`.
 - `tagged`: what glide-core returns the bindings for that reply.
 - `expected`: the decoded value every binding must produce:
   - `columns`: the column names.
@@ -53,13 +65,24 @@ which the case decodes with.
     A node is `{"node": {"id", "labels", "properties"}}`, an edge
     `{"edge": {"id", "type", "source", "destination", "properties"}}` and a
     path `{"path": {"nodes": [...], "edges": [...]}}`, its nodes and edges
-    without the `node` and `edge` wrappers; no case has a map with a single
-    `node`, `edge` or `path` key. Properties compare without order.
+    without the `node` and `edge` wrappers. A point is
+    `{"point": {"latitude", "longitude"}}` (doubles, each exactly the `f32`
+    the server stores), a vector `{"vector_f32": [...]}` (doubles, each
+    exactly an `f32`; a non-finite one as above), and a temporal value `{"datetime": s}`, `{"date": s}`,
+    `{"time": s}` or `{"duration": s}`, the integer seconds of the tagged form
+    (see `value.rs` for each unit). No case has a map with a single key
+    named like one of these wrappers. Properties compare without order.
   - `statistics` (optional): only the keys listed are checked, by their names
     in the tagged form's statistics map.
 
 The statistics in `server_reply` and `tagged` change on every call, so the
 server test compares replies without them.
+
+In `tagged`, a vector (tag 12) is an array of doubles on purpose: every
+binding already converts that. It costs about 56 bytes per element in core's
+`Value` against 4 packed, about 224 KiB for a 4096-dimension vector; packed
+`f32` bytes would change tag 12's payload, so they would need a new format
+version.
 
 ## `decode_errors`
 
