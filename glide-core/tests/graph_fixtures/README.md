@@ -1,5 +1,7 @@
 # Graph reply fixtures
 
+Query replies are below; `GRAPH.EXPLAIN` plans are under [Plan fixtures](#plan-fixtures).
+
 `query_plain_values.json` and `query_entities.json` pin how FalkorDB's compact
 query replies decode, in glide-core and in every binding. glide-core's
 `tests/test_graph_query.rs` reads all of both; a binding's fixture test reads
@@ -85,3 +87,62 @@ server test compares replies without them.
   `server_reply` as typed JSON, then bless. A server on x86-64 prints the NaN
   of `0.0/0.0` as `-nan`; the fixtures hold `"nan"`, and the server test
   compares the two as equal.
+
+# Plan fixtures
+
+`plans.json` pins how `GRAPH.EXPLAIN` replies become plans, in glide-core and
+in every binding. glide-core's `tests/test_graph_query.rs` reads all of it; a
+binding's fixture test reads its `cases` (`tagged` and `expected`) and
+`tagged_errors`. The flat form, `[format_version, operations, steps]`, is
+specified in `glide-core/src/graph/plan.rs`.
+
+## Top level
+
+- `format_version`: as above.
+- `setup`: queries to run in order with `GRAPH.QUERY` on an empty graph
+  before the cases. `GRAPH.EXPLAIN` fails on a graph that doesn't exist.
+- `cases`: replies that parse.
+- `decode_errors`: server replies that glide-core fails to parse.
+- `tagged_errors`: flat plans that a binding must refuse.
+
+Every entry has a `name` and a `command` (`GRAPH.EXPLAIN`), which says which
+operation shape its flat form has.
+
+## `cases`
+
+- `query`: what the case explains, on the `setup` graph.
+- `server_lines`: the reply, one string per line with its indentation,
+  captured from FalkorDB 6.4.1 (the same under RESP2 and RESP3; the server
+  test checks both). A bulk string each on the wire.
+- `tagged`: the flat form glide-core returns the bindings for that reply, as
+  typed JSON: each operation `[parent, name, args]`, depth-first, `parent` the
+  index of an earlier operation or nil for the first.
+- `expected`: the plan every binding must build from `tagged`:
+  - `root`: the root operation, `{"name", "args", "children"}`, `args` a
+    string or null, `children` in the server's order.
+  - `steps`: the lines, the same as `server_lines`.
+
+## `decode_errors`
+
+- `server_reply`: a reply, as typed JSON.
+- `error`: substrings that glide-core's error text must contain. The text names
+  the line by position, never its content.
+
+## `tagged_errors`
+
+- `tagged`: a flat plan that glide-core never sends: a wrong version or
+  type, a missing or extra field, no operations, or a parent that isn't an
+  earlier operation (a cycle or a second root).
+- `error`: the substring of the error a binding must raise:
+  `graph reply format <n>` for another version, `malformed graph plan` for
+  any other shape. The error quotes nothing from the plan, whose names come
+  from the query.
+
+## Updating plans
+
+- After a change to the flat form, regenerate every `tagged` field with
+  `GRAPH_FIXTURES_BLESS=1 cargo test --features proto --test test_graph_query plan_fixtures`
+  and review the diff.
+- When the server test reports "the server's lines changed", run `setup` on an
+  empty graph, then the case's `query` with `GRAPH.EXPLAIN`, write the lines
+  into `server_lines` and `expected`, then bless.

@@ -69,7 +69,7 @@ use std::fmt;
 use std::mem;
 use std::time::Duration;
 
-use redis::Value;
+use redis::{RedisResult, Value};
 
 use super::error::{GraphError, GraphResult};
 use super::value::GRAPH_REPLY_FORMAT_VERSION;
@@ -146,6 +146,16 @@ impl Plan {
         &self.steps
     }
 
+    /// The tree and the lines, moved out, so a caller keeps what it needs
+    /// without cloning: a client that wants only the steps drops the tree, and
+    /// one that builds its own types moves the names out of it. The root comes
+    /// out whole, and its iterative `Drop` runs once, when the caller drops it.
+    pub fn into_parts(self) -> (Operation, Vec<String>) {
+        // `Plan` has no `Drop`, so it can be taken apart by moving its fields.
+        let Plan { root, steps } = self;
+        (root, steps)
+    }
+
     /// Parses a `GRAPH.EXPLAIN` reply. Its errors say the server ran nothing.
     pub(crate) fn from_reply(reply: Value) -> GraphResult<Self> {
         let syntax = Syntax {
@@ -166,7 +176,8 @@ impl Plan {
     }
 
     /// The bindings' form (module docs).
-    pub(crate) fn into_value(mut self) -> Value {
+    #[doc(hidden)]
+    pub fn into_value(mut self) -> Value {
         let Ok(operations) = flatten(&mut self.root, |op, parent, _| {
             Ok::<_, std::convert::Infallible>(vec![
                 parent,
@@ -242,6 +253,14 @@ impl Profile {
         })?;
         Ok(tagged(operations, self.steps))
     }
+}
+
+/// Parses a `GRAPH.EXPLAIN` reply, as the client does: for the shared
+/// fixtures' test (`tests/graph_fixtures/plans.json`), which checks the plan
+/// and its bindings' form ([`Plan::into_value`]) for every case.
+#[doc(hidden)]
+pub fn decode_explain_reply(reply: Value) -> RedisResult<Plan> {
+    Plan::from_reply(reply).map_err(Into::into)
 }
 
 /// What tells the two replies apart when parsing.
@@ -786,6 +805,23 @@ mod tests {
         assert!(op != *profile.root(), "a time differs");
     }
 
+    /// The parts are the plan's own tree and lines, moved, not copies: each
+    /// name keeps its buffer.
+    #[test]
+    fn into_parts_moves_the_tree_and_the_lines_out() {
+        let plan = Plan::from_reply(reply(&CALL_SUBQUERY)).unwrap();
+        let expected = plan.clone();
+        let names: Vec<*const u8> = plan.operations().map(|op| op.name.as_ptr()).collect();
+        let lines: Vec<*const u8> = plan.steps().iter().map(|l| l.as_ptr()).collect();
+        let (root, steps) = plan.into_parts();
+        assert!(root == *expected.root());
+        assert_eq!(steps, expected.steps());
+        let moved: Vec<*const u8> = depth_first(&root).map(|op| op.name.as_ptr()).collect();
+        assert_eq!(moved, names, "the names were copied");
+        let moved: Vec<*const u8> = steps.iter().map(|l| l.as_ptr()).collect();
+        assert_eq!(moved, lines, "the lines were copied");
+    }
+
     #[test]
     fn debug_shows_the_child_count_not_the_children() {
         let plan = Plan::from_reply(reply(&CALL_SUBQUERY)).unwrap();
@@ -802,11 +838,12 @@ mod tests {
         );
     }
 
-    /// Parsing, walking, cloning, comparing, flattening and dropping a deep
-    /// plan uses no recursion: on a 64 KiB stack, a recursive drop overflows
-    /// at a few hundred levels. Line d is indented 4·d spaces, so the input
-    /// grows with the square of the depth: 2,000 levels is about 8 MB per
-    /// copy, and the test holds about five copies (40 MB).
+    /// Parsing, walking, cloning, comparing, taking apart, flattening and
+    /// dropping a deep plan uses no recursion: on a 64 KiB stack, a
+    /// recursive drop overflows at a few hundred levels. Line d is indented
+    /// 4·d spaces, so the input grows with the square of the depth: 2,000
+    /// levels is about 8 MB per copy, and the test holds about five copies
+    /// (40 MB).
     #[test]
     fn a_deep_plan_is_handled_without_recursion() {
         const DEPTH: usize = 2_000;
@@ -822,7 +859,11 @@ mod tests {
                 assert_eq!(plan.operations().count(), DEPTH);
                 let copy = plan.clone();
                 assert!(copy == plan);
-                drop(copy);
+                // The root moved out of a plan drops once, without recursing.
+                let (root, steps) = copy.into_parts();
+                assert_eq!(depth_first(&root).count(), DEPTH);
+                drop(steps);
+                drop(root);
                 let ops = {
                     let Value::Array(mut parts) = plan.into_value() else {
                         panic!("an array");
