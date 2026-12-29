@@ -54,22 +54,20 @@ _COUNTER_KEYS = tuple((name, name.encode()) for name in _COUNTERS)
 
 @dataclass(frozen=True)
 class _GraphRequest:
-    """Internal: a typed graph request (`GRAPH.QUERY`, `GRAPH.RO_QUERY`,
-    `GRAPH.LIST`, `GRAPH.CONFIG GET` or `SET`) and nothing else, so a client's
-    `_graph_command` sends only a graph request. Not part of the public API,
-    and free to change."""
+    """Internal: a typed graph request, one whose request type is a `Graph*`
+    one and nothing else, so a client's `_graph_command` sends only a graph
+    request. Each command adds a classmethod that builds its request. Not part
+    of the public API, and free to change."""
 
     request_type: int
     args: List[TEncodable]
 
     def __post_init__(self) -> None:
-        if self.request_type not in (
-            RequestType.GraphQuery,
-            RequestType.GraphRoQuery,
-            RequestType.GraphList,
-            RequestType.GraphConfigGet,
-            RequestType.GraphConfigSet,
-        ):
+        try:
+            name = RequestType.Name(self.request_type)
+        except (TypeError, ValueError):
+            name = ""
+        if not name.startswith("Graph"):
             raise ValueError("not a graph request type")
 
     @classmethod
