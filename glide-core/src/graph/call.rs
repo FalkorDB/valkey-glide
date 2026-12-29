@@ -9,7 +9,7 @@
 
 use redis::Cmd;
 
-use super::{GraphQueryKind, GraphResult, argument_error};
+use super::{GraphAdminKind, GraphQueryKind, GraphResult, argument_error};
 
 /// A marked command, by the call it makes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,6 +17,9 @@ pub(crate) enum TypedGraphCall {
     /// `GRAPH.QUERY` or `GRAPH.RO_QUERY`: checked and completed by `prepare`,
     /// its reply decoded into rows.
     Query(GraphQueryKind),
+    /// `GRAPH.LIST`, `GRAPH.CONFIG GET` or `GRAPH.CONFIG SET`: its arguments
+    /// counted by `check_admin_args`, sent on any route, its reply shaped.
+    Admin(GraphAdminKind),
 }
 
 impl TypedGraphCall {
@@ -35,6 +38,9 @@ impl TypedGraphCall {
         if let Some(kind) = GraphQueryKind::from_command_name(name) {
             return Ok(TypedGraphCall::Query(kind));
         }
+        if let Some(kind) = GraphAdminKind::of(cmd) {
+            return Ok(TypedGraphCall::Admin(kind));
+        }
         Err(argument_error("not a typed graph command"))
     }
 
@@ -43,6 +49,9 @@ impl TypedGraphCall {
     pub(crate) fn shows_graph_name(self) -> bool {
         match self {
             TypedGraphCall::Query(_) => true,
+            // Server-wide: no graph name, and `GRAPH.CONFIG SET`'s value
+            // stays hidden as the raw command's does.
+            TypedGraphCall::Admin(_) => false,
         }
     }
 }
@@ -50,7 +59,7 @@ impl TypedGraphCall {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::graph::typed_command;
+    use crate::graph::{typed_admin_command, typed_command};
     use redis::{ErrorKind, RedisError, cmd};
 
     #[test]
@@ -62,6 +71,19 @@ mod tests {
                 TypedGraphCall::of(&marked).unwrap(),
                 TypedGraphCall::Query(kind)
             );
+        }
+    }
+
+    #[test]
+    fn a_marked_admin_command_is_an_admin_call_that_hides_its_arguments() {
+        for kind in [
+            GraphAdminKind::List,
+            GraphAdminKind::ConfigGet,
+            GraphAdminKind::ConfigSet,
+        ] {
+            let call = TypedGraphCall::of(&typed_admin_command(kind)).unwrap();
+            assert_eq!(call, TypedGraphCall::Admin(kind));
+            assert!(!call.shows_graph_name(), "{kind:?}");
         }
     }
 

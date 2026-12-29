@@ -2028,11 +2028,11 @@ impl Client {
     ) -> RedisResult<Value> {
         // First, so a refused command is left as it was given.
         self.refuse_typed_graph_call_in_multi()?;
-        if let Some(kind) = crate::graph::GraphAdminKind::of(cmd) {
-            crate::graph::check_admin_args(kind, cmd)?;
-            return self.send_graph_admin(cmd, kind, routing).await;
-        }
         match crate::graph::TypedGraphCall::of(cmd)? {
+            crate::graph::TypedGraphCall::Admin(kind) => {
+                crate::graph::check_admin_args(kind, cmd)?;
+                self.send_graph_admin(cmd, kind, routing).await
+            }
             crate::graph::TypedGraphCall::Query(kind) => {
                 let prefix_len = crate::graph::prepare(kind, cmd, routing.as_ref())?;
                 self.send_graph_query(cmd, routing, prefix_len)
