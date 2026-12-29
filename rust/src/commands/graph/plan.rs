@@ -10,6 +10,9 @@
 //! [`GraphCommands::graph_explain`]: super::GraphCommands::graph_explain
 //! [`GraphCommands::graph_profile`]: super::GraphCommands::graph_profile
 
+use super::{GraphClient, GraphRequest};
+use crate::ValkeyResult;
+use crate::error::GlideError;
 use glide_core::graph as core_graph;
 use std::fmt;
 use std::mem;
@@ -106,6 +109,30 @@ pub struct Plan {
 pub struct Profile {
     root: ProfiledOperation,
     steps: Vec<String>,
+}
+
+impl GraphClient {
+    /// Sends an explain to glide-core's `Client::send_graph_explain` and
+    /// converts the plan.
+    pub(crate) async fn explain(mut self, request: GraphRequest) -> ValkeyResult<Plan> {
+        let plan = self
+            .0
+            .send_graph_explain(&request.into_query(), None)
+            .await
+            .map_err(GlideError::from_redis_error)?;
+        Ok(Plan::from_core(plan))
+    }
+
+    /// Sends a profile to glide-core's `Client::send_graph_profile` and
+    /// converts the profile.
+    pub(crate) async fn profile(mut self, request: GraphRequest) -> ValkeyResult<Profile> {
+        let profile = self
+            .0
+            .send_graph_profile(&request.into_query(), None)
+            .await
+            .map_err(GlideError::from_redis_error)?;
+        Ok(Profile::from_core(profile))
+    }
 }
 
 impl Plan {
