@@ -154,7 +154,6 @@
 //! Graph queries can't be added to a pipeline yet; send raw `GRAPH.*`
 //! commands there.
 
-use crate::ValkeyFuture;
 use crate::ValkeyResult;
 use crate::error::GlideError;
 use crate::write::ToSingleValkeyArg;
@@ -180,18 +179,45 @@ pub use params::check_param_name;
 pub use params::{GraphParam, GraphParams};
 pub use values::{GraphDate, GraphDateTime, GraphDuration, GraphTime, Point};
 
-/// Sends a typed graph request to glide-core's `Client::send_graph_command`
-/// and converts the decoded reply into this crate's types; no `Cmd` is built.
-/// Implemented by [`crate::GlideClient`] and [`crate::GlideClusterClient`].
+/// Hands out the client's [`GraphClient`], through which every typed graph
+/// call is sent. Implemented by [`crate::GlideClient`] and
+/// [`crate::GlideClusterClient`].
 #[doc(hidden)]
 #[sealed::sealed(pub(crate))]
 pub trait GraphDispatch {
-    fn glide_graph_command<'a>(&'a self, request: GraphRequest) -> ValkeyFuture<'a, GraphResult>;
+    fn graph_client(&self) -> GraphClient;
+}
+
+/// The one entry point of typed graph calls: a clone of the client's
+/// glide-core `Client` (a cheap `Arc` clone). Each call is a `pub(crate)`
+/// method that sends a checked request through glide-core, which builds the
+/// `GRAPH.*` command and decodes the reply, and converts the result into this
+/// crate's types; no `Cmd` is built. Calls added later are methods in their
+/// own module under this one. The field is private, so nothing outside this
+/// crate can send through it.
+#[doc(hidden)]
+pub struct GraphClient(glide_core::client::Client);
+
+impl GraphClient {
+    pub(crate) fn new(client: glide_core::client::Client) -> Self {
+        GraphClient(client)
+    }
+
+    /// Runs a query (`GRAPH.QUERY` or `GRAPH.RO_QUERY`) and converts its
+    /// decoded reply.
+    pub(crate) async fn query(mut self, request: GraphRequest) -> ValkeyResult<GraphResult> {
+        let reply = self
+            .0
+            .send_graph_command(&request.into_query(), None)
+            .await
+            .map_err(GlideError::from_redis_error)?;
+        GraphResult::from_core(reply)
+    }
 }
 
 /// A typed graph request: glide-core's `GraphQuery`, already checked (no NUL
 /// byte in the graph name or the query). Only [`GraphCommands`] builds one,
-/// so nothing else reaches `send_graph_command` through [`GraphDispatch`].
+/// so nothing else reaches `send_graph_command` through [`GraphClient`].
 #[doc(hidden)]
 pub struct GraphRequest {
     query: GraphQuery,
@@ -298,13 +324,8 @@ pub trait GraphCommands: GraphDispatch + Sync {
         query: &str,
         options: GraphQueryOptions,
     ) -> ValkeyResult<GraphResult> {
-        self.glide_graph_command(GraphRequest::new(
-            GraphQueryKind::Query,
-            graph,
-            query,
-            options,
-        )?)
-        .await
+        let request = GraphRequest::new(GraphQueryKind::Query, graph, query, options)?;
+        self.graph_client().query(request).await
     }
 
     /// Runs a read-only Cypher query on `graph` (`GRAPH.RO_QUERY`). It follows
@@ -316,25 +337,21 @@ pub trait GraphCommands: GraphDispatch + Sync {
         query: &str,
         options: GraphQueryOptions,
     ) -> ValkeyResult<GraphResult> {
-        self.glide_graph_command(GraphRequest::new(
-            GraphQueryKind::RoQuery,
-            graph,
-            query,
-            options,
-        )?)
-        .await
+        let request = GraphRequest::new(GraphQueryKind::RoQuery, graph, query, options)?;
+        self.graph_client().query(request).await
     }
 }
 
 impl<T: GraphDispatch + Sync + ?Sized> GraphCommands for T {}
 
 /// Blocking counterpart of [`GraphDispatch`], implemented by
-/// [`crate::sync::SyncGlideClient`] and [`crate::sync::SyncGlideClusterClient`].
+/// [`crate::sync::SyncGlideClient`] and [`crate::sync::SyncGlideClusterClient`]:
+/// their [`GraphClient`] calls run on the sync runtime.
 #[cfg(feature = "sync")]
 #[doc(hidden)]
 #[sealed::sealed(pub(crate))]
 pub trait GraphDispatchSync {
-    fn glide_graph_command(&self, request: GraphRequest) -> ValkeyResult<GraphResult>;
+    fn graph_client(&self) -> GraphClient;
 }
 
 /// FalkorDB graph commands on the blocking clients: [`GraphCommands`]
@@ -349,12 +366,8 @@ pub trait GraphCommandsSync: GraphDispatchSync {
         query: &str,
         options: GraphQueryOptions,
     ) -> ValkeyResult<GraphResult> {
-        self.glide_graph_command(GraphRequest::new(
-            GraphQueryKind::Query,
-            graph,
-            query,
-            options,
-        )?)
+        let request = GraphRequest::new(GraphQueryKind::Query, graph, query, options)?;
+        crate::sync::block_on(self.graph_client().query(request))
     }
 
     /// Blocking [`GraphCommands::graph_ro_query`].
@@ -364,12 +377,8 @@ pub trait GraphCommandsSync: GraphDispatchSync {
         query: &str,
         options: GraphQueryOptions,
     ) -> ValkeyResult<GraphResult> {
-        self.glide_graph_command(GraphRequest::new(
-            GraphQueryKind::RoQuery,
-            graph,
-            query,
-            options,
-        )?)
+        let request = GraphRequest::new(GraphQueryKind::RoQuery, graph, query, options)?;
+        crate::sync::block_on(self.graph_client().query(request))
     }
 }
 
@@ -541,21 +550,24 @@ fn convert_rows_with<T>(
         .map(|(row, r)| {
             row.into_iter()
                 .zip(1..)
-                .map(|(value, c)| convert(value).map_err(|d| undecodable(r, c, d)))
+                .map(|(value, c)| {
+                    convert(value).map_err(|d| undecodable(format!("row {r}, column {c}: {d}")))
+                })
                 .collect()
         })
         .collect()
 }
 
-/// The error for a cell that doesn't convert, worded as core's error for a
-/// reply it can't decode: the query ran on the server, so a write was
-/// applied. It names the row and the column by position, from 1, never the
-/// value or the column name, which can hold user data.
-fn undecodable(row: usize, column: usize, detail: &str) -> GlideError {
+/// The error for a reply this client can't convert, worded as core's error
+/// for a reply it can't decode: the command ran on the server, so a write
+/// was applied. The caller's `detail` says where, by position (a cell's row
+/// and column, from 1), never the value or a column name, which can hold
+/// user data.
+fn undecodable(detail: String) -> GlideError {
     GlideError::from_redis_error(redis::RedisError::from((
         redis::ErrorKind::TypeError,
-        "The graph query ran on the server, but its reply could not be decoded",
-        format!("row {row}, column {column}: {detail}"),
+        "The graph command ran on the server, but its reply could not be decoded",
+        detail,
     )))
 }
 
@@ -1237,7 +1249,7 @@ mod tests {
         assert_eq!(
             text,
             &format!(
-                "The graph query ran on the server, but its reply could not be decoded - \
+                "The graph command ran on the server, but its reply could not be decoded - \
                  TypeError: row 2, column 2: {NO_CLIENT_TYPE}"
             )
         );
@@ -1270,10 +1282,11 @@ mod tests {
         let GlideError::Request(core) = GlideError::from_redis_error(core) else {
             panic!("core's decode error is a request error");
         };
-        let GlideError::Request(ours) = undecodable(1, 1, NO_CLIENT_TYPE) else {
+        let GlideError::Request(ours) = undecodable(format!("row 1, column 1: {NO_CLIENT_TYPE}"))
+        else {
             panic!("a request error");
         };
-        let prefix = "The graph query ran on the server, but its reply could not be decoded - \
+        let prefix = "The graph command ran on the server, but its reply could not be decoded - \
                       TypeError: row 1, column 1: ";
         assert!(core.starts_with(prefix), "{core}");
         assert_eq!(ours, format!("{prefix}{NO_CLIENT_TYPE}"));

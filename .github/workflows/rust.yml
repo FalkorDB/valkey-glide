@@ -141,6 +141,10 @@ jobs:
 
             - name: No glide-core type in the public API
               working-directory: ./rust
+              # Doc-hidden items (GraphDispatch, GraphClient, ...) are public
+              # too: list them, so a hidden item can't leak a glide-core type.
+              env:
+                  RUSTDOCFLAGS: -Zunstable-options --document-hidden-items
               run: |
                   cargo +"$NIGHTLY" public-api --simplified > "$RUNNER_TEMP/public-api.txt"
                   # An empty or partial listing would pass the check below, so
