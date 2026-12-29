@@ -17,13 +17,18 @@
 //! must decode; `graph_fixtures/README.md` describes its format. After a
 //! change to the tagged form, regenerate its `tagged` fields with
 //! `GRAPH_FIXTURES_BLESS=1` and review the diff.
+//!
+//! `graph_fixtures/plans.json` does the same for `GRAPH.EXPLAIN` plans: the
+//! server's lines, the tree they parse into and the flat form core returns
+//! the bindings.
 
 mod constants;
 mod utilities;
 
 use glide_core::graph::{
     GRAPH_REPLY_FORMAT_VERSION, GraphEdge, GraphMap, GraphNode, GraphParam, GraphParams,
-    GraphQuery, GraphQueryKind, GraphReply, GraphValue, decode_query_reply,
+    GraphQuery, GraphQueryKind, GraphReply, GraphValue, Operation, decode_explain_reply,
+    decode_query_reply,
 };
 use redis::Value;
 use serde_json::{Value as Json, json};
@@ -356,6 +361,124 @@ fn fixtures_match_this_format_version() {
     }
 }
 
+/// `GRAPH.EXPLAIN` plans: the server's lines, the tree, and the bindings'
+/// flat form.
+const PLAN_FIXTURES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/graph_fixtures/plans.json"
+);
+
+/// The server's lines of a plan case as the reply that carries them.
+fn plan_reply(case: &Json) -> Value {
+    let lines = case["server_lines"].as_array().expect("server_lines");
+    Value::Array(
+        lines
+            .iter()
+            .map(|line| {
+                Value::BulkString(line.as_str().expect("a line").as_bytes().to_vec().into())
+            })
+            .collect(),
+    )
+}
+
+/// An operation and its children as the fixtures' `expected` tree. The
+/// fixtures are a few levels deep, so this recurses.
+fn operation_json(op: &Operation) -> Json {
+    json!({
+        "name": op.name,
+        "args": op.args,
+        "children": op.children.iter().map(operation_json).collect::<Vec<_>>(),
+    })
+}
+
+/// Every case's lines parse into its `expected` tree and steps, and the plan
+/// gives the bindings its `tagged` form.
+#[test]
+fn plan_fixtures_decode_to_their_expected_tree_and_tagged_form() {
+    let bless = std::env::var_os("GRAPH_FIXTURES_BLESS").is_some();
+    let mut fixtures = load(PLAN_FIXTURES);
+    for case in fixtures["cases"].as_array_mut().expect("cases") {
+        let name = case["name"].as_str().expect("name").to_string();
+        let tagged = match case["command"].as_str().expect("command") {
+            "GRAPH.EXPLAIN" => {
+                let plan = decode_explain_reply(plan_reply(case))
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                let (root, steps) = plan.clone().into_parts();
+                let tree = json!({ "root": operation_json(&root), "steps": steps });
+                assert_eq!(tree, case["expected"], "{name}: expected");
+                assert_eq!(
+                    case["expected"]["steps"], case["server_lines"],
+                    "{name}: the steps are the server's lines"
+                );
+                value_to_json(&plan.into_value())
+            }
+            other => panic!("{name}: unexpected command {other}"),
+        };
+        if bless {
+            case["tagged"] = tagged;
+        } else {
+            assert_eq!(
+                tagged, case["tagged"],
+                "{name}: tagged form; bless it if the change is intended"
+            );
+        }
+    }
+    if bless {
+        let staged = format!("{PLAN_FIXTURES}.tmp");
+        std::fs::write(&staged, fixtures_text(&fixtures)).expect("write the fixtures");
+        std::fs::rename(&staged, PLAN_FIXTURES).expect("replace the fixtures");
+    }
+}
+
+#[test]
+fn plan_fixture_decode_errors_name_the_line() {
+    let fixtures = load(PLAN_FIXTURES);
+    for case in fixtures["decode_errors"].as_array().expect("decode_errors") {
+        let name = case["name"].as_str().expect("name");
+        let reply = value_from_json(&case["server_reply"]);
+        let err = match case["command"].as_str().expect("command") {
+            "GRAPH.EXPLAIN" => decode_explain_reply(reply).map(drop),
+            other => panic!("{name}: unexpected command {other}"),
+        }
+        .expect_err(name)
+        .to_string();
+        for part in case["error"].as_array().expect("error parts") {
+            let part = part.as_str().expect("text");
+            assert!(err.contains(part), "{name}: {err:?} lacks {part:?}");
+        }
+    }
+}
+
+/// The plan fixtures describe this core's format version, every case's
+/// tagged form carries it, and each `tagged_errors` entry is a flat plan
+/// (`[version, operations, steps]`, or shorter) with the error text a binding
+/// must raise. Core never decodes the flat form; the bindings check these.
+#[test]
+fn plan_fixtures_match_this_format_version() {
+    let fixtures = load(PLAN_FIXTURES);
+    assert_eq!(
+        fixtures["format_version"],
+        json!(GRAPH_REPLY_FORMAT_VERSION)
+    );
+    for case in fixtures["cases"].as_array().expect("cases") {
+        assert_eq!(
+            case["tagged"]["array"][0],
+            json!({ "int": GRAPH_REPLY_FORMAT_VERSION }),
+            "{}",
+            case["name"]
+        );
+    }
+    for case in fixtures["tagged_errors"].as_array().expect("tagged_errors") {
+        let name = &case["name"];
+        let Value::Array(parts) = value_from_json(&case["tagged"]) else {
+            panic!("{name}: tagged is an array");
+        };
+        assert!((2..=3).contains(&parts.len()), "{name}");
+        assert!(case["error"].is_string(), "{name}");
+        assert!(case["command"].is_string(), "{name}");
+    }
+}
+
 #[cfg(test)]
 mod graph_query {
     use super::utilities::*;
@@ -560,6 +683,60 @@ mod graph_query {
                 assert_eq!(
                     without_statistics(&value_to_json(&tagged)),
                     without_statistics(&case["tagged"]),
+                    "{name}: tagged form"
+                );
+            }
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// Runs every plan fixture's query on the graph its `setup` builds, raw
+    /// and typed, and checks the server still sends the fixture's lines and
+    /// core still returns its tagged form.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_plan_fixtures_match_the_server(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("plan-fixtures");
+            let fixtures = load(PLAN_FIXTURES);
+            for query in fixtures["setup"].as_array().unwrap() {
+                send(
+                    &mut client,
+                    raw(&["GRAPH.QUERY", &graph, query.as_str().unwrap()]),
+                )
+                .await
+                .unwrap();
+            }
+            for case in fixtures["cases"].as_array().unwrap() {
+                let name = case["name"].as_str().unwrap();
+                let command = case["command"].as_str().unwrap();
+                let query = case["query"].as_str().unwrap();
+
+                let raw_reply = send(&mut client, raw(&[command, &graph, query]))
+                    .await
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!(
+                    raw_reply,
+                    plan_reply(case),
+                    "{name}: the server's lines changed; recapture the fixture"
+                );
+
+                let request = match command {
+                    "GRAPH.EXPLAIN" => RequestType::GraphExplain,
+                    other => panic!("{name}: unexpected command {other}"),
+                };
+                let tagged = send(&mut client, typed(request, &graph, query))
+                    .await
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!(
+                    value_to_json(&tagged),
+                    case["tagged"],
                     "{name}: tagged form"
                 );
             }
