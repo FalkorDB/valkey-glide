@@ -1984,6 +1984,55 @@ impl Client {
         self.refuse_typed_graph_call_in_multi()
     }
 
+    /// Creates a graph constraint with `GRAPH.CONSTRAINT CREATE` and returns
+    /// FalkorDB's status, [`crate::graph::ConstraintStatus::Pending`]: the
+    /// server checks the existing data afterwards. A unique constraint needs
+    /// a range index on the same properties first. On a missing graph it
+    /// creates the graph. `routing`, when given, names the one node to send it
+    /// to; otherwise it goes to the graph's primary.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::send_graph_command`], plus `ClientError` for a graph name
+    /// with a NUL byte, before sending. FalkorDB's errors pass through
+    /// unchanged and may quote the label, type or property name: a missing
+    /// range index, a constraint that exists, a name that isn't an ASCII
+    /// identifier.
+    pub async fn send_graph_create_constraint(
+        &mut self,
+        graph: impl Into<Vec<u8>>,
+        constraint: &crate::graph::Constraint,
+        routing: Option<SingleNodeRoutingInfo>,
+    ) -> RedisResult<crate::graph::ConstraintStatus> {
+        let mut cmd = constraint.create_cmd(&graph.into())?;
+        self.admit_typed_graph_call(&cmd).await?;
+        let reply = self
+            .send_admitted_graph_command(&mut cmd, routing.map(RoutingInfo::SingleNode), 0)
+            .await?;
+        Ok(crate::graph::created_status(reply)?)
+    }
+
+    /// Drops a graph constraint with `GRAPH.CONSTRAINT DROP`. On a missing
+    /// graph it fails and creates nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::send_graph_create_constraint`]; FalkorDB's errors include a
+    /// constraint that doesn't exist.
+    pub async fn send_graph_drop_constraint(
+        &mut self,
+        graph: impl Into<Vec<u8>>,
+        constraint: &crate::graph::Constraint,
+        routing: Option<SingleNodeRoutingInfo>,
+    ) -> RedisResult<()> {
+        let mut cmd = constraint.drop_cmd(&graph.into())?;
+        self.admit_typed_graph_call(&cmd).await?;
+        let reply = self
+            .send_admitted_graph_command(&mut cmd, routing.map(RoutingInfo::SingleNode), 0)
+            .await?;
+        Ok(crate::graph::check_dropped(reply)?)
+    }
+
     /// The graph hook for a marked command from the bindings, already
     /// admitted: checks and completes it, sends it, and returns what
     /// `send_command` returns the bindings. The one dispatcher for every
@@ -2006,6 +2055,15 @@ impl Client {
                 call.prepare(cmd, routing.as_ref())?;
                 let reply = self.send_graph_query(cmd, routing, 0).await?;
                 Ok(call.shape_reply(reply)?)
+            }
+            crate::graph::TypedGraphCall::Constraint(call) => {
+                use crate::graph::ConstraintCall;
+                call.prepare(cmd, routing.as_ref())?;
+                let reply = self.send_admitted_graph_command(cmd, routing, 0).await?;
+                Ok(match call {
+                    ConstraintCall::Create => ConstraintCall::shape_created(reply)?,
+                    ConstraintCall::Drop => ConstraintCall::shape_dropped(reply)?,
+                })
             }
         }
     }
@@ -6700,9 +6758,13 @@ mod tests {
             crate::request_type::RequestType::GraphCreateIndex,
             &["g", "RANGE", "NODE", "L", "p"],
         );
+        let constraint = marked_index_call(
+            crate::request_type::RequestType::GraphCreateConstraint,
+            &["g", "MANDATORY", "NODE", "L", "p"],
+        );
         let mut client = create_test_client();
         let rt = tokio::runtime::Runtime::new().unwrap();
-        for typed in [marked_graph_query(), index] {
+        for typed in [marked_graph_query(), index, constraint] {
             let mut pipeline = redis::Pipeline::new();
             pipeline
                 .add_command(redis::cmd("PING"))
@@ -6761,12 +6823,23 @@ mod tests {
             crate::request_type::RequestType::GraphDropIndex,
             &["g", "RANGE", "NODE", "L", "p"],
         );
+        let mut constraint = marked_index_call(
+            crate::request_type::RequestType::GraphDropConstraint,
+            &["g", "MANDATORY", "NODE", "L", "p"],
+        );
+        let rust_constraint = test_constraint();
         let errors = [
             rt.block_on(client.send_graph_command(&query, None))
                 .unwrap_err(),
             rt.block_on(client.send_command(&mut marked, None))
                 .unwrap_err(),
             rt.block_on(client.send_command(&mut index, None))
+                .unwrap_err(),
+            rt.block_on(client.send_command(&mut constraint, None))
+                .unwrap_err(),
+            rt.block_on(client.send_graph_create_constraint("g", &rust_constraint, None))
+                .unwrap_err(),
+            rt.block_on(client.send_graph_drop_constraint("g", &rust_constraint, None))
                 .unwrap_err(),
         ];
         for err in errors {
@@ -6778,6 +6851,7 @@ mod tests {
         }
         assert_eq!(marked.args_iter().count(), 3, "nothing was appended");
         assert_eq!(index.args_iter().count(), 6, "left as given");
+        assert_eq!(constraint.args_iter().count(), 6, "left as given");
         assert!(client.is_lazy(), "nothing was sent");
     }
 
@@ -6793,7 +6867,11 @@ mod tests {
             crate::request_type::RequestType::GraphCreateIndex,
             &["g", "RANGE", "NODE", "L", "p"],
         );
-        for mut cmd in [marked_graph_query(), index] {
+        let constraint = marked_index_call(
+            crate::request_type::RequestType::GraphCreateConstraint,
+            &["g", "MANDATORY", "NODE", "L", "p"],
+        );
+        for mut cmd in [marked_graph_query(), index, constraint] {
             let err = rt
                 .block_on(client.send_command(&mut cmd, Some(route.clone())))
                 .unwrap_err();
@@ -6807,9 +6885,10 @@ mod tests {
         assert!(client.is_lazy(), "nothing was sent");
     }
 
-    /// The bindings' index calls with wrong arguments fail before sending.
+    /// The bindings' index and constraint calls with wrong arguments fail
+    /// before sending.
     #[test]
-    fn test_a_typed_index_call_with_wrong_arguments_is_refused() {
+    fn test_a_typed_ddl_call_with_wrong_arguments_is_refused() {
         use crate::request_type::RequestType;
         let mut client = create_test_client();
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -6823,6 +6902,14 @@ mod tests {
                 &["g", "FULLTEXT", "NODE", "L", "p"],
             ),
             (RequestType::GraphListIndices, &["g", "extra"]),
+            (
+                RequestType::GraphCreateConstraint,
+                &["g", "UNIQUE", "NODE", "L"],
+            ),
+            (
+                RequestType::GraphDropConstraint,
+                &["g", "EXISTS", "NODE", "L", "p"],
+            ),
         ] {
             let mut cmd = marked_index_call(request, args);
             let err = rt
@@ -6872,10 +6959,26 @@ mod tests {
             .store(true, std::sync::atomic::Ordering::Release);
         let rt = tokio::runtime::Runtime::new().unwrap();
         let query = GraphQuery::new(GraphQueryKind::RoQuery, "g", "RETURN 1").unwrap();
-        let err = rt
-            .block_on(client.send_graph_command(&query, None))
-            .unwrap_err();
-        assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "{err}");
+        let constraint = test_constraint();
+        let errors = [
+            rt.block_on(client.send_graph_command(&query, None))
+                .unwrap_err(),
+            rt.block_on(client.send_graph_create_constraint("g", &constraint, None))
+                .unwrap_err(),
+            rt.block_on(client.send_graph_drop_constraint("g", &constraint, None))
+                .unwrap_err(),
+        ];
+        for err in errors {
+            assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "{err}");
+        }
+    }
+
+    fn test_constraint() -> crate::graph::Constraint {
+        crate::graph::Constraint::mandatory(
+            crate::graph::Entity::Node(crate::graph::Label::new("L").unwrap()),
+            [crate::graph::PropKey::new("p").unwrap()],
+        )
+        .unwrap()
     }
 
     #[test]
