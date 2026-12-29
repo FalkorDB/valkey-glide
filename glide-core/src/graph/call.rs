@@ -9,7 +9,7 @@
 
 use redis::Cmd;
 
-use super::{GraphQueryKind, GraphResult, IndexCall, argument_error};
+use super::{ConstraintCall, GraphQueryKind, GraphResult, IndexCall, argument_error};
 
 /// A marked command, by the call it makes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,6 +21,13 @@ pub(crate) enum TypedGraphCall {
     /// `GRAPH.QUERY` by [`IndexCall::prepare`], its reply shaped by
     /// [`IndexCall::shape_reply`].
     Index(IndexCall),
+    /// `GRAPH.CREATE_CONSTRAINT`, `GRAPH.DROP_CONSTRAINT` or
+    /// `GRAPH.LIST_CONSTRAINTS`: checked and completed by
+    /// [`ConstraintCall::prepare`] (a `GRAPH.CONSTRAINT` command, or the
+    /// listing's `GRAPH.RO_QUERY`), its reply shaped by
+    /// [`ConstraintCall::shape_created`], [`ConstraintCall::shape_dropped`] or
+    /// [`ConstraintCall::shape_listing`].
+    Constraint(ConstraintCall),
 }
 
 impl TypedGraphCall {
@@ -42,6 +49,9 @@ impl TypedGraphCall {
         if let Some(call) = IndexCall::of(cmd) {
             return Ok(TypedGraphCall::Index(call));
         }
+        if let Some(call) = ConstraintCall::of(cmd) {
+            return Ok(TypedGraphCall::Constraint(call));
+        }
         Err(argument_error("not a typed graph command"))
     }
 
@@ -49,7 +59,9 @@ impl TypedGraphCall {
     /// `SET` shows its key. Otherwise the call is masked like the raw command.
     pub(crate) fn shows_graph_name(self) -> bool {
         match self {
-            TypedGraphCall::Query(_) | TypedGraphCall::Index(_) => true,
+            TypedGraphCall::Query(_) | TypedGraphCall::Index(_) | TypedGraphCall::Constraint(_) => {
+                true
+            }
         }
     }
 }

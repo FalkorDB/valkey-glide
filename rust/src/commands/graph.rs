@@ -152,6 +152,34 @@
 //! }
 //! # Ok(()) }
 //! ```
+//!
+//! [`GraphCommands::graph_create_constraint`],
+//! [`GraphCommands::graph_drop_constraint`] and
+//! [`GraphCommands::graph_list_constraints`] manage unique and mandatory
+//! constraints, on the same checked names. A create returns
+//! [`ConstraintStatus::Pending`] at once and FalkorDB then checks the existing
+//! data; the listing shows the outcome. A unique constraint needs a range
+//! index on the same properties first, and that index can't be dropped while
+//! the constraint stands.
+//!
+//! ```rust,no_run
+//! use glide::commands::graph::GraphCommands;
+//! use glide::commands::graph::{Constraint, ConstraintStatus, Index};
+//! use glide::{node, props};
+//! # async fn demo(client: glide::GlideClient) -> glide::ValkeyResult<()> {
+//! client
+//!     .graph_create_index("social", Index::range(node!("Person"), props!["email"]))
+//!     .await?;
+//! let unique = Constraint::unique(node!("Person"), props!["email"]);
+//! let status = client.graph_create_constraint("social", &unique).await?;
+//! assert_eq!(status, ConstraintStatus::Pending);
+//! for listed in client.graph_list_constraints("social").await? {
+//!     if listed.status == ConstraintStatus::Failed {
+//!         client.graph_drop_constraint("social", &listed).await?; // a listed constraint drops as is
+//!     }
+//! }
+//! # Ok(()) }
+//! ```
 
 use crate::ValkeyResult;
 use crate::error::GlideError;
@@ -161,9 +189,14 @@ use glide_core::graph::{GraphQuery, GraphQueryKind};
 use std::collections::HashMap;
 use std::time::Duration;
 
+mod constraint;
 mod entities;
 mod index;
 mod params;
+use constraint::ConstraintRequest;
+pub use constraint::{
+    Constraint, ConstraintStatus, EntityConstraint, GraphConstraint, UnsupportedConstraint,
+};
 pub use entities::{Edge, EdgeId, Node, NodeId, Path, Properties};
 pub use index::{
     Entity, GraphIndex, Index, IndexStatus, Label, PropKey, RangeIndex, RelType, UnsupportedIndex,
@@ -267,6 +300,13 @@ impl GraphRequest {
     /// The query that lists `graph`'s indexes.
     fn list_indices<K: ToSingleValkeyArg>(graph: K) -> ValkeyResult<Self> {
         let query = glide_core::graph::list_indices_query(single_arg(graph)?)
+            .map_err(GlideError::from_redis_error)?;
+        Ok(GraphRequest { query })
+    }
+
+    /// The query that lists `graph`'s constraints.
+    fn list_constraints<K: ToSingleValkeyArg>(graph: K) -> ValkeyResult<Self> {
+        let query = glide_core::graph::list_constraints_query(single_arg(graph)?)
             .map_err(GlideError::from_redis_error)?;
         Ok(GraphRequest { query })
     }
@@ -420,6 +460,70 @@ pub trait GraphCommands: GraphDispatch + Sync {
         let request = GraphRequest::list_indices(graph)?;
         index::indexes_from_reply(self.graph_client().reply(request).await?)
     }
+
+    /// Creates a unique or mandatory constraint on `graph`
+    /// (`GRAPH.CONSTRAINT CREATE`), creating the graph if it doesn't exist.
+    /// It returns [`ConstraintStatus::Pending`] at once, even for a
+    /// constraint the existing data will fail, or the re-create of a failed
+    /// one (which stays [`ConstraintStatus::Failed`]): FalkorDB checks the
+    /// data afterwards, and [`Self::graph_list_constraints`] shows
+    /// [`ConstraintStatus::UnderConstruction`], then
+    /// [`ConstraintStatus::Operational`] or [`ConstraintStatus::Failed`].
+    ///
+    /// A unique constraint needs a range index on the same properties first
+    /// ([`Self::graph_create_index`]); while it stands, FalkorDB refuses to
+    /// drop that index. FalkorDB's errors pass through unchanged and may
+    /// quote the label, type or property name: a missing index, a constraint
+    /// that exists, a name that isn't an ASCII identifier (FalkorDB 6.4
+    /// accepts only letters, digits and `_` here, not starting with a digit,
+    /// though indexes take any name).
+    ///
+    /// Refused before sending, with a [`GlideError::Request`] that gives
+    /// positions and never names: no properties or one given twice, a listed
+    /// name that can't be written, a [`Constraint::Unsupported`], or a graph
+    /// name with a NUL byte.
+    async fn graph_create_constraint<K: ToSingleValkeyArg + Send>(
+        &self,
+        graph: K,
+        constraint: impl Into<Constraint> + Send,
+    ) -> ValkeyResult<ConstraintStatus> {
+        let request = ConstraintRequest::new(graph, constraint.into())?;
+        self.graph_client().create_constraint(request).await
+    }
+
+    /// Drops a constraint from `graph` (`GRAPH.CONSTRAINT DROP`). A listed
+    /// constraint drops as is, `client.graph_drop_constraint(graph, &listed)`,
+    /// whatever its status. One that doesn't exist fails the call with
+    /// FalkorDB's error; on a graph that doesn't exist the call fails and
+    /// creates nothing.
+    ///
+    /// Refused before sending as [`Self::graph_create_constraint`] refuses.
+    async fn graph_drop_constraint<K: ToSingleValkeyArg + Send>(
+        &self,
+        graph: K,
+        constraint: impl Into<Constraint> + Send,
+    ) -> ValkeyResult<()> {
+        let request = ConstraintRequest::new(graph, constraint.into())?;
+        self.graph_client().drop_constraint(request).await
+    }
+
+    /// Lists `graph`'s constraints (`CALL db.constraints()` through
+    /// `GRAPH.RO_QUERY`), with their status. A constraint of a kind or on an
+    /// entity type this client doesn't know is listed as
+    /// [`Constraint::Unsupported`]. A graph that doesn't exist fails with
+    /// FalkorDB's error, and isn't created. It follows the client's
+    /// read-from setting, so a replica may not list a constraint just
+    /// created.
+    ///
+    /// A reply this client can't read fails with a [`GlideError::Request`]
+    /// that never shows a name (core's errors give the row's position).
+    async fn graph_list_constraints<K: ToSingleValkeyArg + Send>(
+        &self,
+        graph: K,
+    ) -> ValkeyResult<Vec<GraphConstraint>> {
+        let request = GraphRequest::list_constraints(graph)?;
+        constraint::constraints_from_reply(self.graph_client().reply(request).await?)
+    }
 }
 
 impl<T: GraphDispatch + Sync + ?Sized> GraphCommands for T {}
@@ -485,6 +589,37 @@ pub trait GraphCommandsSync: GraphDispatchSync {
     fn graph_list_indices<K: ToSingleValkeyArg>(&self, graph: K) -> ValkeyResult<Vec<GraphIndex>> {
         let request = GraphRequest::list_indices(graph)?;
         index::indexes_from_reply(crate::sync::block_on(self.graph_client().reply(request))?)
+    }
+
+    /// Blocking [`GraphCommands::graph_create_constraint`].
+    fn graph_create_constraint<K: ToSingleValkeyArg>(
+        &self,
+        graph: K,
+        constraint: impl Into<Constraint>,
+    ) -> ValkeyResult<ConstraintStatus> {
+        let request = ConstraintRequest::new(graph, constraint.into())?;
+        crate::sync::block_on(self.graph_client().create_constraint(request))
+    }
+
+    /// Blocking [`GraphCommands::graph_drop_constraint`].
+    fn graph_drop_constraint<K: ToSingleValkeyArg>(
+        &self,
+        graph: K,
+        constraint: impl Into<Constraint>,
+    ) -> ValkeyResult<()> {
+        let request = ConstraintRequest::new(graph, constraint.into())?;
+        crate::sync::block_on(self.graph_client().drop_constraint(request))
+    }
+
+    /// Blocking [`GraphCommands::graph_list_constraints`].
+    fn graph_list_constraints<K: ToSingleValkeyArg>(
+        &self,
+        graph: K,
+    ) -> ValkeyResult<Vec<GraphConstraint>> {
+        let request = GraphRequest::list_constraints(graph)?;
+        constraint::constraints_from_reply(crate::sync::block_on(
+            self.graph_client().reply(request),
+        )?)
     }
 }
 
