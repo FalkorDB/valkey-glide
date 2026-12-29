@@ -147,13 +147,13 @@ pub use params::check_param_name;
 pub use params::{GraphParam, GraphParams};
 pub use plan::{Operation, Plan, Profile, ProfiledOperation};
 
-/// Sends a typed graph request to glide-core's `Client::send_graph_command`
-/// and converts the decoded reply into this crate's types; no `Cmd` is built.
-/// Implemented by [`crate::GlideClient`] and [`crate::GlideClusterClient`].
+/// Hands out the client's [`GraphClient`], through which every typed graph
+/// call is sent. Implemented by [`crate::GlideClient`] and
+/// [`crate::GlideClusterClient`].
 #[doc(hidden)]
 #[sealed::sealed(pub(crate))]
 pub trait GraphDispatch {
-    fn glide_graph_command<'a>(&'a self, request: GraphRequest) -> ValkeyFuture<'a, GraphResult>;
+    fn graph_client(&self) -> GraphClient;
 
     /// Sends an explain to glide-core's `Client::send_graph_explain`.
     fn glide_graph_explain<'a>(&'a self, request: GraphRequest) -> ValkeyFuture<'a, Plan>;
@@ -162,9 +162,36 @@ pub trait GraphDispatch {
     fn glide_graph_profile<'a>(&'a self, request: GraphRequest) -> ValkeyFuture<'a, Profile>;
 }
 
+/// The one entry point of typed graph calls: a clone of the client's
+/// glide-core `Client` (a cheap `Arc` clone). Each call is a `pub(crate)`
+/// method that sends a checked request through glide-core, which builds the
+/// `GRAPH.*` command and decodes the reply, and converts the result into this
+/// crate's types; no `Cmd` is built. Calls added later are methods in their
+/// own module under this one. The field is private, so nothing outside this
+/// crate can send through it.
+#[doc(hidden)]
+pub struct GraphClient(glide_core::client::Client);
+
+impl GraphClient {
+    pub(crate) fn new(client: glide_core::client::Client) -> Self {
+        GraphClient(client)
+    }
+
+    /// Runs a query (`GRAPH.QUERY` or `GRAPH.RO_QUERY`) and converts its
+    /// decoded reply.
+    pub(crate) async fn query(mut self, request: GraphRequest) -> ValkeyResult<GraphResult> {
+        let reply = self
+            .0
+            .send_graph_command(&request.into_query(), None)
+            .await
+            .map_err(GlideError::from_redis_error)?;
+        GraphResult::from_core(reply)
+    }
+}
+
 /// A typed graph request: glide-core's `GraphQuery`, already checked (no NUL
 /// byte in the graph name or the query). Only [`GraphCommands`] builds one,
-/// so nothing else reaches `send_graph_command` through [`GraphDispatch`].
+/// so nothing else reaches `send_graph_command` through [`GraphClient`].
 #[doc(hidden)]
 pub struct GraphRequest {
     query: GraphQuery,
@@ -318,13 +345,8 @@ pub trait GraphCommands: GraphDispatch + Sync {
         query: &str,
         options: GraphQueryOptions,
     ) -> ValkeyResult<GraphResult> {
-        self.glide_graph_command(GraphRequest::new(
-            GraphQueryKind::Query,
-            graph,
-            query,
-            options,
-        )?)
-        .await
+        let request = GraphRequest::new(GraphQueryKind::Query, graph, query, options)?;
+        self.graph_client().query(request).await
     }
 
     /// Runs a read-only Cypher query on `graph` (`GRAPH.RO_QUERY`). It follows
@@ -336,13 +358,8 @@ pub trait GraphCommands: GraphDispatch + Sync {
         query: &str,
         options: GraphQueryOptions,
     ) -> ValkeyResult<GraphResult> {
-        self.glide_graph_command(GraphRequest::new(
-            GraphQueryKind::RoQuery,
-            graph,
-            query,
-            options,
-        )?)
-        .await
+        let request = GraphRequest::new(GraphQueryKind::RoQuery, graph, query, options)?;
+        self.graph_client().query(request).await
     }
 
     /// Returns the plan FalkorDB would run for `query` on `graph`
@@ -403,12 +420,13 @@ pub trait GraphCommands: GraphDispatch + Sync {
 impl<T: GraphDispatch + Sync + ?Sized> GraphCommands for T {}
 
 /// Blocking counterpart of [`GraphDispatch`], implemented by
-/// [`crate::sync::SyncGlideClient`] and [`crate::sync::SyncGlideClusterClient`].
+/// [`crate::sync::SyncGlideClient`] and [`crate::sync::SyncGlideClusterClient`]:
+/// their [`GraphClient`] calls run on the sync runtime.
 #[cfg(feature = "sync")]
 #[doc(hidden)]
 #[sealed::sealed(pub(crate))]
 pub trait GraphDispatchSync {
-    fn glide_graph_command(&self, request: GraphRequest) -> ValkeyResult<GraphResult>;
+    fn graph_client(&self) -> GraphClient;
 
     fn glide_graph_explain(&self, request: GraphRequest) -> ValkeyResult<Plan>;
 
@@ -427,12 +445,8 @@ pub trait GraphCommandsSync: GraphDispatchSync {
         query: &str,
         options: GraphQueryOptions,
     ) -> ValkeyResult<GraphResult> {
-        self.glide_graph_command(GraphRequest::new(
-            GraphQueryKind::Query,
-            graph,
-            query,
-            options,
-        )?)
+        let request = GraphRequest::new(GraphQueryKind::Query, graph, query, options)?;
+        crate::sync::block_on(self.graph_client().query(request))
     }
 
     /// Blocking [`GraphCommands::graph_ro_query`].
@@ -442,12 +456,8 @@ pub trait GraphCommandsSync: GraphDispatchSync {
         query: &str,
         options: GraphQueryOptions,
     ) -> ValkeyResult<GraphResult> {
-        self.glide_graph_command(GraphRequest::new(
-            GraphQueryKind::RoQuery,
-            graph,
-            query,
-            options,
-        )?)
+        let request = GraphRequest::new(GraphQueryKind::RoQuery, graph, query, options)?;
+        crate::sync::block_on(self.graph_client().query(request))
     }
 
     /// Blocking [`GraphCommands::graph_explain`].
