@@ -26,6 +26,12 @@
 //! returns; the `schema` module keeps those names per client and explains
 //! why a stale entry can't give a wrong name.
 //!
+//! Deleting and copying a graph are typed calls too (the `lifecycle` module):
+//! `Client::send_graph_delete` and `send_graph_copy` in Rust, `GraphDelete`
+//! and `GraphCopy` from the bindings. They are sent as given, after their
+//! graph names are checked, and a delete drops the graph's cached names in
+//! the selected database once the server replies `OK`.
+//!
 //! # Limits
 //!
 //! - Typed calls can't be batched or sent on a scoped connection yet; raw
@@ -50,6 +56,7 @@
 mod call;
 mod decode;
 mod error;
+mod lifecycle;
 mod params;
 mod schema;
 mod value;
@@ -63,6 +70,7 @@ use redis::{Cmd, RedisResult, Value, cmd};
 pub(crate) use call::TypedGraphCall;
 pub(crate) use decode::decode_reply;
 pub(crate) use error::{GraphError, GraphResult, UnsupportedPlace};
+pub(crate) use lifecycle::LifecycleCall;
 pub(crate) use params::hide_parameter_values;
 pub(crate) use schema::SchemaCache;
 
@@ -456,10 +464,21 @@ mod tests {
         // `from_command_name` knows, so graph names must stay out of it.
         use crate::compression::CommandCompressionBehavior;
         use crate::request_type::RequestType;
-        for name in ["GRAPH.QUERY", "GRAPH.RO_QUERY", "graph.query"] {
+        for name in [
+            "GRAPH.QUERY",
+            "GRAPH.RO_QUERY",
+            "graph.query",
+            "GRAPH.DELETE",
+            "GRAPH.COPY",
+        ] {
             assert!(RequestType::from_command_name(name).is_none(), "{name}");
         }
-        for request in [RequestType::GraphQuery, RequestType::GraphRoQuery] {
+        for request in [
+            RequestType::GraphQuery,
+            RequestType::GraphRoQuery,
+            RequestType::GraphDelete,
+            RequestType::GraphCopy,
+        ] {
             assert!(matches!(
                 request.compression_behavior(),
                 CommandCompressionBehavior::NoCompression
@@ -477,6 +496,8 @@ mod tests {
         for (number, request) in [
             (2201, RequestType::GraphQuery),
             (2202, RequestType::GraphRoQuery),
+            (2216, RequestType::GraphDelete),
+            (2217, RequestType::GraphCopy),
         ] {
             assert_eq!(request as u32, number);
             let from_protobuf = RequestType::from(

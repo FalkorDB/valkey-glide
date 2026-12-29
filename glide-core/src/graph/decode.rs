@@ -614,7 +614,7 @@ fn unsupported_tag_name(tag: i64) -> Option<&'static str> {
 
 /// The value's RESP kind, for error messages; never its content, which can
 /// hold user data.
-fn kind(value: &Value) -> &'static str {
+pub(crate) fn kind(value: &Value) -> &'static str {
     match value {
         Value::Nil => "nil",
         Value::Int(_) => "integer",

@@ -9,7 +9,7 @@
 
 use redis::Cmd;
 
-use super::{GraphQueryKind, GraphResult, argument_error};
+use super::{GraphQueryKind, GraphResult, LifecycleCall, argument_error};
 
 /// A marked command, by the call it makes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,6 +17,10 @@ pub(crate) enum TypedGraphCall {
     /// `GRAPH.QUERY` or `GRAPH.RO_QUERY`: checked and completed by `prepare`,
     /// its reply decoded into rows.
     Query(GraphQueryKind),
+    /// `GRAPH.DELETE` or `GRAPH.COPY`: its graph names checked by
+    /// `LifecycleCall::check`, sent as given, a delete's cached names dropped
+    /// on `OK`.
+    Lifecycle(LifecycleCall),
 }
 
 impl TypedGraphCall {
@@ -35,6 +39,9 @@ impl TypedGraphCall {
         if let Some(kind) = GraphQueryKind::from_command_name(name) {
             return Ok(TypedGraphCall::Query(kind));
         }
+        if let Some(call) = LifecycleCall::of(cmd) {
+            return Ok(TypedGraphCall::Lifecycle(call));
+        }
         Err(argument_error("not a typed graph command"))
     }
 
@@ -43,6 +50,9 @@ impl TypedGraphCall {
     pub(crate) fn shows_graph_name(self) -> bool {
         match self {
             TypedGraphCall::Query(_) => true,
+            // Each acts on one named graph, as `SET` on its key; a copy's
+            // destination stays hidden behind its `?`.
+            TypedGraphCall::Lifecycle(_) => true,
         }
     }
 }
@@ -62,6 +72,15 @@ mod tests {
                 TypedGraphCall::of(&marked).unwrap(),
                 TypedGraphCall::Query(kind)
             );
+        }
+    }
+
+    #[test]
+    fn a_marked_delete_or_copy_is_a_lifecycle_call_that_shows_its_graph() {
+        for call in [LifecycleCall::Delete, LifecycleCall::Copy] {
+            let typed = TypedGraphCall::of(&call.typed_command()).unwrap();
+            assert_eq!(typed, TypedGraphCall::Lifecycle(call));
+            assert!(typed.shows_graph_name(), "{call:?}");
         }
     }
 
