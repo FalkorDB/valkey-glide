@@ -362,17 +362,20 @@ fn decode_tagged(
 
 /// A point: `[latitude, longitude]`, each a string with 15 significant digits
 /// of the `f32` the server stores, under both protocols (a RESP3 double is
-/// accepted too). Each is narrowed to `f32` and widened back, which gives the
-/// stored value exactly, as for a vector's elements, and must lie in the
-/// server's bounds.
+/// accepted too). Each must lie in the server's bounds as sent, then is
+/// narrowed to `f32` and widened back, which gives the stored value exactly,
+/// as for a vector's elements. The bounds are checked first: `90.000001`
+/// narrows to `90.0`. A value in bounds stays in bounds, as they are `f32`
+/// values themselves.
 fn decode_point(payload: Value, here: Here) -> GraphResult<GraphPoint> {
     let [latitude, longitude] = fixed(payload, "[latitude, longitude]", here)?;
+    let latitude = double(latitude, |m| here(format!("the latitude: {m}")))?;
+    let longitude = double(longitude, |m| here(format!("the longitude: {m}")))?;
+    let out_of_bounds =
+        || here("a point needs a latitude in -90 to 90 and a longitude in -180 to 180".to_string());
+    GraphPoint::new(latitude, longitude).ok_or_else(out_of_bounds)?;
     let stored = |value: f64| f64::from(value as f32);
-    let latitude = stored(double(latitude, |m| here(format!("the latitude: {m}")))?);
-    let longitude = stored(double(longitude, |m| here(format!("the longitude: {m}")))?);
-    GraphPoint::new(latitude, longitude).ok_or_else(|| {
-        here("a point needs a latitude in -90 to 90 and a longitude in -180 to 180".to_string())
-    })
+    GraphPoint::new(stored(latitude), stored(longitude)).ok_or_else(out_of_bounds)
 }
 
 /// A vector: its elements are strings under RESP2 and doubles under RESP3,
@@ -1986,6 +1989,11 @@ mod tests {
     #[case::latitude_south("-90.0001", "0")]
     #[case::longitude_east("0", "180.0001")]
     #[case::longitude_west("0", "-180.0001")]
+    // Just past the bounds: each narrows to the bound itself as an `f32`.
+    #[case::latitude_north_by_a_millionth("90.000001", "0")]
+    #[case::latitude_south_by_a_millionth("-90.000001", "0")]
+    #[case::longitude_east_by_a_millionth("0", "180.000001")]
+    #[case::longitude_west_by_a_millionth("0", "-180.000001")]
     #[case::nan("nan", "0")]
     #[case::infinite("0", "-inf")]
     fn a_point_past_the_bounds_is_refused(#[case] latitude: &str, #[case] longitude: &str) {
