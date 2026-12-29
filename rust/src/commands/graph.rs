@@ -167,7 +167,6 @@
 //! # Ok(()) }
 //! ```
 
-use crate::ValkeyFuture;
 use crate::ValkeyResult;
 use crate::error::GlideError;
 use crate::routes::Route;
@@ -192,26 +191,45 @@ pub use entities::{Edge, EdgeId, Node, NodeId, Path, Properties};
 pub use params::check_param_name;
 pub use params::{GraphParam, GraphParams};
 
-/// Sends a typed graph request to glide-core's `Client::send_graph_command`
-/// and converts the decoded reply into this crate's types; no `Cmd` is built.
-/// Implemented by [`crate::GlideClient`] and [`crate::GlideClusterClient`].
+/// Hands out the client's [`GraphClient`], through which every typed graph
+/// call is sent. Implemented by [`crate::GlideClient`] and
+/// [`crate::GlideClusterClient`].
 #[doc(hidden)]
 #[sealed::sealed(pub(crate))]
 pub trait GraphDispatch {
-    fn glide_graph_command<'a>(&'a self, request: GraphRequest) -> ValkeyFuture<'a, GraphResult>;
+    fn graph_client(&self) -> GraphClient;
+}
 
-    /// Sends a server-wide request to glide-core's
-    /// `Client::send_graph_admin_command`, with the route given.
-    fn glide_graph_admin<'a>(
-        &'a self,
-        request: GraphAdminRequest,
-        route: Option<Route>,
-    ) -> ValkeyFuture<'a, ValkeyValue>;
+/// The one entry point of typed graph calls: a clone of the client's
+/// glide-core `Client` (a cheap `Arc` clone). Each call is a `pub(crate)`
+/// method that sends a checked request through glide-core, which builds the
+/// `GRAPH.*` command and decodes the reply, and converts the result into this
+/// crate's types; no `Cmd` is built. Calls added later are methods in their
+/// own module under this one. The field is private, so nothing outside this
+/// crate can send through it.
+#[doc(hidden)]
+pub struct GraphClient(glide_core::client::Client);
+
+impl GraphClient {
+    pub(crate) fn new(client: glide_core::client::Client) -> Self {
+        GraphClient(client)
+    }
+
+    /// Runs a query (`GRAPH.QUERY` or `GRAPH.RO_QUERY`) and converts its
+    /// decoded reply.
+    pub(crate) async fn query(mut self, request: GraphRequest) -> ValkeyResult<GraphResult> {
+        let reply = self
+            .0
+            .send_graph_command(&request.into_query(), None)
+            .await
+            .map_err(GlideError::from_redis_error)?;
+        GraphResult::from_core(reply)
+    }
 }
 
 /// A typed graph request: glide-core's `GraphQuery`, already checked (no NUL
 /// byte in the graph name or the query). Only [`GraphCommands`] builds one,
-/// so nothing else reaches `send_graph_command` through [`GraphDispatch`].
+/// so nothing else reaches `send_graph_command` through [`GraphClient`].
 #[doc(hidden)]
 pub struct GraphRequest {
     query: GraphQuery,
@@ -318,13 +336,8 @@ pub trait GraphCommands: GraphDispatch + Sync {
         query: &str,
         options: GraphQueryOptions,
     ) -> ValkeyResult<GraphResult> {
-        self.glide_graph_command(GraphRequest::new(
-            GraphQueryKind::Query,
-            graph,
-            query,
-            options,
-        )?)
-        .await
+        let request = GraphRequest::new(GraphQueryKind::Query, graph, query, options)?;
+        self.graph_client().query(request).await
     }
 
     /// Runs a read-only Cypher query on `graph` (`GRAPH.RO_QUERY`). It follows
@@ -336,13 +349,8 @@ pub trait GraphCommands: GraphDispatch + Sync {
         query: &str,
         options: GraphQueryOptions,
     ) -> ValkeyResult<GraphResult> {
-        self.glide_graph_command(GraphRequest::new(
-            GraphQueryKind::RoQuery,
-            graph,
-            query,
-            options,
-        )?)
-        .await
+        let request = GraphRequest::new(GraphQueryKind::RoQuery, graph, query, options)?;
+        self.graph_client().query(request).await
     }
 
     /// Lists the graphs (`GRAPH.LIST`). A cluster client asks every primary
@@ -351,7 +359,8 @@ pub trait GraphCommands: GraphDispatch + Sync {
     /// those.
     async fn graph_list(&self) -> ValkeyResult<Vec<String>> {
         let reply = self
-            .glide_graph_admin(GraphAdminRequest::list(), None)
+            .graph_client()
+            .admin(GraphAdminRequest::list(), None)
             .await?;
         Vec::<String>::from_owned_valkey_value(reply)
     }
@@ -359,7 +368,8 @@ pub trait GraphCommands: GraphDispatch + Sync {
     /// [`GraphCommands::graph_list`], with the names as bytes.
     async fn graph_list_binary(&self) -> ValkeyResult<Vec<Bytes>> {
         let reply = self
-            .glide_graph_admin(GraphAdminRequest::list(), None)
+            .graph_client()
+            .admin(GraphAdminRequest::list(), None)
             .await?;
         Vec::<Bytes>::from_owned_valkey_value(reply)
     }
@@ -371,7 +381,8 @@ pub trait GraphCommands: GraphDispatch + Sync {
     /// [`GraphCommands::graph_config_get_all`].
     async fn graph_config_get<T: FromValkeyValue>(&self, name: &str) -> ValkeyResult<T> {
         let reply = self
-            .glide_graph_admin(GraphAdminRequest::config_get(name), None)
+            .graph_client()
+            .admin(GraphAdminRequest::config_get(name), None)
             .await?;
         admin::config_value(reply)
     }
@@ -386,7 +397,8 @@ pub trait GraphCommands: GraphDispatch + Sync {
         route: Route,
     ) -> ValkeyResult<ClusterValue<T>> {
         let reply = self
-            .glide_graph_admin(GraphAdminRequest::config_get(name), Some(route))
+            .graph_client()
+            .admin(GraphAdminRequest::config_get(name), Some(route))
             .await?;
         admin::routed_config_value(reply, admin::config_value)
     }
@@ -396,7 +408,8 @@ pub trait GraphCommands: GraphDispatch + Sync {
     /// [`ValkeyValue::BulkString`].
     async fn graph_config_get_all(&self) -> ValkeyResult<HashMap<String, ValkeyValue>> {
         let reply = self
-            .glide_graph_admin(GraphAdminRequest::config_get("*"), None)
+            .graph_client()
+            .admin(GraphAdminRequest::config_get("*"), None)
             .await?;
         admin::config_map(reply)
     }
@@ -410,7 +423,8 @@ pub trait GraphCommands: GraphDispatch + Sync {
         route: Route,
     ) -> ValkeyResult<ClusterValue<HashMap<String, ValkeyValue>>> {
         let reply = self
-            .glide_graph_admin(GraphAdminRequest::config_get("*"), Some(route))
+            .graph_client()
+            .admin(GraphAdminRequest::config_get("*"), Some(route))
             .await?;
         admin::routed_config_value(reply, admin::config_map)
     }
@@ -428,7 +442,7 @@ pub trait GraphCommands: GraphDispatch + Sync {
         value: V,
     ) -> ValkeyResult<()> {
         let request = GraphAdminRequest::config_set(name, value);
-        let reply = self.glide_graph_admin(request, None).await?;
+        let reply = self.graph_client().admin(request, None).await?;
         <()>::from_owned_valkey_value(reply)
     }
 
@@ -442,7 +456,7 @@ pub trait GraphCommands: GraphDispatch + Sync {
         route: Route,
     ) -> ValkeyResult<()> {
         let request = GraphAdminRequest::config_set(name, value);
-        let reply = self.glide_graph_admin(request, Some(route)).await?;
+        let reply = self.graph_client().admin(request, Some(route)).await?;
         <()>::from_owned_valkey_value(reply)
     }
 
@@ -506,18 +520,13 @@ pub trait GraphCommands: GraphDispatch + Sync {
 impl<T: GraphDispatch + Sync + ?Sized> GraphCommands for T {}
 
 /// Blocking counterpart of [`GraphDispatch`], implemented by
-/// [`crate::sync::SyncGlideClient`] and [`crate::sync::SyncGlideClusterClient`].
+/// [`crate::sync::SyncGlideClient`] and [`crate::sync::SyncGlideClusterClient`]:
+/// their [`GraphClient`] calls run on the sync runtime.
 #[cfg(feature = "sync")]
 #[doc(hidden)]
 #[sealed::sealed(pub(crate))]
 pub trait GraphDispatchSync {
-    fn glide_graph_command(&self, request: GraphRequest) -> ValkeyResult<GraphResult>;
-
-    fn glide_graph_admin(
-        &self,
-        request: GraphAdminRequest,
-        route: Option<Route>,
-    ) -> ValkeyResult<ValkeyValue>;
+    fn graph_client(&self) -> GraphClient;
 }
 
 /// FalkorDB graph commands on the blocking clients: [`GraphCommands`]
@@ -532,12 +541,8 @@ pub trait GraphCommandsSync: GraphDispatchSync {
         query: &str,
         options: GraphQueryOptions,
     ) -> ValkeyResult<GraphResult> {
-        self.glide_graph_command(GraphRequest::new(
-            GraphQueryKind::Query,
-            graph,
-            query,
-            options,
-        )?)
+        let request = GraphRequest::new(GraphQueryKind::Query, graph, query, options)?;
+        crate::sync::block_on(self.graph_client().query(request))
     }
 
     /// Blocking [`GraphCommands::graph_ro_query`].
@@ -547,29 +552,30 @@ pub trait GraphCommandsSync: GraphDispatchSync {
         query: &str,
         options: GraphQueryOptions,
     ) -> ValkeyResult<GraphResult> {
-        self.glide_graph_command(GraphRequest::new(
-            GraphQueryKind::RoQuery,
-            graph,
-            query,
-            options,
-        )?)
+        let request = GraphRequest::new(GraphQueryKind::RoQuery, graph, query, options)?;
+        crate::sync::block_on(self.graph_client().query(request))
     }
 
     /// Blocking [`GraphCommands::graph_list`].
     fn graph_list(&self) -> ValkeyResult<Vec<String>> {
-        let reply = self.glide_graph_admin(GraphAdminRequest::list(), None)?;
+        let reply =
+            crate::sync::block_on(self.graph_client().admin(GraphAdminRequest::list(), None))?;
         Vec::<String>::from_owned_valkey_value(reply)
     }
 
     /// Blocking [`GraphCommands::graph_list_binary`].
     fn graph_list_binary(&self) -> ValkeyResult<Vec<Bytes>> {
-        let reply = self.glide_graph_admin(GraphAdminRequest::list(), None)?;
+        let reply =
+            crate::sync::block_on(self.graph_client().admin(GraphAdminRequest::list(), None))?;
         Vec::<Bytes>::from_owned_valkey_value(reply)
     }
 
     /// Blocking [`GraphCommands::graph_config_get`].
     fn graph_config_get<T: FromValkeyValue>(&self, name: &str) -> ValkeyResult<T> {
-        let reply = self.glide_graph_admin(GraphAdminRequest::config_get(name), None)?;
+        let reply = crate::sync::block_on(
+            self.graph_client()
+                .admin(GraphAdminRequest::config_get(name), None),
+        )?;
         admin::config_value(reply)
     }
 
@@ -579,13 +585,19 @@ pub trait GraphCommandsSync: GraphDispatchSync {
         name: &str,
         route: Route,
     ) -> ValkeyResult<ClusterValue<T>> {
-        let reply = self.glide_graph_admin(GraphAdminRequest::config_get(name), Some(route))?;
+        let reply = crate::sync::block_on(
+            self.graph_client()
+                .admin(GraphAdminRequest::config_get(name), Some(route)),
+        )?;
         admin::routed_config_value(reply, admin::config_value)
     }
 
     /// Blocking [`GraphCommands::graph_config_get_all`].
     fn graph_config_get_all(&self) -> ValkeyResult<HashMap<String, ValkeyValue>> {
-        let reply = self.glide_graph_admin(GraphAdminRequest::config_get("*"), None)?;
+        let reply = crate::sync::block_on(
+            self.graph_client()
+                .admin(GraphAdminRequest::config_get("*"), None),
+        )?;
         admin::config_map(reply)
     }
 
@@ -594,14 +606,19 @@ pub trait GraphCommandsSync: GraphDispatchSync {
         &self,
         route: Route,
     ) -> ValkeyResult<ClusterValue<HashMap<String, ValkeyValue>>> {
-        let reply = self.glide_graph_admin(GraphAdminRequest::config_get("*"), Some(route))?;
+        let reply = crate::sync::block_on(
+            self.graph_client()
+                .admin(GraphAdminRequest::config_get("*"), Some(route)),
+        )?;
         admin::routed_config_value(reply, admin::config_map)
     }
 
     /// Blocking [`GraphCommands::graph_config_set`].
     fn graph_config_set<V: GraphConfigValue>(&self, name: &str, value: V) -> ValkeyResult<()> {
         let request = GraphAdminRequest::config_set(name, value);
-        <()>::from_owned_valkey_value(self.glide_graph_admin(request, None)?)
+        <()>::from_owned_valkey_value(crate::sync::block_on(
+            self.graph_client().admin(request, None),
+        )?)
     }
 
     /// Blocking [`GraphCommands::graph_config_set_with_route`].
@@ -612,7 +629,9 @@ pub trait GraphCommandsSync: GraphDispatchSync {
         route: Route,
     ) -> ValkeyResult<()> {
         let request = GraphAdminRequest::config_set(name, value);
-        <()>::from_owned_valkey_value(self.glide_graph_admin(request, Some(route))?)
+        <()>::from_owned_valkey_value(crate::sync::block_on(
+            self.graph_client().admin(request, Some(route)),
+        )?)
     }
 
     /// Blocking [`GraphCommands::graph_udf_load`].
@@ -783,21 +802,24 @@ fn convert_rows_with<T>(
         .map(|(row, r)| {
             row.into_iter()
                 .zip(1..)
-                .map(|(value, c)| convert(value).map_err(|d| undecodable(r, c, d)))
+                .map(|(value, c)| {
+                    convert(value).map_err(|d| undecodable(format!("row {r}, column {c}: {d}")))
+                })
                 .collect()
         })
         .collect()
 }
 
-/// The error for a cell that doesn't convert, worded as core's error for a
-/// reply it can't decode: the query ran on the server, so a write was
-/// applied. It names the row and the column by position, from 1, never the
-/// value or the column name, which can hold user data.
-fn undecodable(row: usize, column: usize, detail: &str) -> GlideError {
+/// The error for a reply this client can't convert, worded as core's error
+/// for a reply it can't decode: the command ran on the server, so a write
+/// was applied. The caller's `detail` says where, by position (a cell's row
+/// and column, from 1), never the value or a column name, which can hold
+/// user data.
+fn undecodable(detail: String) -> GlideError {
     GlideError::from_redis_error(redis::RedisError::from((
         redis::ErrorKind::TypeError,
-        "The graph query ran on the server, but its reply could not be decoded",
-        format!("row {row}, column {column}: {detail}"),
+        "The graph command ran on the server, but its reply could not be decoded",
+        detail,
     )))
 }
 
@@ -1470,7 +1492,7 @@ mod tests {
         assert_eq!(
             text,
             &format!(
-                "The graph query ran on the server, but its reply could not be decoded - \
+                "The graph command ran on the server, but its reply could not be decoded - \
                  TypeError: row 2, column 2: {NO_CLIENT_TYPE}"
             )
         );
@@ -1503,10 +1525,11 @@ mod tests {
         let GlideError::Request(core) = GlideError::from_redis_error(core) else {
             panic!("core's decode error is a request error");
         };
-        let GlideError::Request(ours) = undecodable(1, 1, NO_CLIENT_TYPE) else {
+        let GlideError::Request(ours) = undecodable(format!("row 1, column 1: {NO_CLIENT_TYPE}"))
+        else {
             panic!("a request error");
         };
-        let prefix = "The graph query ran on the server, but its reply could not be decoded - \
+        let prefix = "The graph command ran on the server, but its reply could not be decoded - \
                       TypeError: row 1, column 1: ";
         assert!(core.starts_with(prefix), "{core}");
         assert_eq!(ours, format!("{prefix}{NO_CLIENT_TYPE}"));

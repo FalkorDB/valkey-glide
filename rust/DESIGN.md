@@ -34,14 +34,20 @@ what every other wrapper does.
 additionally accepts a `Route` on command variants (via dedicated
 `*_with_route` helpers and `custom_command` routing).
 
-Typed graph queries take a second path, the sealed, doc-hidden `GraphDispatch`
-trait: glide-core builds the `GRAPH.*` command from a `GraphQuery` and decodes
-the compact reply itself (`Client::send_graph_command`), so they don't go
-through `CommandExecutor`. The blocking clients reach it through the sealed
-`GraphDispatchSync`, which runs `GraphDispatch` on the sync runtime, as
-`ScriptInvokeSync` does. Neither path's types reach the public API: no
-`glide_*` or `redis` type appears in a public signature, and the `public-api`
-job in `rust.yml` fails the build when one does.
+Typed graph calls take a second path: glide-core builds the `GRAPH.*` command
+and decodes the compact reply itself (`Client::send_graph_command`), so they
+don't go through `CommandExecutor`. The sealed, doc-hidden `GraphDispatch`
+trait hands out a doc-hidden `GraphClient` (the core client behind a private
+field), and each typed call is a `pub(crate)` async method on it, in the module
+of its command; adding a call doesn't touch the clients. The blocking clients
+implement the sealed `GraphDispatchSync` and run the same methods on the sync
+runtime. `GraphClient`'s methods stay `pub(crate)`: a `pub` one would be
+callable by users through `graph_client()`. Neither path's types reach the
+public API: the `public-api` job in `rust.yml` lists every public item with
+`cargo public-api --simplified`, doc-hidden ones included
+(`--document-hidden-items`), and fails the build when the listing has no
+`GraphCommands` trait (an empty listing proves nothing) or names a `glide_*`
+crate or `redis` path (`(\bglide_[a-z_]+|\bredis)::`).
 
 ## Command surface
 

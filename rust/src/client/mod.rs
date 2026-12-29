@@ -573,38 +573,8 @@ macro_rules! impl_graph_dispatch {
     ($ty:ty) => {
         #[::sealed::sealed]
         impl crate::commands::graph::GraphDispatch for $ty {
-            fn glide_graph_command<'a>(
-                &'a self,
-                request: crate::commands::graph::GraphRequest,
-            ) -> ValkeyFuture<'a, crate::commands::graph::GraphResult> {
-                let mut client = self.inner.clone();
-                let query = request.into_query();
-                Box::pin(async move {
-                    let reply = client
-                        .send_graph_command(&query, None)
-                        .await
-                        .map_err(GlideError::from_redis_error)?;
-                    crate::commands::graph::GraphResult::from_core(reply)
-                })
-            }
-
-            fn glide_graph_admin<'a>(
-                &'a self,
-                request: crate::commands::graph::GraphAdminRequest,
-                route: Option<crate::routes::Route>,
-            ) -> ValkeyFuture<'a, ValkeyValue> {
-                let mut client = self.inner.clone();
-                let command = request.into_command();
-                // glide-core merges a multi-node route's replies as the command's policy
-                // would, after checking each node's for QUEUED.
-                let routing = route.map(|r| r.to_routing_info(None));
-                Box::pin(async move {
-                    let value = client
-                        .send_graph_admin_command(&command, routing)
-                        .await
-                        .map_err(GlideError::from_redis_error)?;
-                    ValkeyValue::from_redis(value)
-                })
+            fn graph_client(&self) -> crate::commands::graph::GraphClient {
+                crate::commands::graph::GraphClient::new(self.inner.clone())
             }
         }
     };

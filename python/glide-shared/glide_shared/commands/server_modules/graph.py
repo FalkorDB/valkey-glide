@@ -58,28 +58,21 @@ _LIBRARY_NAME, _FUNCTIONS, _LIBRARY_CODE = (
 
 @dataclass(frozen=True)
 class _GraphRequest:
-    """Internal: a typed graph request (`GRAPH.QUERY`, `GRAPH.RO_QUERY`,
-    `GRAPH.LIST`, `GRAPH.CONFIG GET` or `SET`, `GRAPH.UDF LOAD`, `LIST`,
-    `DELETE` or `FLUSH`) and nothing else, so a client's
-    `_graph_command` sends only a graph request. Not part of the public API,
-    and free to change. Its repr shows no argument: queries, parameters,
-    library names and scripts can be private."""
+    """Internal: a typed graph request, one whose request type is a `Graph*`
+    one and nothing else, so a client's `_graph_command` sends only a graph
+    request. Each command adds a classmethod that builds its request. Not part
+    of the public API, and free to change. Its repr shows no argument:
+    queries, parameters, library names and scripts can be private."""
 
     request_type: int
     args: List[TEncodable] = field(repr=False)
 
     def __post_init__(self) -> None:
-        if self.request_type not in (
-            RequestType.GraphQuery,
-            RequestType.GraphRoQuery,
-            RequestType.GraphList,
-            RequestType.GraphConfigGet,
-            RequestType.GraphConfigSet,
-            RequestType.GraphUdfLoad,
-            RequestType.GraphUdfList,
-            RequestType.GraphUdfDelete,
-            RequestType.GraphUdfFlush,
-        ):
+        try:
+            name = RequestType.Name(self.request_type)
+        except (TypeError, ValueError):
+            name = ""
+        if not name.startswith("Graph"):
             raise ValueError("not a graph request type")
 
     @classmethod
