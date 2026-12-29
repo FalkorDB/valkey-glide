@@ -24,7 +24,7 @@ mod utilities;
 use glide_core::graph::{
     Constraint, ConstraintStatus, Entity, GRAPH_REPLY_FORMAT_VERSION, GraphEdge, GraphMap,
     GraphNode, GraphParam, GraphParams, GraphQuery, GraphQueryKind, GraphReply, GraphValue, Index,
-    Label, PropKey, RelType, decode_query_reply,
+    Label, PropKey, RelType, decode_query_reply, list_constraints, list_constraints_query,
 };
 use redis::Value;
 use serde_json::{Value as Json, json};
@@ -47,6 +47,12 @@ const ALL_FIXTURES: [&str; 2] = [FIXTURES, ENTITY_FIXTURES];
 const LISTING_INDEX_FIXTURES: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/graph_fixtures/listing_indexes.json"
+);
+
+/// Constraint listings, as `LISTING_INDEX_FIXTURES` for indexes.
+const LISTING_CONSTRAINT_FIXTURES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/graph_fixtures/listing_constraints.json"
 );
 
 fn load_fixtures() -> Json {
@@ -426,6 +432,73 @@ fn listing_index_fixtures_split_into_their_expected_indexes() {
             glide_core::graph::list_indices(reply).unwrap_or_else(|e| panic!("{name}: {e}"));
         let listed: Vec<Json> = listed.iter().map(listed_index_json).collect();
         assert_eq!(Json::Array(listed), case["expected"], "{name}: indexes");
+        assert_eq!(
+            case["listing"]["array"][0],
+            json!({ "int": GRAPH_REPLY_FORMAT_VERSION }),
+            "{name}: listing format version"
+        );
+    }
+}
+
+/// A listed constraint as plain JSON, as `listing_constraints.json` lists
+/// it: its listing-form fields, by name.
+fn listed_constraint_json(listed: &glide_core::graph::GraphConstraint) -> Json {
+    let (kind, entity, name, properties): (&str, &str, &str, Vec<&str>) = match &listed.constraint {
+        Constraint::Unique(covered) | Constraint::Mandatory(covered) => {
+            let kind = match listed.constraint {
+                Constraint::Unique(_) => "UNIQUE",
+                _ => "MANDATORY",
+            };
+            let (entity, name) = match covered.on() {
+                Entity::Node(label) => ("NODE", label.as_str()),
+                Entity::Edge(rel_type) => ("EDGE", rel_type.as_str()),
+            };
+            let properties = covered.properties().iter().map(PropKey::as_str).collect();
+            (kind, entity, name, properties)
+        }
+        Constraint::Unsupported(other) => {
+            let entity = match other.entity_type() {
+                "RELATIONSHIP" => "EDGE",
+                entity_type => entity_type,
+            };
+            let properties = other.properties().iter().map(String::as_str).collect();
+            (other.kind(), entity, other.name(), properties)
+        }
+        other => panic!("no expected form for {other:?}"),
+    };
+    let status = match &listed.status {
+        ConstraintStatus::Pending => "PENDING",
+        ConstraintStatus::UnderConstruction => "UNDER_CONSTRUCTION",
+        ConstraintStatus::Operational => "OPERATIONAL",
+        ConstraintStatus::Failed => "FAILED",
+        ConstraintStatus::Unknown(_) => "UNKNOWN",
+        other => panic!("no expected form for {other:?}"),
+    };
+    json!({
+        "kind": kind,
+        "entity": entity,
+        "name": name,
+        "properties": properties,
+        "status": status,
+    })
+}
+
+/// Each constraint listing fixture's raw reply splits into its expected
+/// constraints on the Rust path, as for indexes.
+#[test]
+fn listing_constraint_fixtures_split_into_their_expected_constraints() {
+    let fixtures = load(LISTING_CONSTRAINT_FIXTURES);
+    assert_eq!(
+        fixtures["format_version"],
+        json!(GRAPH_REPLY_FORMAT_VERSION)
+    );
+    for case in fixtures["cases"].as_array().expect("cases") {
+        let name = case["name"].as_str().expect("name");
+        let reply = decode_query_reply(value_from_json(&case["server_reply"]))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let listed = list_constraints(reply).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let listed: Vec<Json> = listed.iter().map(listed_constraint_json).collect();
+        assert_eq!(Json::Array(listed), case["expected"], "{name}: constraints");
         assert_eq!(
             case["listing"]["array"][0],
             json!({ "int": GRAPH_REPLY_FORMAT_VERSION }),
@@ -2262,6 +2335,97 @@ mod graph_query {
             .unwrap()
     }
 
+    /// As `test_listing_index_fixtures_match_the_server`, for constraints.
+    /// Each `setup` entry is a command with its arguments, `<graph>` standing
+    /// for the graph name. FalkorDB checks a new constraint against the data in the
+    /// background, so the test lists until none is under construction.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_listing_constraint_fixtures_match_the_server(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        let bless = std::env::var_os("GRAPH_FIXTURES_BLESS").is_some()
+            && servers == Servers::Standalone
+            && protocol == ProtocolVersion::RESP2;
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let mut fixtures = load(LISTING_CONSTRAINT_FIXTURES);
+            let setup = fixtures["setup"].as_array().unwrap().clone();
+            for case in fixtures["cases"].as_array_mut().unwrap() {
+                let name = case["name"].as_str().unwrap().to_string();
+                let graph = graph_name("constraint-listing");
+                for command in &setup {
+                    let args: Vec<&str> = command
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|a| match a.as_str().unwrap() {
+                            "<graph>" => graph.as_str(),
+                            arg => arg,
+                        })
+                        .collect();
+                    send(&mut client, raw(&args)).await.unwrap();
+                }
+                let mut listing = Value::Nil;
+                for _ in 0..50 {
+                    listing = send(
+                        &mut client,
+                        index_call(RequestType::GraphListConstraints, &[&graph]),
+                    )
+                    .await
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                    if !value_to_json(&listing)
+                        .to_string()
+                        .contains("UNDER_CONSTRUCTION")
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                let raw_reply = send(
+                    &mut client,
+                    raw(&[
+                        case["command"].as_str().unwrap(),
+                        &graph,
+                        case["query"].as_str().unwrap(),
+                        "--compact",
+                        "SCHEMA_HASH",
+                        "0",
+                    ]),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+                let raw_json = match protocol {
+                    ProtocolVersion::RESP3 => resp2_schema(value_to_json(&raw_reply)),
+                    _ => value_to_json(&raw_reply),
+                };
+                delete(&mut client, &graph).await;
+                if bless {
+                    case["server_reply"] = raw_json;
+                    case["listing"] = value_to_json(&listing);
+                    continue;
+                }
+                assert_eq!(
+                    without_statistics_before_schema(&raw_json),
+                    without_statistics_before_schema(&case["server_reply"]),
+                    "{name}: the server's reply changed; recapture the fixture"
+                );
+                assert_eq!(
+                    value_to_json(&listing),
+                    case["listing"],
+                    "{name}: listing form"
+                );
+            }
+            if bless {
+                std::fs::write(LISTING_CONSTRAINT_FIXTURES, fixtures_text(&fixtures))
+                    .expect("write the fixture");
+            }
+        });
+    }
+
     /// Builds each listing fixture's graph, then lists its indexes raw (with
     /// `--compact SCHEMA_HASH 0`, as the typed call sends them) and typed,
     /// once no index is still being built, and checks the server still sends
@@ -3161,6 +3325,259 @@ mod graph_query {
             assert_eq!(exists, Value::Int(0));
         });
     }
+
+    /// `graph`'s constraints listed on `path`: each one's drop tokens, then
+    /// its status word; sorted.
+    async fn listed_on(path: Path, client: &mut Client, graph: &str) -> Vec<Vec<String>> {
+        let text = |v: &Value| match v {
+            Value::BulkString(b) => String::from_utf8(b.to_vec()).unwrap(),
+            other => panic!("a string, got {other:?}"),
+        };
+        let mut listed: Vec<Vec<String>> = match path {
+            Path::Bindings => {
+                let call = index_call(RequestType::GraphListConstraints, &[graph]);
+                let Value::Array(parts) = send(client, call).await.unwrap() else {
+                    panic!("a listing");
+                };
+                assert_eq!(parts[0], Value::Int(GRAPH_REPLY_FORMAT_VERSION));
+                let Value::Array(entries) = &parts[1] else {
+                    panic!("entries, got {:?}", parts[1]);
+                };
+                entries
+                    .iter()
+                    .map(|entry| {
+                        let Value::Array(fields) = entry else {
+                            panic!("an entry, got {entry:?}");
+                        };
+                        let Value::Array(properties) = &fields[3] else {
+                            panic!("properties, got {:?}", fields[3]);
+                        };
+                        let mut tokens: Vec<String> = fields[..3].iter().map(text).collect();
+                        tokens.extend(properties.iter().map(text));
+                        tokens.push(text(&fields[4]));
+                        tokens
+                    })
+                    .collect()
+            }
+            Path::Rust => {
+                let query = list_constraints_query(graph).unwrap();
+                let reply = client.send_graph_command(&query, None).await.unwrap();
+                list_constraints(reply)
+                    .unwrap()
+                    .into_iter()
+                    .map(|listed| {
+                        let (kind, covered) = match &listed.constraint {
+                            Constraint::Unique(c) => ("UNIQUE", c),
+                            Constraint::Mandatory(c) => ("MANDATORY", c),
+                            other => panic!("{other:?}"),
+                        };
+                        let (entity, name) = match covered.on() {
+                            Entity::Node(label) => ("NODE", label.as_str()),
+                            Entity::Edge(rel_type) => ("EDGE", rel_type.as_str()),
+                        };
+                        let mut tokens = texts(&[kind, entity, name]);
+                        tokens.extend(covered.properties().iter().map(|p| p.as_str().into()));
+                        tokens.push(
+                            match listed.status {
+                                ConstraintStatus::Operational => "OPERATIONAL",
+                                ConstraintStatus::Failed => "FAILED",
+                                ConstraintStatus::UnderConstruction => "UNDER_CONSTRUCTION",
+                                ref other => panic!("{other:?}"),
+                            }
+                            .into(),
+                        );
+                        tokens
+                    })
+                    .collect()
+            }
+        };
+        listed.sort();
+        listed
+    }
+
+    /// The listing once FalkorDB has checked every constraint's data.
+    async fn settled_on(path: Path, client: &mut Client, graph: &str) -> Vec<Vec<String>> {
+        for _ in 0..100 {
+            let listing = listed_on(path, client, graph).await;
+            if listing
+                .iter()
+                .all(|c| c.last().unwrap() != "UNDER_CONSTRUCTION")
+            {
+                return listing;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("constraints still building on {graph}");
+    }
+
+    /// Created constraints are listed operational, with their drop tokens.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_constraints_are_listed_operational(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+        #[values(Path::Bindings, Path::Rust)] path: Path,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("constraint-list");
+            create_range(&mut client, &graph, "NODE", "Person", &["email"]).await;
+            let unique = ["UNIQUE", "NODE", "Person", "email"];
+            let mandatory = ["MANDATORY", "EDGE", "KNOWS", "since", "weight"];
+            for tokens in [&unique[..], &mandatory] {
+                create_on(Path::Bindings, &mut client, &graph, tokens).await;
+            }
+            assert_eq!(
+                settled_on(path, &mut client, &graph).await,
+                [
+                    texts(&[
+                        "MANDATORY",
+                        "EDGE",
+                        "KNOWS",
+                        "since",
+                        "weight",
+                        "OPERATIONAL"
+                    ]),
+                    texts(&["UNIQUE", "NODE", "Person", "email", "OPERATIONAL"]),
+                ]
+            );
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// Listed constraints drop as listed: their tokens through the bindings,
+    /// the listed values through the Rust path.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_listed_constraints_drop_as_listed(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+        #[values(Path::Bindings, Path::Rust)] path: Path,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("constraint-list-drop");
+            create_range(&mut client, &graph, "NODE", "Person", &["email"]).await;
+            for tokens in [
+                &["UNIQUE", "NODE", "Person", "email"][..],
+                &["MANDATORY", "EDGE", "KNOWS", "since"],
+            ] {
+                create_on(Path::Bindings, &mut client, &graph, tokens).await;
+            }
+            match path {
+                Path::Bindings => {
+                    for mut listed in settled_on(path, &mut client, &graph).await {
+                        listed.pop();
+                        let tokens: Vec<&str> = listed.iter().map(String::as_str).collect();
+                        drop_on(path, &mut client, &graph, &tokens).await;
+                    }
+                }
+                Path::Rust => {
+                    let query = list_constraints_query(graph.as_str()).unwrap();
+                    let reply = client.send_graph_command(&query, None).await.unwrap();
+                    for listed in list_constraints(reply).unwrap() {
+                        let dropped = client.send_graph_drop_constraint(
+                            graph.as_str(),
+                            &listed.constraint,
+                            None,
+                        );
+                        dropped.await.unwrap();
+                    }
+                }
+            }
+            assert_eq!(
+                constraints(&mut client, &graph).await,
+                Vec::<Vec<String>>::new()
+            );
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// A mandatory constraint that the existing data breaks lists as failed.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_a_constraint_the_data_breaks_lists_as_failed(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("constraint-failed");
+            let seeded = run(
+                &mut client,
+                RequestType::GraphQuery,
+                &graph,
+                "CREATE (:L {a: 1}), (:L)",
+            );
+            seeded.await.unwrap();
+            let tokens = ["MANDATORY", "NODE", "L", "a"];
+            create_on(Path::Bindings, &mut client, &graph, &tokens).await;
+            assert_eq!(
+                settled_on(Path::Bindings, &mut client, &graph).await,
+                [texts(&["MANDATORY", "NODE", "L", "a", "FAILED"])]
+            );
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// Listing the constraints of a graph that doesn't exist returns the
+    /// server's error and leaves no empty graph behind.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_listing_the_constraints_of_a_missing_graph_fails_without_creating_it(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("constraint-list-missing");
+            let call = index_call(RequestType::GraphListConstraints, &[&graph]);
+            let err = send(&mut client, call).await.unwrap_err();
+            assert!(err.is_server_reply(), "{err}");
+            assert!(err.to_string().contains("empty key"), "{err}");
+            let exists = send(&mut client, raw(&["EXISTS", &graph])).await.unwrap();
+            assert_eq!(exists, Value::Int(0));
+        });
+    }
+
+    /// The bindings' constraint listing is a `GRAPH.RO_QUERY`, so it follows
+    /// the read-from setting.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_typed_list_constraints_follows_read_from(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut writer = connect(servers, protocol).await;
+            let graph = graph_name("constraint-read-from");
+            seed(&mut writer, &graph).await;
+            for (read_from, expected) in [(None, (5, 0)), (Some(ReadFrom::PreferReplica), (0, 5))] {
+                let mut reader = connect_with(servers, protocol, read_from, false).await;
+                reset_stats(servers);
+                for _ in 0..5 {
+                    let call = index_call(RequestType::GraphListConstraints, &[&graph]);
+                    send(&mut reader, call).await.unwrap();
+                }
+                assert_eq!(
+                    calls_by_role(servers, "graph.RO_QUERY"),
+                    expected,
+                    "read_from {read_from:?}: (primary, replica) calls"
+                );
+            }
+            delete(&mut writer, &graph).await;
+        });
+    }
 }
 
 /// The graph hook gives the bindings a listing's shaped form, not the
@@ -3608,5 +4025,65 @@ fn a_queued_constraint_call_is_reported() {
             assert_eq!(err.kind(), redis::ErrorKind::ClientError, "{err}");
             assert!(err.to_string().contains("queued"), "{err}");
         }
+    });
+}
+
+/// The graph hook gives the bindings a constraint listing's shaped form, not
+/// the query's tagged form. A mock server stands in for FalkorDB.
+#[test]
+fn a_typed_constraint_listing_returns_the_listing_form_to_the_bindings() {
+    use glide_core::client::Client;
+    use glide_core::request_type::RequestType;
+    use std::collections::HashMap;
+    use utilities::mocks::{Mock, ServerMock};
+    use utilities::*;
+    let bulk = |s: &str| Value::BulkString(s.as_bytes().to_vec().into());
+    let cell = |tag: i64, v: Value| Value::Array(vec![Value::Int(tag), v]);
+    let header = ["type", "label", "properties", "entitytype", "status"]
+        .iter()
+        .map(|c| Value::Array(vec![Value::Int(1), bulk(c)]))
+        .collect();
+    let row = Value::Array(vec![
+        cell(2, bulk("MANDATORY")),
+        cell(2, bulk("KNOWS")),
+        cell(6, Value::Array(vec![cell(2, bulk("since"))])),
+        cell(2, bulk("RELATIONSHIP")),
+        cell(2, bulk("OPERATIONAL")),
+    ]);
+    // The header, the rows and the statistics, then the schema element a
+    // typed query that sent `SCHEMA_HASH` gets.
+    let mut reply = b"*4\r\n".to_vec();
+    for part in [
+        Value::Array(header),
+        Value::Array(vec![row]),
+        Value::Array(vec![]),
+    ] {
+        encode_value(&part, &mut reply).unwrap();
+    }
+    let reply = String::from_utf8(reply).unwrap() + &hash_only(0);
+    let scripts = HashMap::from([("GRAPH.RO_QUERY".to_string(), vec![reply])]);
+    let responses = HashMap::from([(
+        "*2\r\n$4\r\nINFO\r\n$11\r\nREPLICATION\r\n".to_string(),
+        Value::BulkString(b"role:master\r\nconnected_slaves:0\r\n".to_vec().into()),
+    )]);
+    let mock = ServerMock::new_with_command_scripts(responses, scripts);
+    block_on_all(async {
+        let request = create_connection_request(&mock.get_addresses(), &Default::default());
+        let mut client = Client::new(request.into(), None).await.unwrap();
+        let mut cmd = RequestType::GraphListConstraints.get_command().unwrap();
+        cmd.arg("g");
+        assert_eq!(
+            client.send_command(&mut cmd, None).await.unwrap(),
+            Value::Array(vec![
+                Value::Int(GRAPH_REPLY_FORMAT_VERSION),
+                Value::Array(vec![Value::Array(vec![
+                    bulk("MANDATORY"),
+                    bulk("EDGE"),
+                    bulk("KNOWS"),
+                    Value::Array(vec![bulk("since")]),
+                    bulk("OPERATIONAL"),
+                ])]),
+            ])
+        );
     });
 }

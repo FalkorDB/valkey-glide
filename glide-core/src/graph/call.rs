@@ -21,10 +21,12 @@ pub(crate) enum TypedGraphCall {
     /// `GRAPH.QUERY` by [`IndexCall::prepare`], its reply shaped by
     /// [`IndexCall::shape_reply`].
     Index(IndexCall),
-    /// `GRAPH.CREATE_CONSTRAINT` or `GRAPH.DROP_CONSTRAINT`: checked and
-    /// turned into a `GRAPH.CONSTRAINT` command by
-    /// [`ConstraintCall::prepare`], its reply shaped by
-    /// [`ConstraintCall::shape_created`] or [`ConstraintCall::shape_dropped`].
+    /// `GRAPH.CREATE_CONSTRAINT`, `GRAPH.DROP_CONSTRAINT` or
+    /// `GRAPH.LIST_CONSTRAINTS`: checked and completed by
+    /// [`ConstraintCall::prepare`] (a `GRAPH.CONSTRAINT` command, or the
+    /// listing's `GRAPH.RO_QUERY`), its reply shaped by
+    /// [`ConstraintCall::shape_created`], [`ConstraintCall::shape_dropped`] or
+    /// [`ConstraintCall::shape_listing`].
     Constraint(ConstraintCall),
 }
 
