@@ -17,13 +17,18 @@
 //! must decode; `graph_fixtures/README.md` describes its format. After a
 //! change to the tagged form, regenerate its `tagged` fields with
 //! `GRAPH_FIXTURES_BLESS=1` and review the diff.
+//!
+//! `graph_fixtures/plans.json` does the same for `GRAPH.EXPLAIN` plans: the
+//! server's lines, the tree they parse into and the flat form core returns
+//! the bindings.
 
 mod constants;
 mod utilities;
 
 use glide_core::graph::{
     GRAPH_REPLY_FORMAT_VERSION, GraphEdge, GraphMap, GraphNode, GraphParam, GraphParams,
-    GraphQuery, GraphQueryKind, GraphReply, GraphValue, decode_query_reply,
+    GraphQuery, GraphQueryKind, GraphReply, GraphValue, Operation, decode_explain_reply,
+    decode_query_reply,
 };
 use redis::Value;
 use serde_json::{Value as Json, json};
@@ -356,6 +361,124 @@ fn fixtures_match_this_format_version() {
     }
 }
 
+/// `GRAPH.EXPLAIN` plans: the server's lines, the tree, and the bindings'
+/// flat form.
+const PLAN_FIXTURES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/graph_fixtures/plans.json"
+);
+
+/// The server's lines of a plan case as the reply that carries them.
+fn plan_reply(case: &Json) -> Value {
+    let lines = case["server_lines"].as_array().expect("server_lines");
+    Value::Array(
+        lines
+            .iter()
+            .map(|line| {
+                Value::BulkString(line.as_str().expect("a line").as_bytes().to_vec().into())
+            })
+            .collect(),
+    )
+}
+
+/// An operation and its children as the fixtures' `expected` tree. The
+/// fixtures are a few levels deep, so this recurses.
+fn operation_json(op: &Operation) -> Json {
+    json!({
+        "name": op.name,
+        "args": op.args,
+        "children": op.children.iter().map(operation_json).collect::<Vec<_>>(),
+    })
+}
+
+/// Every case's lines parse into its `expected` tree and steps, and the plan
+/// gives the bindings its `tagged` form.
+#[test]
+fn plan_fixtures_decode_to_their_expected_tree_and_tagged_form() {
+    let bless = std::env::var_os("GRAPH_FIXTURES_BLESS").is_some();
+    let mut fixtures = load(PLAN_FIXTURES);
+    for case in fixtures["cases"].as_array_mut().expect("cases") {
+        let name = case["name"].as_str().expect("name").to_string();
+        let tagged = match case["command"].as_str().expect("command") {
+            "GRAPH.EXPLAIN" => {
+                let plan = decode_explain_reply(plan_reply(case))
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                let (root, steps) = plan.clone().into_parts();
+                let tree = json!({ "root": operation_json(&root), "steps": steps });
+                assert_eq!(tree, case["expected"], "{name}: expected");
+                assert_eq!(
+                    case["expected"]["steps"], case["server_lines"],
+                    "{name}: the steps are the server's lines"
+                );
+                value_to_json(&plan.into_value())
+            }
+            other => panic!("{name}: unexpected command {other}"),
+        };
+        if bless {
+            case["tagged"] = tagged;
+        } else {
+            assert_eq!(
+                tagged, case["tagged"],
+                "{name}: tagged form; bless it if the change is intended"
+            );
+        }
+    }
+    if bless {
+        let staged = format!("{PLAN_FIXTURES}.tmp");
+        std::fs::write(&staged, fixtures_text(&fixtures)).expect("write the fixtures");
+        std::fs::rename(&staged, PLAN_FIXTURES).expect("replace the fixtures");
+    }
+}
+
+#[test]
+fn plan_fixture_decode_errors_name_the_line() {
+    let fixtures = load(PLAN_FIXTURES);
+    for case in fixtures["decode_errors"].as_array().expect("decode_errors") {
+        let name = case["name"].as_str().expect("name");
+        let reply = value_from_json(&case["server_reply"]);
+        let err = match case["command"].as_str().expect("command") {
+            "GRAPH.EXPLAIN" => decode_explain_reply(reply).map(drop),
+            other => panic!("{name}: unexpected command {other}"),
+        }
+        .expect_err(name)
+        .to_string();
+        for part in case["error"].as_array().expect("error parts") {
+            let part = part.as_str().expect("text");
+            assert!(err.contains(part), "{name}: {err:?} lacks {part:?}");
+        }
+    }
+}
+
+/// The plan fixtures describe this core's format version, every case's
+/// tagged form carries it, and each `tagged_errors` entry is a flat plan
+/// (`[version, operations, steps]`, or shorter) with the error text a binding
+/// must raise. Core never decodes the flat form; the bindings check these.
+#[test]
+fn plan_fixtures_match_this_format_version() {
+    let fixtures = load(PLAN_FIXTURES);
+    assert_eq!(
+        fixtures["format_version"],
+        json!(GRAPH_REPLY_FORMAT_VERSION)
+    );
+    for case in fixtures["cases"].as_array().expect("cases") {
+        assert_eq!(
+            case["tagged"]["array"][0],
+            json!({ "int": GRAPH_REPLY_FORMAT_VERSION }),
+            "{}",
+            case["name"]
+        );
+    }
+    for case in fixtures["tagged_errors"].as_array().expect("tagged_errors") {
+        let name = &case["name"];
+        let Value::Array(parts) = value_from_json(&case["tagged"]) else {
+            panic!("{name}: tagged is an array");
+        };
+        assert!((2..=3).contains(&parts.len()), "{name}");
+        assert!(case["error"].is_string(), "{name}");
+        assert!(case["command"].is_string(), "{name}");
+    }
+}
+
 #[cfg(test)]
 mod graph_query {
     use super::utilities::*;
@@ -560,6 +683,60 @@ mod graph_query {
                 assert_eq!(
                     without_statistics(&value_to_json(&tagged)),
                     without_statistics(&case["tagged"]),
+                    "{name}: tagged form"
+                );
+            }
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// Runs every plan fixture's query on the graph its `setup` builds, raw
+    /// and typed, and checks the server still sends the fixture's lines and
+    /// core still returns its tagged form.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_plan_fixtures_match_the_server(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("plan-fixtures");
+            let fixtures = load(PLAN_FIXTURES);
+            for query in fixtures["setup"].as_array().unwrap() {
+                send(
+                    &mut client,
+                    raw(&["GRAPH.QUERY", &graph, query.as_str().unwrap()]),
+                )
+                .await
+                .unwrap();
+            }
+            for case in fixtures["cases"].as_array().unwrap() {
+                let name = case["name"].as_str().unwrap();
+                let command = case["command"].as_str().unwrap();
+                let query = case["query"].as_str().unwrap();
+
+                let raw_reply = send(&mut client, raw(&[command, &graph, query]))
+                    .await
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!(
+                    raw_reply,
+                    plan_reply(case),
+                    "{name}: the server's lines changed; recapture the fixture"
+                );
+
+                let request = match command {
+                    "GRAPH.EXPLAIN" => RequestType::GraphExplain,
+                    other => panic!("{name}: unexpected command {other}"),
+                };
+                let tagged = send(&mut client, typed(request, &graph, query))
+                    .await
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!(
+                    value_to_json(&tagged),
+                    case["tagged"],
                     "{name}: tagged form"
                 );
             }
@@ -1828,6 +2005,255 @@ mod graph_query {
             }
             assert!(read > 0, "no query read a node");
             delete(&mut writer, &graph).await;
+        });
+    }
+
+    /// The parts of the bindings' flat plan: the operations, each as its
+    /// fields, and the steps.
+    fn flat_plan(tagged: Value) -> (Vec<Vec<Value>>, Vec<Value>) {
+        let Value::Array(parts) = tagged else {
+            panic!("a flat plan, got {tagged:?}");
+        };
+        assert_eq!(parts[0], Value::Int(GRAPH_REPLY_FORMAT_VERSION));
+        let (Value::Array(ops), Value::Array(steps)) = (&parts[1], &parts[2]) else {
+            panic!("operations and steps: {parts:?}");
+        };
+        let ops = ops
+            .iter()
+            .map(|op| match op {
+                Value::Array(fields) => fields.clone(),
+                other => panic!("an operation, got {other:?}"),
+            })
+            .collect();
+        (ops, steps.clone())
+    }
+
+    const EXPLAINED: &str = "MATCH (a:A) WHERE a.v = $v RETURN a";
+
+    /// `EXPLAINED` of `kind` with `v` = 1.
+    fn plan_query(kind: GraphQueryKind, graph: &str) -> GraphQuery {
+        let params = GraphParams::new(vec![("v".into(), GraphParam::Integer(1))]).unwrap();
+        GraphQuery::new(kind, graph, EXPLAINED)
+            .unwrap()
+            .with_params(params)
+    }
+
+    /// A typed explain of `EXPLAINED` from the bindings, `v` = 1.
+    fn typed_plan(request: RequestType, graph: &str) -> Cmd {
+        let mut cmd = typed(request, graph, EXPLAINED);
+        for token in ["PARAM", "v", "I", "1"] {
+            cmd.arg(token);
+        }
+        cmd
+    }
+
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_explain_returns_the_plan(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("explain");
+            seed(&mut client, &graph).await;
+            let plan = client
+                .send_graph_explain(&plan_query(GraphQueryKind::Explain, &graph), None)
+                .await
+                .unwrap();
+            let ops: Vec<_> = plan
+                .operations()
+                .map(|op| (op.name.as_str(), op.args.as_deref()))
+                .collect();
+            assert_eq!(
+                ops,
+                [
+                    ("Project", None),
+                    ("Filter", None),
+                    ("Node By Label Scan", Some("(a:A)"))
+                ]
+            );
+            assert_eq!(plan.steps()[2], "        Node By Label Scan | (a:A)");
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// The bindings' flat form: the operations with their parents, and the
+    /// raw command's lines as the steps.
+    #[rstest]
+    #[case::explain(RequestType::GraphExplain, "GRAPH.EXPLAIN")]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_the_flat_plan_matches_the_raw_command(
+        #[case] request: RequestType,
+        #[case] name: &str,
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("flat");
+            seed(&mut client, &graph).await;
+            let (ops, steps) = flat_plan(
+                send(&mut client, typed_plan(request, &graph))
+                    .await
+                    .unwrap(),
+            );
+            let raw_reply = send(
+                &mut client,
+                raw(&[name, &graph, &format!("CYPHER v=1 {EXPLAINED}")]),
+            )
+            .await
+            .unwrap();
+            let Value::Array(lines) = raw_reply else {
+                panic!("lines, got {raw_reply:?}");
+            };
+            let parents: Vec<_> = ops.iter().map(|op| op[0].clone()).collect();
+            assert_eq!(parents, [Value::Nil, Value::Int(0), Value::Int(1)]);
+            assert_eq!(steps, lines);
+            assert!(ops.iter().all(|op| op.len() == 3));
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// An explain goes to the primary under a replica read setting: FalkorDB
+    /// flags it as a write, so a replica would refuse it.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_explain_goes_to_the_primary_under_read_from_replica(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+    ) {
+        block_on_all(async {
+            let mut client = connect_with(
+                servers,
+                ProtocolVersion::RESP3,
+                Some(ReadFrom::PreferReplica),
+                false,
+            )
+            .await;
+            let graph = graph_name("plan-primary");
+            seed(&mut client, &graph).await;
+            reset_stats(servers);
+            client
+                .send_graph_explain(&plan_query(GraphQueryKind::Explain, &graph), None)
+                .await
+                .unwrap();
+            assert_eq!(calls_by_role(servers, "graph.EXPLAIN"), (1, 0));
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// A route sends an explain where it says: to the graph's replica, which
+    /// refuses it as a write.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_explain_follows_an_explicit_route() {
+        block_on_all(async {
+            let servers = Servers::Cluster;
+            let mut client = connect_with(
+                servers,
+                ProtocolVersion::RESP3,
+                Some(ReadFrom::PreferReplica),
+                false,
+            )
+            .await;
+            let graph = graph_name("plan-route");
+            seed(&mut client, &graph).await;
+            let slot = redis::cluster_topology::get_slot(graph.as_bytes());
+            let to_replica = || {
+                Some(SingleNodeRoutingInfo::SpecificNode(Route::new(
+                    slot,
+                    SlotAddr::ReplicaRequired,
+                )))
+            };
+            reset_stats(servers);
+            let explain = client
+                .send_graph_explain(&plan_query(GraphQueryKind::Explain, &graph), to_replica())
+                .await;
+            assert_eq!(calls_by_role(servers, "graph.EXPLAIN").1, 1, "{explain:?}");
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_an_explain_of_a_missing_graph_fails_and_creates_nothing(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, ProtocolVersion::RESP3).await;
+            let graph = graph_name("explain-missing");
+            let query = GraphQuery::new(
+                GraphQueryKind::Explain,
+                graph.as_str(),
+                "MATCH (a) RETURN a",
+            );
+            let err = client
+                .send_graph_explain(&query.unwrap(), None)
+                .await
+                .unwrap_err();
+            assert!(err.is_server_reply(), "{err}");
+            assert!(err.to_string().contains("empty key"), "{err}");
+            let exists = send(&mut client, raw(&["EXISTS", &graph])).await.unwrap();
+            assert_eq!(exists, Value::Int(0));
+        });
+    }
+
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_an_explain_does_not_run_a_write(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, ProtocolVersion::RESP3).await;
+            let graph = graph_name("explain-write");
+            seed(&mut client, &graph).await;
+            let create = GraphQuery::new(GraphQueryKind::Explain, graph.as_str(), "CREATE (:A)");
+            let plan = client
+                .send_graph_explain(&create.unwrap(), None)
+                .await
+                .unwrap();
+            assert_eq!(plan.root().name, "Commit");
+            let count = run(&mut client, RequestType::GraphQuery, &graph, COUNT_A).await;
+            assert_eq!(rows(count.unwrap()), one_integer(1), "only the seeded node");
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// A Cypher error passes through with the parameter values hidden, as for
+    /// queries.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_an_explain_syntax_error_hides_parameter_values(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, ProtocolVersion::RESP3).await;
+            let graph = graph_name("explain-errors");
+            seed(&mut client, &graph).await;
+            let mut cmd = typed(RequestType::GraphExplain, &graph, "MATCH (a RETURN $secret");
+            for token in ["PARAM", "secret", "S", "hunter2"] {
+                cmd.arg(token);
+            }
+            let err = send(&mut client, cmd).await.unwrap_err();
+            assert!(err.is_server_reply(), "{err}");
+            let text = err.to_string();
+            assert!(text.contains("errCtx: CYPHER … MATCH (a"), "{err}");
+            assert!(!text.contains("hunter2"), "{err}");
+            delete(&mut client, &graph).await;
         });
     }
 }

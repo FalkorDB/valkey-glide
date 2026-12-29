@@ -350,8 +350,11 @@ mod tests {
         ),
     ];
 
-    #[test]
-    fn test_a_typed_graph_call_shows_only_its_graph_and_a_raw_one_nothing() {
+    #[rstest::rstest]
+    #[case::query(crate::graph::GraphQueryKind::Query)]
+    #[case::ro_query(crate::graph::GraphQueryKind::RoQuery)]
+    #[case::explain(crate::graph::GraphQueryKind::Explain)]
+    fn test_a_typed_graph_call_shows_only_its_graph(#[case] kind: crate::graph::GraphQueryKind) {
         let tokens = [
             "social",
             "MATCH (u {pw: 'inline-secret'}) RETURN u",
@@ -362,20 +365,29 @@ mod tests {
             "S",
             "param-secret",
         ];
-        for kind in [
-            crate::graph::GraphQueryKind::Query,
-            crate::graph::GraphQueryKind::RoQuery,
-        ] {
-            let mut typed = crate::graph::typed_command(kind);
-            for arg in tokens {
-                typed.arg(arg);
-            }
-            let name = String::from_utf8_lossy(typed.arg_idx(0).unwrap()).into_owned();
-            assert_eq!(
-                serialize_query_text(&typed).unwrap(),
-                format!("{name} social ?")
-            );
+        let mut typed = crate::graph::typed_command(kind);
+        for arg in tokens {
+            typed.arg(arg);
         }
+        let name = String::from_utf8_lossy(typed.arg_idx(0).unwrap()).into_owned();
+        assert_eq!(
+            serialize_query_text(&typed).unwrap(),
+            format!("{name} social ?")
+        );
+    }
+
+    #[test]
+    fn test_a_raw_graph_query_shows_nothing_and_a_bare_typed_one_its_name() {
+        let tokens = [
+            "social",
+            "MATCH (u {pw: 'inline-secret'}) RETURN u",
+            "TIMEOUT",
+            "1000",
+            "PARAM",
+            "name",
+            "S",
+            "param-secret",
+        ];
         let raw = make_cmd("GRAPH.QUERY", &tokens);
         let text = serialize_query_text(&raw).unwrap();
         assert_eq!(text, "GRAPH.QUERY ? ? ? ? ? ? ? ?");
