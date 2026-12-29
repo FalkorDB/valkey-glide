@@ -144,6 +144,7 @@ pub use commands::geo::GeoSearchResult;
 pub use commands::geo::GeoSearchShape;
 pub use commands::geo::GeoSearchStoreOptions;
 pub use commands::geo::GeoUnit;
+pub use commands::graph::ExplainOptions;
 pub use commands::graph::FromGraphValue;
 pub use commands::graph::GraphColumnIndex;
 #[cfg(feature = "sync")]
@@ -157,6 +158,7 @@ pub use commands::graph::GraphRows;
 pub use commands::graph::GraphStatistics;
 pub use commands::graph::GraphValue;
 pub use commands::graph::{Edge, EdgeId, Node, NodeId, Path, Properties};
+pub use commands::graph::{Plan, Profile};
 pub use commands::set::SIsMemberStatusCode;
 pub use commands::sorted_set::AggregationType;
 pub use commands::sorted_set::LexBound;

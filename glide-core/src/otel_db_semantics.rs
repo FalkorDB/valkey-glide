@@ -123,7 +123,10 @@ fn masking_pattern(cmd_name: &str) -> MaskingPattern {
 /// Serialize command arguments for `db.query.text`, hiding sensitive values
 /// according to the command's `MaskingPattern`.
 pub fn serialize_query_text(cmd: &Cmd) -> Option<String> {
-    if cmd.is_typed_graph_call() {
+    // The flag first: it keeps every other command off the call lookup.
+    if cmd.is_typed_graph_call()
+        && crate::graph::TypedGraphCall::of(cmd).is_ok_and(|call| call.shows_graph_name())
+    {
         return serialize_typed_graph_call(cmd);
     }
     let mut args = cmd.args_iter().filter_map(|arg| match arg {
@@ -347,8 +350,12 @@ mod tests {
         ),
     ];
 
-    #[test]
-    fn test_a_typed_graph_call_shows_only_its_graph_and_a_raw_one_nothing() {
+    #[rstest::rstest]
+    #[case::query(crate::graph::GraphQueryKind::Query)]
+    #[case::ro_query(crate::graph::GraphQueryKind::RoQuery)]
+    #[case::explain(crate::graph::GraphQueryKind::Explain)]
+    #[case::profile(crate::graph::GraphQueryKind::Profile)]
+    fn test_a_typed_graph_call_shows_only_its_graph(#[case] kind: crate::graph::GraphQueryKind) {
         let tokens = [
             "social",
             "MATCH (u {pw: 'inline-secret'}) RETURN u",
@@ -359,25 +366,46 @@ mod tests {
             "S",
             "param-secret",
         ];
-        for kind in [
-            crate::graph::GraphQueryKind::Query,
-            crate::graph::GraphQueryKind::RoQuery,
-        ] {
-            let mut typed = crate::graph::typed_command(kind);
-            for arg in tokens {
-                typed.arg(arg);
-            }
-            let name = String::from_utf8_lossy(typed.arg_idx(0).unwrap()).into_owned();
-            assert_eq!(
-                serialize_query_text(&typed).unwrap(),
-                format!("{name} social ?")
-            );
+        let mut typed = crate::graph::typed_command(kind);
+        for arg in tokens {
+            typed.arg(arg);
         }
+        let name = String::from_utf8_lossy(typed.arg_idx(0).unwrap()).into_owned();
+        assert_eq!(
+            serialize_query_text(&typed).unwrap(),
+            format!("{name} social ?")
+        );
+    }
+
+    #[test]
+    fn test_a_raw_graph_query_shows_nothing_and_a_bare_typed_one_its_name() {
+        let tokens = [
+            "social",
+            "MATCH (u {pw: 'inline-secret'}) RETURN u",
+            "TIMEOUT",
+            "1000",
+            "PARAM",
+            "name",
+            "S",
+            "param-secret",
+        ];
         let raw = make_cmd("GRAPH.QUERY", &tokens);
         let text = serialize_query_text(&raw).unwrap();
         assert_eq!(text, "GRAPH.QUERY ? ? ? ? ? ? ? ?");
         let bare = crate::graph::typed_command(crate::graph::GraphQueryKind::Query);
         assert_eq!(serialize_query_text(&bare).unwrap(), "GRAPH.QUERY");
+    }
+
+    /// A marked command whose name no typed call has shows no graph name: it
+    /// is masked as the raw command is.
+    #[test]
+    fn test_a_marked_command_of_no_typed_call_is_masked_like_the_raw_one() {
+        let mut marked = make_cmd("GRAPH.NOPE", &["g", "x"]);
+        marked.set_typed_graph_call(true);
+        let raw = make_cmd("GRAPH.NOPE", &["g", "x"]);
+        let text = serialize_query_text(&raw).unwrap();
+        assert_eq!(serialize_query_text(&marked).unwrap(), text);
+        assert_eq!(text, "GRAPH.NOPE ? ?");
     }
 
     #[test]
