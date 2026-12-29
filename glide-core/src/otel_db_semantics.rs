@@ -354,6 +354,7 @@ mod tests {
     #[case::query(crate::graph::GraphQueryKind::Query)]
     #[case::ro_query(crate::graph::GraphQueryKind::RoQuery)]
     #[case::explain(crate::graph::GraphQueryKind::Explain)]
+    #[case::profile(crate::graph::GraphQueryKind::Profile)]
     fn test_a_typed_graph_call_shows_only_its_graph(#[case] kind: crate::graph::GraphQueryKind) {
         let tokens = [
             "social",

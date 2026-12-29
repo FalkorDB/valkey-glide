@@ -18,17 +18,17 @@
 //! change to the tagged form, regenerate its `tagged` fields with
 //! `GRAPH_FIXTURES_BLESS=1` and review the diff.
 //!
-//! `graph_fixtures/plans.json` does the same for `GRAPH.EXPLAIN` plans: the
-//! server's lines, the tree they parse into and the flat form core returns
-//! the bindings.
+//! `graph_fixtures/plans.json` does the same for `GRAPH.EXPLAIN` and
+//! `GRAPH.PROFILE` plans: the server's lines, the tree they parse into and
+//! the flat form core returns the bindings.
 
 mod constants;
 mod utilities;
 
 use glide_core::graph::{
     GRAPH_REPLY_FORMAT_VERSION, GraphEdge, GraphMap, GraphNode, GraphParam, GraphParams,
-    GraphQuery, GraphQueryKind, GraphReply, GraphValue, Operation, decode_explain_reply,
-    decode_query_reply,
+    GraphQuery, GraphQueryKind, GraphReply, GraphValue, Operation, ProfiledOperation,
+    decode_explain_reply, decode_profile_reply, decode_query_reply,
 };
 use redis::Value;
 use serde_json::{Value as Json, json};
@@ -391,29 +391,52 @@ fn operation_json(op: &Operation) -> Json {
     })
 }
 
+/// A profiled operation and its children as the fixtures' `expected` tree:
+/// the time in milliseconds, exactly as the server printed it.
+fn profiled_operation_json(op: &ProfiledOperation) -> Json {
+    json!({
+        "name": op.name,
+        "args": op.args,
+        "records_produced": op.records_produced,
+        "execution_time": op.execution_time.as_nanos() as f64 / 1e6,
+        "children": op.children.iter().map(profiled_operation_json).collect::<Vec<_>>(),
+    })
+}
+
 /// Every case's lines parse into its `expected` tree and steps, and the plan
-/// gives the bindings its `tagged` form.
+/// or profile gives the bindings its `tagged` form.
 #[test]
 fn plan_fixtures_decode_to_their_expected_tree_and_tagged_form() {
     let bless = std::env::var_os("GRAPH_FIXTURES_BLESS").is_some();
     let mut fixtures = load(PLAN_FIXTURES);
     for case in fixtures["cases"].as_array_mut().expect("cases") {
         let name = case["name"].as_str().expect("name").to_string();
-        let tagged = match case["command"].as_str().expect("command") {
+        let (tree, tagged) = match case["command"].as_str().expect("command") {
             "GRAPH.EXPLAIN" => {
                 let plan = decode_explain_reply(plan_reply(case))
                     .unwrap_or_else(|e| panic!("{name}: {e}"));
                 let (root, steps) = plan.clone().into_parts();
                 let tree = json!({ "root": operation_json(&root), "steps": steps });
-                assert_eq!(tree, case["expected"], "{name}: expected");
-                assert_eq!(
-                    case["expected"]["steps"], case["server_lines"],
-                    "{name}: the steps are the server's lines"
-                );
-                value_to_json(&plan.into_value())
+                (tree, plan.into_value())
+            }
+            "GRAPH.PROFILE" => {
+                let profile = decode_profile_reply(plan_reply(case))
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                let (root, steps) = profile.clone().into_parts();
+                let tree = json!({ "root": profiled_operation_json(&root), "steps": steps });
+                let tagged = profile
+                    .into_value()
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                (tree, tagged)
             }
             other => panic!("{name}: unexpected command {other}"),
         };
+        assert_eq!(tree, case["expected"], "{name}: expected");
+        assert_eq!(
+            case["expected"]["steps"], case["server_lines"],
+            "{name}: the steps are the server's lines"
+        );
+        let tagged = value_to_json(&tagged);
         if bless {
             case["tagged"] = tagged;
         } else {
@@ -438,6 +461,7 @@ fn plan_fixture_decode_errors_name_the_line() {
         let reply = value_from_json(&case["server_reply"]);
         let err = match case["command"].as_str().expect("command") {
             "GRAPH.EXPLAIN" => decode_explain_reply(reply).map(drop),
+            "GRAPH.PROFILE" => decode_profile_reply(reply).and_then(|p| p.into_value().map(drop)),
             other => panic!("{name}: unexpected command {other}"),
         }
         .expect_err(name)
@@ -690,9 +714,38 @@ mod graph_query {
         });
     }
 
+    /// A plan as typed JSON without profile times: each line's
+    /// `Execution time: … ms` and each flat operation's fifth field, the time,
+    /// go. A plan without them is unchanged.
+    fn without_times(plan: &Json) -> Json {
+        match plan {
+            Json::Object(o) if o.contains_key("bulk") => {
+                let line = o["bulk"].as_str().unwrap();
+                match line.find(TIME) {
+                    Some(at) => json!({ "bulk": format!("{}{TIME}… ms", &line[..at]) }),
+                    None => plan.clone(),
+                }
+            }
+            Json::Object(o) if o.contains_key("array") => {
+                let items = o["array"].as_array().unwrap();
+                // A profiled operation: [parent, name, args, records, time].
+                let keep = if items.len() == 5 && items[4].get("double").is_some() {
+                    4
+                } else {
+                    items.len()
+                };
+                json!({ "array": items[..keep].iter().map(without_times).collect::<Vec<_>>() })
+            }
+            other => other.clone(),
+        }
+    }
+
+    const TIME: &str = "Execution time: ";
+
     /// Runs every plan fixture's query on the graph its `setup` builds, raw
     /// and typed, and checks the server still sends the fixture's lines and
-    /// core still returns its tagged form.
+    /// core still returns its tagged form, profile times aside, which change
+    /// per call.
     #[rstest]
     #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
     #[serial_test::serial]
@@ -722,21 +775,22 @@ mod graph_query {
                     .await
                     .unwrap_or_else(|e| panic!("{name}: {e}"));
                 assert_eq!(
-                    raw_reply,
-                    plan_reply(case),
+                    without_times(&value_to_json(&raw_reply)),
+                    without_times(&value_to_json(&plan_reply(case))),
                     "{name}: the server's lines changed; recapture the fixture"
                 );
 
                 let request = match command {
                     "GRAPH.EXPLAIN" => RequestType::GraphExplain,
+                    "GRAPH.PROFILE" => RequestType::GraphProfile,
                     other => panic!("{name}: unexpected command {other}"),
                 };
                 let tagged = send(&mut client, typed(request, &graph, query))
                     .await
                     .unwrap_or_else(|e| panic!("{name}: {e}"));
                 assert_eq!(
-                    value_to_json(&tagged),
-                    case["tagged"],
+                    without_times(&value_to_json(&tagged)),
+                    without_times(&case["tagged"]),
                     "{name}: tagged form"
                 );
             }
@@ -2038,7 +2092,7 @@ mod graph_query {
             .with_params(params)
     }
 
-    /// A typed explain of `EXPLAINED` from the bindings, `v` = 1.
+    /// A typed explain or profile of `EXPLAINED` from the bindings, `v` = 1.
     fn typed_plan(request: RequestType, graph: &str) -> Cmd {
         let mut cmd = typed(request, graph, EXPLAINED);
         for token in ["PARAM", "v", "I", "1"] {
@@ -2080,10 +2134,41 @@ mod graph_query {
         });
     }
 
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_profile_returns_the_plan_with_statistics(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("profile");
+            seed(&mut client, &graph).await;
+            let profile = client
+                .send_graph_profile(&plan_query(GraphQueryKind::Profile, &graph), None)
+                .await
+                .unwrap();
+            let ops: Vec<_> = profile
+                .operations()
+                .map(|op| (op.name.as_str(), op.records_produced))
+                .collect();
+            // The seeded node is scanned; it has no `v`, so the filter drops it.
+            assert_eq!(
+                ops,
+                [("Project", 0), ("Filter", 0), ("Node By Label Scan", 1)]
+            );
+            assert!(profile.steps()[2].contains("Records produced: 1"));
+            delete(&mut client, &graph).await;
+        });
+    }
+
     /// The bindings' flat form: the operations with their parents, and the
-    /// raw command's lines as the steps.
+    /// raw command's lines as the steps (a profile's times differ per run).
     #[rstest]
     #[case::explain(RequestType::GraphExplain, "GRAPH.EXPLAIN")]
+    #[case::profile(RequestType::GraphProfile, "GRAPH.PROFILE")]
     #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
     #[serial_test::serial]
     #[timeout(TEST_TIMEOUT)]
@@ -2113,19 +2198,25 @@ mod graph_query {
             };
             let parents: Vec<_> = ops.iter().map(|op| op[0].clone()).collect();
             assert_eq!(parents, [Value::Nil, Value::Int(0), Value::Int(1)]);
-            assert_eq!(steps, lines);
-            assert!(ops.iter().all(|op| op.len() == 3));
+            if matches!(request, RequestType::GraphExplain) {
+                assert_eq!(steps, lines);
+                assert!(ops.iter().all(|op| op.len() == 3));
+            } else {
+                assert_eq!(steps.len(), lines.len());
+                assert_eq!(ops[2][3], Value::Int(1), "records produced");
+                assert!(matches!(ops[2][4], Value::Double(ms) if ms >= 0.0));
+            }
             delete(&mut client, &graph).await;
         });
     }
 
-    /// An explain goes to the primary under a replica read setting: FalkorDB
-    /// flags it as a write, so a replica would refuse it.
+    /// Both go to the primary under a replica read setting: FalkorDB flags
+    /// them as writes, so a replica would refuse them.
     #[rstest]
     #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
     #[serial_test::serial]
     #[timeout(TEST_TIMEOUT)]
-    fn test_explain_goes_to_the_primary_under_read_from_replica(
+    fn test_explain_and_profile_go_to_the_primary_under_read_from_replica(
         #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
     ) {
         block_on_all(async {
@@ -2143,18 +2234,23 @@ mod graph_query {
                 .send_graph_explain(&plan_query(GraphQueryKind::Explain, &graph), None)
                 .await
                 .unwrap();
+            client
+                .send_graph_profile(&plan_query(GraphQueryKind::Profile, &graph), None)
+                .await
+                .unwrap();
             assert_eq!(calls_by_role(servers, "graph.EXPLAIN"), (1, 0));
+            assert_eq!(calls_by_role(servers, "graph.PROFILE"), (1, 0));
             delete(&mut client, &graph).await;
         });
     }
 
-    /// A route sends an explain where it says: to the graph's replica, which
-    /// refuses it as a write.
+    /// A route sends them where it says: to the graph's replica, which
+    /// refuses them as writes.
     #[rstest]
     #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
     #[serial_test::serial]
     #[timeout(TEST_TIMEOUT)]
-    fn test_explain_follows_an_explicit_route() {
+    fn test_explain_and_profile_follow_an_explicit_route() {
         block_on_all(async {
             let servers = Servers::Cluster;
             let mut client = connect_with(
@@ -2177,7 +2273,11 @@ mod graph_query {
             let explain = client
                 .send_graph_explain(&plan_query(GraphQueryKind::Explain, &graph), to_replica())
                 .await;
+            let profile = client
+                .send_graph_profile(&plan_query(GraphQueryKind::Profile, &graph), to_replica())
+                .await;
             assert_eq!(calls_by_role(servers, "graph.EXPLAIN").1, 1, "{explain:?}");
+            assert_eq!(calls_by_role(servers, "graph.PROFILE").1, 1, "{profile:?}");
             delete(&mut client, &graph).await;
         });
     }
@@ -2212,6 +2312,28 @@ mod graph_query {
     #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
     #[serial_test::serial]
     #[timeout(TEST_TIMEOUT)]
+    fn test_a_profile_runs_a_write_and_creates_a_missing_graph(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, ProtocolVersion::RESP3).await;
+            let graph = graph_name("profile-write");
+            let create = GraphQuery::new(GraphQueryKind::Profile, graph.as_str(), "CREATE (:A)");
+            let profile = client
+                .send_graph_profile(&create.unwrap(), None)
+                .await
+                .unwrap();
+            assert_eq!(profile.root().name, "Commit");
+            let count = run(&mut client, RequestType::GraphQuery, &graph, COUNT_A).await;
+            assert_eq!(rows(count.unwrap()), one_integer(1));
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
     fn test_an_explain_does_not_run_a_write(
         #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
     ) {
@@ -2227,6 +2349,36 @@ mod graph_query {
             assert_eq!(plan.root().name, "Commit");
             let count = run(&mut client, RequestType::GraphQuery, &graph, COUNT_A).await;
             assert_eq!(rows(count.unwrap()), one_integer(1), "only the seeded node");
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// The server stops a profile at its timeout and its error passes
+    /// through. The query streams rows without building a list: on 6.4.1 the
+    /// server's peak `used_memory` stays at 3.2 MB, and its container under
+    /// 21 MiB, even without the timeout (1.4 s for the 10⁸ rows).
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_a_profile_server_timeout_passes_the_servers_error(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, ProtocolVersion::RESP3).await;
+            let graph = graph_name("profile-timeout");
+            seed(&mut client, &graph).await;
+            let slow = GraphQuery::new(
+                GraphQueryKind::Profile,
+                graph.as_str(),
+                "UNWIND range(1, 10000) AS x UNWIND range(1, 10000) AS y RETURN count(y)",
+            )
+            .unwrap()
+            .with_server_timeout(Duration::from_millis(1))
+            .unwrap();
+            let err = client.send_graph_profile(&slow, None).await.unwrap_err();
+            assert!(err.is_server_reply(), "{err}");
+            assert!(err.to_string().contains("timed out"), "{err}");
             delete(&mut client, &graph).await;
         });
     }

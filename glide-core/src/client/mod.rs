@@ -1962,8 +1962,9 @@ impl Client {
     /// client. The two `ClientError`s differ only in their message until the
     /// bindings get their own error codes (#8280).
     ///
-    /// An explain query is refused (`ClientError`, not sent): send it with
-    /// [`Self::send_graph_explain`].
+    /// An explain or a profile query is refused (`ClientError`, not sent):
+    /// send it with [`Self::send_graph_explain`] or
+    /// [`Self::send_graph_profile`].
     pub async fn send_graph_command(
         &mut self,
         query: &crate::graph::GraphQuery,
@@ -1972,7 +1973,7 @@ impl Client {
         if query.kind().returns_plan() {
             return Err(crate::graph::GraphError::Invalid(format!(
                 "send_graph_command takes a GRAPH.QUERY or GRAPH.RO_QUERY query, got {}; \
-                 send it with send_graph_explain",
+                 send it with send_graph_explain or send_graph_profile",
                 query.kind().command_name()
             ))
             .into());
@@ -2021,7 +2022,37 @@ impl Client {
         .and_then(|reply| Ok(crate::graph::Plan::from_reply(reply)?))
     }
 
-    /// Sends a plan query of `kind` for `method` and returns
+    /// Sends `GRAPH.PROFILE` for a [`crate::graph::GraphQueryKind::Profile`]
+    /// query, which runs it, writes included, and returns the profiled plan.
+    /// Without `routing` it goes to the graph's primary. A graph that doesn't
+    /// exist is created, as by `GRAPH.QUERY`. With a server timeout the client
+    /// waits for it plus 0.5 s; a profile is never sent again after an error
+    /// that leaves unknown whether it ran.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::send_graph_command`] (a profile can run, so after a
+    /// timeout or an undecodable reply its write may have happened), and a
+    /// query of another kind is refused as by [`Self::send_graph_explain`].
+    /// The server's errors include a run-time error and "Query timed out" ("Query: timed out" as GLIDE
+    /// shows it). A write that ran is not undone when its reply can't be
+    /// read.
+    pub async fn send_graph_profile(
+        &mut self,
+        query: &crate::graph::GraphQuery,
+        routing: Option<SingleNodeRoutingInfo>,
+    ) -> RedisResult<crate::graph::Profile> {
+        self.send_graph_plan(
+            query,
+            crate::graph::GraphQueryKind::Profile,
+            "send_graph_profile",
+            routing,
+        )
+        .await
+        .and_then(|reply| Ok(crate::graph::Profile::from_reply(reply)?))
+    }
+
+    /// Sends an explain or a profile query of `kind` for `method` and returns
     /// the raw reply, for the caller to parse.
     async fn send_graph_plan(
         &mut self,
@@ -2075,6 +2106,7 @@ impl Client {
         cmd: &mut Cmd,
         routing: Option<RoutingInfo>,
     ) -> RedisResult<Value> {
+        use crate::graph::{GraphQueryKind, Plan, Profile};
         // First, so a refused command is left as it was given.
         self.refuse_typed_graph_call_in_multi()?;
         match crate::graph::TypedGraphCall::of(cmd)? {
@@ -2090,7 +2122,11 @@ impl Client {
                 let reply = self
                     .send_admitted_graph_command(cmd, routing, prefix_len)
                     .await?;
-                Ok(crate::graph::Plan::from_reply(reply)?.into_value())
+                Ok(if kind == GraphQueryKind::Explain {
+                    Plan::from_reply(reply)?.into_value()
+                } else {
+                    Profile::from_reply(reply)?.into_value()?
+                })
             }
         }
     }
@@ -6828,6 +6864,7 @@ mod tests {
     enum RustGraphMethod {
         Command,
         Explain,
+        Profile,
     }
 
     /// Calls `method` with a query of `kind` on `client` and returns its error.
@@ -6842,6 +6879,7 @@ mod tests {
             match method {
                 RustGraphMethod::Command => client.send_graph_command(&query, None).await.map(drop),
                 RustGraphMethod::Explain => client.send_graph_explain(&query, None).await.map(drop),
+                RustGraphMethod::Profile => client.send_graph_profile(&query, None).await.map(drop),
             }
         })
         .unwrap_err()
@@ -6852,6 +6890,7 @@ mod tests {
     #[rstest::rstest]
     #[case::query(RustGraphMethod::Command, crate::graph::GraphQueryKind::Query)]
     #[case::explain(RustGraphMethod::Explain, crate::graph::GraphQueryKind::Explain)]
+    #[case::profile(RustGraphMethod::Profile, crate::graph::GraphQueryKind::Profile)]
     fn test_a_rust_graph_call_is_refused_while_a_raw_multi_is_open(
         #[case] method: RustGraphMethod,
         #[case] kind: crate::graph::GraphQueryKind,
@@ -6939,6 +6978,7 @@ mod tests {
     #[rstest::rstest]
     #[case::query(RustGraphMethod::Command, crate::graph::GraphQueryKind::RoQuery)]
     #[case::explain(RustGraphMethod::Explain, crate::graph::GraphQueryKind::Explain)]
+    #[case::profile(RustGraphMethod::Profile, crate::graph::GraphQueryKind::Profile)]
     fn test_a_rust_graph_call_is_refused_on_a_discarded_pool_client(
         #[case] method: RustGraphMethod,
         #[case] kind: crate::graph::GraphQueryKind,
@@ -6960,10 +7000,20 @@ mod tests {
         crate::graph::GraphQueryKind::Explain,
         "send_graph_command takes a GRAPH.QUERY or GRAPH.RO_QUERY query, got GRAPH.EXPLAIN"
     )]
-    #[case::explain_given_query(
+    #[case::command_given_profile(
+        RustGraphMethod::Command,
+        crate::graph::GraphQueryKind::Profile,
+        "send_graph_command takes a GRAPH.QUERY or GRAPH.RO_QUERY query, got GRAPH.PROFILE"
+    )]
+    #[case::explain_given_profile(
         RustGraphMethod::Explain,
+        crate::graph::GraphQueryKind::Profile,
+        "send_graph_explain takes a GRAPH.EXPLAIN query, got GRAPH.PROFILE"
+    )]
+    #[case::profile_given_query(
+        RustGraphMethod::Profile,
         crate::graph::GraphQueryKind::Query,
-        "send_graph_explain takes a GRAPH.EXPLAIN query, got GRAPH.QUERY"
+        "send_graph_profile takes a GRAPH.PROFILE query, got GRAPH.QUERY"
     )]
     fn test_a_graph_query_of_another_kind_is_refused(
         #[case] method: RustGraphMethod,

@@ -505,6 +505,7 @@ enum RequestType {
     // yet (server-wide commands, indexes, constraints, delete and copy);
     // leave them unused.
     GraphExplain                   = 2218;
+    GraphProfile                   = 2219;
 }
 
 message Command {
