@@ -148,6 +148,7 @@ pub use commands::graph::FromGraphValue;
 pub use commands::graph::GraphColumnIndex;
 #[cfg(feature = "sync")]
 pub use commands::graph::GraphCommandsSync;
+pub use commands::graph::GraphConstraint;
 pub use commands::graph::GraphIndex;
 pub use commands::graph::GraphParam;
 pub use commands::graph::GraphParams;

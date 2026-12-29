@@ -2,7 +2,8 @@
 
 `query_plain_values.json` and `query_entities.json` pin how FalkorDB's compact
 query replies decode, in glide-core and in every binding;
-`listing_indexes.json` pins the index listing (its own section below). glide-core's
+`listing_indexes.json` and `listing_constraints.json` pin the index and
+constraint listings (their own sections below). glide-core's
 `tests/test_graph_query.rs` reads all of both; a binding's fixture test reads
 their `cases` and `tagged_errors`. The tagged form itself is specified in
 `glide-core/src/graph/value.rs`.
@@ -114,3 +115,16 @@ against the running server, on both protocols. To recapture both after a
 server change, run it with `GRAPH_FIXTURES_BLESS=1`
 (`cargo test --features proto --test test_graph_query listing_index_fixtures -- --ignored`,
 FalkorDB running) and review the diff; `expected` is written by hand.
+
+## `listing_constraints.json`
+
+As `listing_indexes.json`, for `GraphListConstraints`, with these differences:
+
+- Each `setup` entry is a whole command, as an array of its arguments, with
+  `<graph>` standing for the graph name: constraints are created with
+  `GRAPH.CONSTRAINT`, not with a query.
+- FalkorDB checks a new constraint against the data in the background, so the
+  server test lists until no constraint is `UNDER_CONSTRUCTION` before it
+  compares; one case's constraint fails on the data and lists as `FAILED`.
+- Each `listing` constraint is `[kind, entity, name, [property…], status]`,
+  and each `expected` one has those field names.

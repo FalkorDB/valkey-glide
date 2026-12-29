@@ -1,0 +1,24 @@
+{
+  "about": "Shared graph constraint-listing fixture (R5). See README.md in this directory for the format. Run each 'setup' command on an empty graph, then each case. Regenerate 'server_reply' and 'listing' against FalkorDB with GRAPH_FIXTURES_BLESS=1 (see README).",
+  "cases": [
+    {
+      "command": "GRAPH.RO_QUERY",
+      "expected": [{"entity":"NODE","kind":"UNIQUE","name":"Person","properties":["name"],"status":"OPERATIONAL"},{"entity":"NODE","kind":"MANDATORY","name":"Person","properties":["age"],"status":"OPERATIONAL"},{"entity":"EDGE","kind":"MANDATORY","name":"KNOWS","properties":["since"],"status":"OPERATIONAL"},{"entity":"EDGE","kind":"UNIQUE","name":"KNOWS","properties":["since"],"status":"OPERATIONAL"},{"entity":"NODE","kind":"MANDATORY","name":"Person","properties":["email"],"status":"FAILED"}],
+      "listing": {"array":[{"int":1},{"array":[{"array":[{"bulk":"UNIQUE"},{"bulk":"NODE"},{"bulk":"Person"},{"array":[{"bulk":"name"}]},{"bulk":"OPERATIONAL"}]},{"array":[{"bulk":"MANDATORY"},{"bulk":"NODE"},{"bulk":"Person"},{"array":[{"bulk":"age"}]},{"bulk":"OPERATIONAL"}]},{"array":[{"bulk":"MANDATORY"},{"bulk":"EDGE"},{"bulk":"KNOWS"},{"array":[{"bulk":"since"}]},{"bulk":"OPERATIONAL"}]},{"array":[{"bulk":"UNIQUE"},{"bulk":"EDGE"},{"bulk":"KNOWS"},{"array":[{"bulk":"since"}]},{"bulk":"OPERATIONAL"}]},{"array":[{"bulk":"MANDATORY"},{"bulk":"NODE"},{"bulk":"Person"},{"array":[{"bulk":"email"}]},{"bulk":"FAILED"}]}]}]},
+      "name": "unique_and_mandatory_on_a_label_and_a_type_one_failed",
+      "query": "CALL db.constraints() YIELD type, label, properties, entitytype, status RETURN type, label, properties, entitytype, status",
+      "server_reply": {"array":[{"array":[{"array":[{"int":1},{"bulk":"type"}]},{"array":[{"int":1},{"bulk":"label"}]},{"array":[{"int":1},{"bulk":"properties"}]},{"array":[{"int":1},{"bulk":"entitytype"}]},{"array":[{"int":1},{"bulk":"status"}]}]},{"array":[{"array":[{"array":[{"int":2},{"bulk":"UNIQUE"}]},{"array":[{"int":2},{"bulk":"Person"}]},{"array":[{"int":6},{"array":[{"array":[{"int":2},{"bulk":"name"}]}]}]},{"array":[{"int":2},{"bulk":"NODE"}]},{"array":[{"int":2},{"bulk":"OPERATIONAL"}]}]},{"array":[{"array":[{"int":2},{"bulk":"MANDATORY"}]},{"array":[{"int":2},{"bulk":"Person"}]},{"array":[{"int":6},{"array":[{"array":[{"int":2},{"bulk":"age"}]}]}]},{"array":[{"int":2},{"bulk":"NODE"}]},{"array":[{"int":2},{"bulk":"OPERATIONAL"}]}]},{"array":[{"array":[{"int":2},{"bulk":"MANDATORY"}]},{"array":[{"int":2},{"bulk":"KNOWS"}]},{"array":[{"int":6},{"array":[{"array":[{"int":2},{"bulk":"since"}]}]}]},{"array":[{"int":2},{"bulk":"RELATIONSHIP"}]},{"array":[{"int":2},{"bulk":"OPERATIONAL"}]}]},{"array":[{"array":[{"int":2},{"bulk":"UNIQUE"}]},{"array":[{"int":2},{"bulk":"KNOWS"}]},{"array":[{"int":6},{"array":[{"array":[{"int":2},{"bulk":"since"}]}]}]},{"array":[{"int":2},{"bulk":"RELATIONSHIP"}]},{"array":[{"int":2},{"bulk":"OPERATIONAL"}]}]},{"array":[{"array":[{"int":2},{"bulk":"MANDATORY"}]},{"array":[{"int":2},{"bulk":"Person"}]},{"array":[{"int":6},{"array":[{"array":[{"int":2},{"bulk":"email"}]}]}]},{"array":[{"int":2},{"bulk":"NODE"}]},{"array":[{"int":2},{"bulk":"FAILED"}]}]}]},{"array":[{"bulk":"Cached execution: 1"},{"bulk":"Query internal execution time: 0.030973 milliseconds"},{"bulk":"Graph version: 8"}]},{"array":[{"bulk":"hash"},{"int":-8060404624885627941},{"bulk":"labels"},{"array":[{"bulk":"Person"}]},{"bulk":"relationshipTypes"},{"array":[{"bulk":"KNOWS"}]},{"bulk":"propertyKeys"},{"array":[{"bulk":"name"},{"bulk":"age"},{"bulk":"since"},{"bulk":"email"}]}]}]}
+    }
+  ],
+  "format_version": 1,
+  "setup": [
+    ["GRAPH.QUERY","<graph>","CREATE (:Person {name: 'a', age: 1})-[:KNOWS {since: 2}]->(:Person {name: 'b', age: 2})"],
+    ["GRAPH.QUERY","<graph>","CREATE INDEX FOR (n:Person) ON (n.name)"],
+    ["GRAPH.QUERY","<graph>","CREATE INDEX FOR ()-[r:KNOWS]-() ON (r.since)"],
+    ["GRAPH.CONSTRAINT","CREATE","<graph>","UNIQUE","NODE","Person","PROPERTIES","1","name"],
+    ["GRAPH.CONSTRAINT","CREATE","<graph>","MANDATORY","NODE","Person","PROPERTIES","1","age"],
+    ["GRAPH.CONSTRAINT","CREATE","<graph>","MANDATORY","RELATIONSHIP","KNOWS","PROPERTIES","1","since"],
+    ["GRAPH.CONSTRAINT","CREATE","<graph>","UNIQUE","RELATIONSHIP","KNOWS","PROPERTIES","1","since"],
+    ["GRAPH.CONSTRAINT","CREATE","<graph>","MANDATORY","NODE","Person","PROPERTIES","1","email"]
+  ]
+}
