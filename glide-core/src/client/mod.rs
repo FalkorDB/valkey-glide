@@ -2057,10 +2057,10 @@ impl Client {
     ) -> RedisResult<Value> {
         // First, so a refused command is left as it was given.
         self.refuse_typed_graph_call_in_multi()?;
-        if let Some(call) = crate::graph::LifecycleCall::of(cmd) {
-            return self.send_lifecycle_call(call, cmd, routing).await;
-        }
         match crate::graph::TypedGraphCall::of(cmd)? {
+            crate::graph::TypedGraphCall::Lifecycle(call) => {
+                self.send_lifecycle_call(call, cmd, routing).await
+            }
             crate::graph::TypedGraphCall::Query(kind) => {
                 let prefix_len = crate::graph::prepare(kind, cmd, routing.as_ref())?;
                 self.send_graph_query(cmd, routing, prefix_len)
@@ -2084,9 +2084,8 @@ impl Client {
     ) -> RedisResult<Value> {
         call.check(cmd, routing.as_ref())?;
         let database = self.current_database.load(Ordering::Acquire);
-        let cmd_name = CmdName::of(cmd);
-        let reply = self.send_command_ungated(cmd, cmd_name, routing).await?;
-        crate::graph::refuse_queued(&reply)?;
+        // No parameters, so nothing to hide: prefix length 0.
+        let reply = self.send_admitted_graph_command(cmd, routing, 0).await?;
         Ok(call.finish(reply, cmd, database, &self.graph_schemas)?)
     }
 
