@@ -501,6 +501,10 @@ enum RequestType {
     // Only ever appended: never renumber or reuse a value.
     GraphQuery                     = 2201;
     GraphRoQuery                   = 2202;
+    // 2203-2217 are taken by other graph commands on branches not merged
+    // yet (server-wide commands, indexes, constraints, delete and copy);
+    // leave them unused.
+    GraphExplain                   = 2218;
 }
 
 message Command {

@@ -1830,6 +1830,255 @@ mod graph_query {
             delete(&mut writer, &graph).await;
         });
     }
+
+    /// The parts of the bindings' flat plan: the operations, each as its
+    /// fields, and the steps.
+    fn flat_plan(tagged: Value) -> (Vec<Vec<Value>>, Vec<Value>) {
+        let Value::Array(parts) = tagged else {
+            panic!("a flat plan, got {tagged:?}");
+        };
+        assert_eq!(parts[0], Value::Int(GRAPH_REPLY_FORMAT_VERSION));
+        let (Value::Array(ops), Value::Array(steps)) = (&parts[1], &parts[2]) else {
+            panic!("operations and steps: {parts:?}");
+        };
+        let ops = ops
+            .iter()
+            .map(|op| match op {
+                Value::Array(fields) => fields.clone(),
+                other => panic!("an operation, got {other:?}"),
+            })
+            .collect();
+        (ops, steps.clone())
+    }
+
+    const EXPLAINED: &str = "MATCH (a:A) WHERE a.v = $v RETURN a";
+
+    /// `EXPLAINED` of `kind` with `v` = 1.
+    fn plan_query(kind: GraphQueryKind, graph: &str) -> GraphQuery {
+        let params = GraphParams::new(vec![("v".into(), GraphParam::Integer(1))]).unwrap();
+        GraphQuery::new(kind, graph, EXPLAINED)
+            .unwrap()
+            .with_params(params)
+    }
+
+    /// A typed explain of `EXPLAINED` from the bindings, `v` = 1.
+    fn typed_plan(request: RequestType, graph: &str) -> Cmd {
+        let mut cmd = typed(request, graph, EXPLAINED);
+        for token in ["PARAM", "v", "I", "1"] {
+            cmd.arg(token);
+        }
+        cmd
+    }
+
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_explain_returns_the_plan(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("explain");
+            seed(&mut client, &graph).await;
+            let plan = client
+                .send_graph_explain(&plan_query(GraphQueryKind::Explain, &graph), None)
+                .await
+                .unwrap();
+            let ops: Vec<_> = plan
+                .operations()
+                .map(|op| (op.name.as_str(), op.args.as_deref()))
+                .collect();
+            assert_eq!(
+                ops,
+                [
+                    ("Project", None),
+                    ("Filter", None),
+                    ("Node By Label Scan", Some("(a:A)"))
+                ]
+            );
+            assert_eq!(plan.steps()[2], "        Node By Label Scan | (a:A)");
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// The bindings' flat form: the operations with their parents, and the
+    /// raw command's lines as the steps.
+    #[rstest]
+    #[case::explain(RequestType::GraphExplain, "GRAPH.EXPLAIN")]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_the_flat_plan_matches_the_raw_command(
+        #[case] request: RequestType,
+        #[case] name: &str,
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let graph = graph_name("flat");
+            seed(&mut client, &graph).await;
+            let (ops, steps) = flat_plan(
+                send(&mut client, typed_plan(request, &graph))
+                    .await
+                    .unwrap(),
+            );
+            let raw_reply = send(
+                &mut client,
+                raw(&[name, &graph, &format!("CYPHER v=1 {EXPLAINED}")]),
+            )
+            .await
+            .unwrap();
+            let Value::Array(lines) = raw_reply else {
+                panic!("lines, got {raw_reply:?}");
+            };
+            let parents: Vec<_> = ops.iter().map(|op| op[0].clone()).collect();
+            assert_eq!(parents, [Value::Nil, Value::Int(0), Value::Int(1)]);
+            assert_eq!(steps, lines);
+            assert!(ops.iter().all(|op| op.len() == 3));
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// An explain goes to the primary under a replica read setting: FalkorDB
+    /// flags it as a write, so a replica would refuse it.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_explain_goes_to_the_primary_under_read_from_replica(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+    ) {
+        block_on_all(async {
+            let mut client = connect_with(
+                servers,
+                ProtocolVersion::RESP3,
+                Some(ReadFrom::PreferReplica),
+                false,
+            )
+            .await;
+            let graph = graph_name("plan-primary");
+            seed(&mut client, &graph).await;
+            reset_stats(servers);
+            client
+                .send_graph_explain(&plan_query(GraphQueryKind::Explain, &graph), None)
+                .await
+                .unwrap();
+            assert_eq!(calls_by_role(servers, "graph.EXPLAIN"), (1, 0));
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// A route sends an explain where it says: to the graph's replica, which
+    /// refuses it as a write.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_explain_follows_an_explicit_route() {
+        block_on_all(async {
+            let servers = Servers::Cluster;
+            let mut client = connect_with(
+                servers,
+                ProtocolVersion::RESP3,
+                Some(ReadFrom::PreferReplica),
+                false,
+            )
+            .await;
+            let graph = graph_name("plan-route");
+            seed(&mut client, &graph).await;
+            let slot = redis::cluster_topology::get_slot(graph.as_bytes());
+            let to_replica = || {
+                Some(SingleNodeRoutingInfo::SpecificNode(Route::new(
+                    slot,
+                    SlotAddr::ReplicaRequired,
+                )))
+            };
+            reset_stats(servers);
+            let explain = client
+                .send_graph_explain(&plan_query(GraphQueryKind::Explain, &graph), to_replica())
+                .await;
+            assert_eq!(calls_by_role(servers, "graph.EXPLAIN").1, 1, "{explain:?}");
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_an_explain_of_a_missing_graph_fails_and_creates_nothing(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, ProtocolVersion::RESP3).await;
+            let graph = graph_name("explain-missing");
+            let query = GraphQuery::new(
+                GraphQueryKind::Explain,
+                graph.as_str(),
+                "MATCH (a) RETURN a",
+            );
+            let err = client
+                .send_graph_explain(&query.unwrap(), None)
+                .await
+                .unwrap_err();
+            assert!(err.is_server_reply(), "{err}");
+            assert!(err.to_string().contains("empty key"), "{err}");
+            let exists = send(&mut client, raw(&["EXISTS", &graph])).await.unwrap();
+            assert_eq!(exists, Value::Int(0));
+        });
+    }
+
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_an_explain_does_not_run_a_write(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, ProtocolVersion::RESP3).await;
+            let graph = graph_name("explain-write");
+            seed(&mut client, &graph).await;
+            let create = GraphQuery::new(GraphQueryKind::Explain, graph.as_str(), "CREATE (:A)");
+            let plan = client
+                .send_graph_explain(&create.unwrap(), None)
+                .await
+                .unwrap();
+            assert_eq!(plan.root().name, "Commit");
+            let count = run(&mut client, RequestType::GraphQuery, &graph, COUNT_A).await;
+            assert_eq!(rows(count.unwrap()), one_integer(1), "only the seeded node");
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// A Cypher error passes through with the parameter values hidden, as for
+    /// queries.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_an_explain_syntax_error_hides_parameter_values(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, ProtocolVersion::RESP3).await;
+            let graph = graph_name("explain-errors");
+            seed(&mut client, &graph).await;
+            let mut cmd = typed(RequestType::GraphExplain, &graph, "MATCH (a RETURN $secret");
+            for token in ["PARAM", "secret", "S", "hunter2"] {
+                cmd.arg(token);
+            }
+            let err = send(&mut client, cmd).await.unwrap_err();
+            assert!(err.is_server_reply(), "{err}");
+            let text = err.to_string();
+            assert!(text.contains("errCtx: CYPHER … MATCH (a"), "{err}");
+            assert!(!text.contains("hunter2"), "{err}");
+            delete(&mut client, &graph).await;
+        });
+    }
 }
 
 /// The schema cache, against a mock server that checks the exact command:

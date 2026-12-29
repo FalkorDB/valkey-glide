@@ -956,6 +956,14 @@ fn get_timeout_from_cmd_arg(
     }
 }
 
+/// `err` for a graph command whose query argument starts with a
+/// `prefix_len`-byte parameter prefix, with the parameter values hidden from
+/// a server error that quotes the query.
+fn hide_graph_parameters(cmd: &Cmd, prefix_len: usize, err: RedisError) -> RedisError {
+    let query = cmd.arg_idx(2).and_then(|text| text.get(prefix_len..));
+    crate::graph::hide_parameter_values(err, prefix_len, query.unwrap_or_default())
+}
+
 /// The wait for a graph query that sends FalkorDB's `TIMEOUT <ms>`: that, plus
 /// the margin blocking commands get. Typed and raw queries alike.
 ///
@@ -1897,10 +1905,7 @@ impl Client {
             // A typed graph call: core completes the server command and decodes
             // the reply. One flag check; raw `GRAPH.*` commands aren't marked.
             if cmd.is_typed_graph_call() {
-                return self
-                    .send_typed_graph_call(cmd, routing)
-                    .await
-                    .map(crate::graph::GraphReply::into_value);
+                return self.send_typed_graph_call(cmd, routing).await;
             }
             // The uppercased command name, computed once (on the stack) and reused
             // by every name-based check below instead of one `Routable::command()`
@@ -1955,32 +1960,124 @@ impl Client {
     /// connection error, a timeout (the query may have run), a read-only
     /// client. The two `ClientError`s differ only in their message until the
     /// bindings get their own error codes (#8280).
+    ///
+    /// An explain query is refused (`ClientError`, not sent): send it with
+    /// [`Self::send_graph_explain`].
     pub async fn send_graph_command(
         &mut self,
         query: &crate::graph::GraphQuery,
         routing: Option<SingleNodeRoutingInfo>,
     ) -> RedisResult<crate::graph::GraphReply> {
-        let mut cmd = query.to_cmd();
+        if query.kind().returns_plan() {
+            return Err(crate::graph::GraphError::Invalid(format!(
+                "send_graph_command takes a GRAPH.QUERY or GRAPH.RO_QUERY query, got {}; \
+                 send it with send_graph_explain",
+                query.kind().command_name()
+            ))
+            .into());
+        }
+        let (mut cmd, prefix_len) = self.admit_graph_query(query).await?;
+        self.send_graph_query(&mut cmd, routing.map(RoutingInfo::SingleNode), prefix_len)
+            .await
+    }
+
+    /// Sends `GRAPH.EXPLAIN` for a [`crate::graph::GraphQueryKind::Explain`]
+    /// query and returns the plan, without running the query. Without
+    /// `routing` it goes to the graph's primary; FalkorDB refuses it on a
+    /// replica, as it flags it as a write.
+    ///
+    /// # Errors
+    ///
+    /// Nothing runs on the server in any of them, so sending it again is
+    /// safe once the cause is fixed:
+    ///
+    /// - **Not sent**, `ClientError`: a query of another kind ("Invalid typed
+    ///   graph command"), or a raw `MULTI` is open ("Unsupported typed graph
+    ///   command").
+    /// - **Sent and queued**, `ClientError` "Typed graph command queued in a
+    ///   transaction": `EXEC` will run it and return its raw reply.
+    /// - **Undecodable**, `TypeError` "GRAPH.EXPLAIN reached the server, which
+    ///   ran nothing, …": a reply that isn't a plan this version can read; the
+    ///   error names the line's position, never its text.
+    /// - **The server's own error**, unchanged: a Cypher error (with
+    ///   parameter values hidden, as for queries), "Invalid graph operation on
+    ///   empty key" for a graph that doesn't exist, which it doesn't create.
+    ///
+    /// It can also fail as any command does ([`Self::send_command`]): a
+    /// connection error, a timeout, a client that was closed.
+    pub async fn send_graph_explain(
+        &mut self,
+        query: &crate::graph::GraphQuery,
+        routing: Option<SingleNodeRoutingInfo>,
+    ) -> RedisResult<crate::graph::Plan> {
+        self.send_graph_plan(
+            query,
+            crate::graph::GraphQueryKind::Explain,
+            "send_graph_explain",
+            routing,
+        )
+        .await
+        .and_then(|reply| Ok(crate::graph::Plan::from_reply(reply)?))
+    }
+
+    /// Sends a plan query of `kind` for `method` and returns
+    /// the raw reply, for the caller to parse.
+    async fn send_graph_plan(
+        &mut self,
+        query: &crate::graph::GraphQuery,
+        kind: crate::graph::GraphQueryKind,
+        method: &str,
+        routing: Option<SingleNodeRoutingInfo>,
+    ) -> RedisResult<Value> {
+        if query.kind() != kind {
+            return Err(crate::graph::GraphError::Invalid(format!(
+                "{method} takes a {} query, got {}",
+                kind.command_name(),
+                query.kind().command_name()
+            ))
+            .into());
+        }
+        let (mut cmd, prefix_len) = self.admit_graph_query(query).await?;
+        self.send_admitted_graph_command(&mut cmd, routing.map(RoutingInfo::SingleNode), prefix_len)
+            .await
+    }
+
+    /// Builds `query`'s server command and runs the checks before sending it.
+    /// Returns the command and the length of its parameter prefix.
+    async fn admit_graph_query(
+        &mut self,
+        query: &crate::graph::GraphQuery,
+    ) -> RedisResult<(Cmd, usize)> {
+        let cmd = query.to_cmd();
         let prefix_len = cmd
             .arg_idx(2)
             .map_or(0, |text| text.len() - query.query().len());
         self.admit(&cmd).await?;
         self.refuse_graph_query_in_multi()?;
-        self.send_graph_query(&mut cmd, routing.map(RoutingInfo::SingleNode), prefix_len)
-            .await
+        Ok((cmd, prefix_len))
     }
 
     /// The graph hook for a marked command from the bindings, already
-    /// admitted: checks and completes it, then sends it.
+    /// admitted: checks and completes it, then sends it. Returns the bindings'
+    /// form: a query's tagged reply, or an explain's flat plan.
     async fn send_typed_graph_call(
         &mut self,
         cmd: &mut Cmd,
         routing: Option<RoutingInfo>,
-    ) -> RedisResult<crate::graph::GraphReply> {
+    ) -> RedisResult<Value> {
         // First, so a refused command is left as it was given.
         self.refuse_graph_query_in_multi()?;
-        let prefix_len = crate::graph::prepare(cmd, routing.as_ref())?;
-        self.send_graph_query(cmd, routing, prefix_len).await
+        let (kind, prefix_len) = crate::graph::prepare(cmd, routing.as_ref())?;
+        if !kind.returns_plan() {
+            return self
+                .send_graph_query(cmd, routing, prefix_len)
+                .await
+                .map(crate::graph::GraphReply::into_value);
+        }
+        let reply = self
+            .send_admitted_graph_command(cmd, routing, prefix_len)
+            .await?;
+        Ok(crate::graph::Plan::from_reply(reply)?.into_value())
     }
 
     /// Refuses a typed graph call while a raw `MULTI` is open: the server
@@ -2019,24 +2116,36 @@ impl Client {
         let sent = self.graph_schemas.get(database, graph(cmd));
         let sent_hash = sent.as_ref().map_or(0, |names| names.hash());
         cmd.arg("SCHEMA_HASH").arg(sent_hash);
-        let cmd_name = CmdName::of(cmd);
-        let hide = |cmd: &Cmd, err: RedisError| {
-            let query = cmd.arg_idx(2).and_then(|text| text.get(prefix_len..));
-            let query = query.unwrap_or_default();
-            crate::graph::hide_parameter_values(err, prefix_len, query)
-        };
-        let reply = match self.send_command_ungated(cmd, cmd_name, routing).await {
-            Ok(reply) => reply,
-            Err(err) => return Err(hide(cmd, err)),
-        };
-        // The callers' open-MULTI refusal reads client-side tracking, which can
-        // miss an open transaction; the server's `QUEUED` is the proof.
-        crate::graph::refuse_queued(&reply)?;
+        let reply = self
+            .send_admitted_graph_command(cmd, routing, prefix_len)
+            .await?;
         let schemas = &self.graph_schemas;
         crate::graph::decode_reply(reply, true, sent.as_ref(), |names| {
             schemas.offer(database, graph(cmd), sent_hash, names)
         })
-        .map_err(|err| hide(cmd, err.into()))
+        .map_err(|err| hide_graph_parameters(cmd, prefix_len, err.into()))
+    }
+
+    /// The one step every typed graph call shares once its command is built
+    /// and admitted: send it, hide the parameter values from a server error
+    /// that quotes the query (whose first `prefix_len` bytes are the
+    /// parameter prefix), and refuse a `QUEUED` reply. Returns the raw reply
+    /// for the caller to decode.
+    async fn send_admitted_graph_command(
+        &mut self,
+        cmd: &mut Cmd,
+        routing: Option<RoutingInfo>,
+        prefix_len: usize,
+    ) -> RedisResult<Value> {
+        let cmd_name = CmdName::of(cmd);
+        let reply = match self.send_command_ungated(cmd, cmd_name, routing).await {
+            Ok(reply) => reply,
+            Err(err) => return Err(hide_graph_parameters(cmd, prefix_len, err)),
+        };
+        // The callers' open-MULTI refusal reads client-side tracking, which can
+        // miss an open transaction; the server's `QUEUED` is the proof.
+        crate::graph::refuse_queued(&reply)?;
+        Ok(reply)
     }
 
     /// Record what an admitted command may change on the connection, for the
@@ -6698,30 +6807,70 @@ mod tests {
         cmd
     }
 
-    /// A typed call is refused while a raw MULTI is open, on both paths, and
-    /// before anything else runs: the bindings' command is left as given.
+    /// Which Rust graph method a test calls.
+    #[derive(Clone, Copy, Debug)]
+    enum RustGraphMethod {
+        Command,
+        Explain,
+    }
+
+    /// Calls `method` with a query of `kind` on `client` and returns its error.
+    fn graph_method_error(
+        client: &mut Client,
+        method: RustGraphMethod,
+        kind: crate::graph::GraphQueryKind,
+    ) -> redis::RedisError {
+        let query = crate::graph::GraphQuery::new(kind, "g", "RETURN 1").unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            match method {
+                RustGraphMethod::Command => client.send_graph_command(&query, None).await.map(drop),
+                RustGraphMethod::Explain => client.send_graph_explain(&query, None).await.map(drop),
+            }
+        })
+        .unwrap_err()
+    }
+
+    /// A typed call is refused while a raw MULTI is open, on each Rust method,
+    /// before anything is sent.
+    #[rstest::rstest]
+    #[case::query(RustGraphMethod::Command, crate::graph::GraphQueryKind::Query)]
+    #[case::explain(RustGraphMethod::Explain, crate::graph::GraphQueryKind::Explain)]
+    fn test_a_rust_graph_call_is_refused_while_a_raw_multi_is_open(
+        #[case] method: RustGraphMethod,
+        #[case] kind: crate::graph::GraphQueryKind,
+    ) {
+        let mut client = create_test_client();
+        client
+            .multi_active
+            .store(true, std::sync::atomic::Ordering::Release);
+        let err = graph_method_error(&mut client, method, kind);
+        assert_eq!(err.kind(), redis::ErrorKind::ClientError, "{err}");
+        assert!(
+            err.to_string().contains("while a raw MULTI is open"),
+            "{err}"
+        );
+        assert!(client.is_lazy(), "nothing was sent");
+    }
+
+    /// The bindings' path refuses it too, before anything else runs: the
+    /// command is left as given.
     #[test]
     fn test_a_typed_graph_call_is_refused_while_a_raw_multi_is_open() {
-        use crate::graph::{GraphQuery, GraphQueryKind};
-        use std::sync::atomic::Ordering;
         let mut client = create_test_client();
-        client.multi_active.store(true, Ordering::Release);
+        client
+            .multi_active
+            .store(true, std::sync::atomic::Ordering::Release);
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let query = GraphQuery::new(GraphQueryKind::Query, "g", "RETURN 1").unwrap();
         let mut marked = marked_graph_query();
-        let errors = [
-            rt.block_on(client.send_graph_command(&query, None))
-                .unwrap_err(),
-            rt.block_on(client.send_command(&mut marked, None))
-                .unwrap_err(),
-        ];
-        for err in errors {
-            assert_eq!(err.kind(), redis::ErrorKind::ClientError, "{err}");
-            assert!(
-                err.to_string().contains("while a raw MULTI is open"),
-                "{err}"
-            );
-        }
+        let err = rt
+            .block_on(client.send_command(&mut marked, None))
+            .unwrap_err();
+        assert_eq!(err.kind(), redis::ErrorKind::ClientError, "{err}");
+        assert!(
+            err.to_string().contains("while a raw MULTI is open"),
+            "{err}"
+        );
         assert_eq!(marked.args_iter().count(), 3, "nothing was appended");
         assert!(client.is_lazy(), "nothing was sent");
     }
@@ -6745,24 +6894,53 @@ mod tests {
         assert!(client.is_lazy(), "nothing was sent");
     }
 
-    /// `send_graph_command` calls `admit`, the checks `send_command` runs, before
-    /// its open-MULTI refusal. With `multi_active` set, only `admit` can answer
-    /// `ClientClosed`: without it the MULTI refusal answers first, and the
-    /// discarded check in `get_or_initialize_client` is never reached.
-    #[test]
-    fn test_send_graph_command_is_refused_on_a_discarded_pool_client() {
-        use crate::graph::{GraphQuery, GraphQueryKind};
+    /// The Rust graph methods call `admit`, the checks `send_command` runs,
+    /// before their open-MULTI refusal. With `multi_active` set, only `admit`
+    /// can answer `ClientClosed`: without it the MULTI refusal answers first,
+    /// and the discarded check in `get_or_initialize_client` is never reached.
+    #[rstest::rstest]
+    #[case::query(RustGraphMethod::Command, crate::graph::GraphQueryKind::RoQuery)]
+    #[case::explain(RustGraphMethod::Explain, crate::graph::GraphQueryKind::Explain)]
+    fn test_a_rust_graph_call_is_refused_on_a_discarded_pool_client(
+        #[case] method: RustGraphMethod,
+        #[case] kind: crate::graph::GraphQueryKind,
+    ) {
         let mut client = create_test_client();
         client.mark_pool_discarded();
         client
             .multi_active
             .store(true, std::sync::atomic::Ordering::Release);
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let query = GraphQuery::new(GraphQueryKind::RoQuery, "g", "RETURN 1").unwrap();
-        let err = rt
-            .block_on(client.send_graph_command(&query, None))
-            .unwrap_err();
+        let err = graph_method_error(&mut client, method, kind);
         assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "{err}");
+    }
+
+    /// Each Rust graph method takes only its own kinds, refused before
+    /// anything else runs.
+    #[rstest::rstest]
+    #[case::command_given_explain(
+        RustGraphMethod::Command,
+        crate::graph::GraphQueryKind::Explain,
+        "send_graph_command takes a GRAPH.QUERY or GRAPH.RO_QUERY query, got GRAPH.EXPLAIN"
+    )]
+    #[case::explain_given_query(
+        RustGraphMethod::Explain,
+        crate::graph::GraphQueryKind::Query,
+        "send_graph_explain takes a GRAPH.EXPLAIN query, got GRAPH.QUERY"
+    )]
+    fn test_a_graph_query_of_another_kind_is_refused(
+        #[case] method: RustGraphMethod,
+        #[case] kind: crate::graph::GraphQueryKind,
+        #[case] text: &str,
+    ) {
+        let mut client = create_test_client();
+        let err = graph_method_error(&mut client, method, kind);
+        assert_eq!(err.kind(), redis::ErrorKind::ClientError, "{err}");
+        let shown = err.to_string();
+        assert!(
+            shown.starts_with("Invalid typed graph command") && shown.contains(text),
+            "{err}"
+        );
+        assert!(client.is_lazy(), "nothing was sent");
     }
 
     #[test]
