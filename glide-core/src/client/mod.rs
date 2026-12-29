@@ -956,6 +956,15 @@ fn get_timeout_from_cmd_arg(
     }
 }
 
+/// `err` for a graph command whose query argument starts with a
+/// `prefix_len`-byte parameter prefix, with the parameter values hidden from
+/// a server error that quotes the query. With `prefix_len` 0 (no parameters)
+/// it returns `err` unchanged.
+fn hide_graph_parameters(cmd: &Cmd, prefix_len: usize, err: RedisError) -> RedisError {
+    let query = cmd.arg_idx(2).and_then(|text| text.get(prefix_len..));
+    crate::graph::hide_parameter_values(err, prefix_len, query.unwrap_or_default())
+}
+
 /// The wait for a graph query that sends FalkorDB's `TIMEOUT <ms>`: that, plus
 /// the margin blocking commands get. Typed and raw queries alike.
 ///
@@ -1961,8 +1970,7 @@ impl Client {
         let prefix_len = cmd
             .arg_idx(2)
             .map_or(0, |text| text.len() - query.query().len());
-        self.admit(&cmd).await?;
-        self.refuse_graph_query_in_multi()?;
+        self.admit_typed_graph_call(&cmd).await?;
         self.send_graph_query(&mut cmd, routing.map(RoutingInfo::SingleNode), prefix_len)
             .await
     }
@@ -2029,23 +2037,37 @@ impl Client {
             .map(drop)
     }
 
-    /// The graph hook for a marked command, already admitted: checks and
-    /// completes it, then sends it. Returns what `send_command` returns the
-    /// bindings: a query's tagged form, or `OK` for a delete or a copy.
+    /// The checks before a typed graph call from a Rust method is sent: the
+    /// ones every command passes ([`Self::admit`]), then the open-`MULTI`
+    /// refusal, in that order, so a discarded pool client still answers
+    /// `ClientClosed`.
+    async fn admit_typed_graph_call(&mut self, cmd: &Cmd) -> RedisResult<()> {
+        self.admit(cmd).await?;
+        self.refuse_typed_graph_call_in_multi()
+    }
+
+    /// The graph hook for a marked command from the bindings, already
+    /// admitted: checks and completes it, sends it, and returns what
+    /// `send_command` returns the bindings. The one dispatcher for every
+    /// typed call: [`crate::graph::TypedGraphCall::of`] picks the arm.
     async fn send_typed_graph_call(
         &mut self,
         cmd: &mut Cmd,
         routing: Option<RoutingInfo>,
     ) -> RedisResult<Value> {
         // First, so a refused command is left as it was given.
-        self.refuse_graph_query_in_multi()?;
+        self.refuse_typed_graph_call_in_multi()?;
         if let Some(call) = crate::graph::LifecycleCall::of(cmd) {
             return self.send_lifecycle_call(call, cmd, routing).await;
         }
-        let prefix_len = crate::graph::prepare(cmd, routing.as_ref())?;
-        self.send_graph_query(cmd, routing, prefix_len)
-            .await
-            .map(crate::graph::GraphReply::into_value)
+        match crate::graph::TypedGraphCall::of(cmd)? {
+            crate::graph::TypedGraphCall::Query(kind) => {
+                let prefix_len = crate::graph::prepare(kind, cmd, routing.as_ref())?;
+                self.send_graph_query(cmd, routing, prefix_len)
+                    .await
+                    .map(crate::graph::GraphReply::into_value)
+            }
+        }
     }
 
     /// Sends a delete or a copy as given, once its arguments pass the check.
@@ -2069,9 +2091,9 @@ impl Client {
     }
 
     /// Refuses a typed graph call while a raw `MULTI` is open: the server
-    /// would only queue the query, and `EXEC` would return its reply
+    /// would only queue the command, and `EXEC` would return its reply
     /// undecoded.
-    fn refuse_graph_query_in_multi(&self) -> RedisResult<()> {
+    fn refuse_typed_graph_call_in_multi(&self) -> RedisResult<()> {
         if self.multi_active.load(Ordering::Acquire) {
             return Err(crate::graph::GraphError::Unsupported(
                 crate::graph::UnsupportedPlace::OpenMulti,
@@ -2104,24 +2126,37 @@ impl Client {
         let sent = self.graph_schemas.get(database, graph(cmd));
         let sent_hash = sent.as_ref().map_or(0, |names| names.hash());
         cmd.arg("SCHEMA_HASH").arg(sent_hash);
-        let cmd_name = CmdName::of(cmd);
-        let hide = |cmd: &Cmd, err: RedisError| {
-            let query = cmd.arg_idx(2).and_then(|text| text.get(prefix_len..));
-            let query = query.unwrap_or_default();
-            crate::graph::hide_parameter_values(err, prefix_len, query)
-        };
-        let reply = match self.send_command_ungated(cmd, cmd_name, routing).await {
-            Ok(reply) => reply,
-            Err(err) => return Err(hide(cmd, err)),
-        };
-        // The callers' open-MULTI refusal reads client-side tracking, which can
-        // miss an open transaction; the server's `QUEUED` is the proof.
-        crate::graph::refuse_queued(&reply)?;
+        let reply = self
+            .send_admitted_graph_command(cmd, routing, prefix_len)
+            .await?;
         let schemas = &self.graph_schemas;
         crate::graph::decode_reply(reply, true, sent.as_ref(), |names| {
             schemas.offer(database, graph(cmd), sent_hash, names)
         })
-        .map_err(|err| hide(cmd, err.into()))
+        .map_err(|err| hide_graph_parameters(cmd, prefix_len, err.into()))
+    }
+
+    /// The send step for a single-node typed call whose command may carry
+    /// parameters, once the command is built and admitted: send it, hide the
+    /// parameter values from a server error that quotes the query (whose
+    /// first `prefix_len` bytes are the parameter prefix, 0 for none), and
+    /// refuse a `QUEUED` reply. Returns the raw reply for the caller to
+    /// decode.
+    async fn send_admitted_graph_command(
+        &mut self,
+        cmd: &mut Cmd,
+        routing: Option<RoutingInfo>,
+        prefix_len: usize,
+    ) -> RedisResult<Value> {
+        let cmd_name = CmdName::of(cmd);
+        let reply = match self.send_command_ungated(cmd, cmd_name, routing).await {
+            Ok(reply) => reply,
+            Err(err) => return Err(hide_graph_parameters(cmd, prefix_len, err)),
+        };
+        // The callers' open-MULTI refusal reads client-side tracking, which can
+        // miss an open transaction; the server's `QUEUED` is the proof.
+        crate::graph::refuse_queued(&reply)?;
+        Ok(reply)
     }
 
     /// Record what an admitted command may change on the connection, for the
@@ -6538,7 +6573,7 @@ mod tests {
         ] {
             cmd.arg(arg);
         }
-        crate::graph::prepare(&mut cmd, None).unwrap();
+        crate::graph::prepare(crate::graph::GraphQueryKind::Query, &mut cmd, None).unwrap();
         assert_eq!(
             get_request_timeout(&cmd, Duration::from_millis(250)).unwrap(),
             Some(
@@ -6845,10 +6880,32 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.kind(), redis::ErrorKind::ClientError, "{err}");
             assert!(
-                err.to_string().contains("route it to a single node"),
+                err.to_string()
+                    .contains("a typed graph command goes to one node; route it to a single node"),
                 "{err}"
             );
         }
+        assert!(client.is_lazy(), "nothing was sent");
+    }
+
+    /// A marked command whose name no typed call has is refused by the
+    /// dispatcher before anything is sent, and left as it was given.
+    #[test]
+    fn test_a_marked_command_that_is_no_typed_graph_call_is_refused_unchanged() {
+        let mut client = create_test_client();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut marked = redis::cmd("GRAPH.NOPE");
+        marked.set_typed_graph_call(true);
+        marked.arg("g");
+        let err = rt
+            .block_on(client.send_command(&mut marked, None))
+            .unwrap_err();
+        assert_eq!(err.kind(), redis::ErrorKind::ClientError, "{err}");
+        assert!(
+            err.to_string().contains("not a typed graph command"),
+            "{err}"
+        );
+        assert_eq!(marked.args_iter().count(), 2, "left as given");
         assert!(client.is_lazy(), "nothing was sent");
     }
 

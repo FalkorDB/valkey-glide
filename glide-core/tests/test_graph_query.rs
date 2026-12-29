@@ -1480,7 +1480,7 @@ mod graph_query {
                 .await
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ClientError, "{err}");
-            assert!(err.to_string().contains("queued the query"), "{err}");
+            assert!(err.to_string().contains("queued the command"), "{err}");
             // The transaction was still open, and discarding it drops the query.
             assert_eq!(
                 send(&mut client, raw(&["DISCARD"])).await.unwrap(),
