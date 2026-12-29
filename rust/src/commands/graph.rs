@@ -122,6 +122,36 @@
 //!
 //! Graph queries can't be added to a pipeline yet; send raw `GRAPH.*`
 //! commands there.
+//!
+//! [`GraphCommands::graph_create_index`], [`GraphCommands::graph_drop_index`]
+//! and [`GraphCommands::graph_list_indices`] manage range indexes. Labels,
+//! relationship types and property keys are checked names: [`node!`](crate::node),
+//! [`edge!`](crate::edge), [`prop!`](crate::prop) and [`props!`](crate::props)
+//! check literal names at compile time, and [`Label::new`], [`RelType::new`]
+//! and [`PropKey::new`] names known only at run time. Full-text, vector and
+//! CCH indexes come in a later version; the listing shows full-text and
+//! vector indexes as [`Index::Unsupported`].
+//!
+//! ```rust,no_run
+//! use glide::commands::graph::GraphCommands;
+//! use glide::commands::graph::{Entity, Index, Label, PropKey};
+//! use glide::{node, props};
+//! # async fn demo(client: glide::GlideClient, user_label: String) -> glide::ValkeyResult<()> {
+//! client
+//!     .graph_create_index("social", Index::range(node!("Person"), props!["name", "age"]))
+//!     .await?;
+//! let on = Entity::node(Label::new(user_label)?);
+//! client
+//!     .graph_create_index("social", Index::range(on, [PropKey::new("email")?]))
+//!     .await?;
+//! for listed in client.graph_list_indices("social").await? {
+//!     println!("{:?}: {:?}", listed.index, listed.status);
+//!     if let Index::Range(_) = listed.index {
+//!         client.graph_drop_index("social", &listed).await?; // a listed index drops as is
+//!     }
+//! }
+//! # Ok(()) }
+//! ```
 
 use crate::ValkeyResult;
 use crate::error::GlideError;
@@ -132,8 +162,12 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 mod entities;
+mod index;
 mod params;
 pub use entities::{Edge, EdgeId, Node, NodeId, Path, Properties};
+pub use index::{
+    Entity, GraphIndex, Index, IndexStatus, Label, PropKey, RangeIndex, RelType, UnsupportedIndex,
+};
 #[doc(hidden)]
 pub use params::check_param_name;
 pub use params::{GraphParam, GraphParams};
@@ -196,14 +230,7 @@ impl GraphRequest {
             params,
             server_timeout,
         } = options;
-        // A `ToSingleValkeyArg` writes exactly one argument; refuse rather
-        // than send an empty name if an implementation breaks that.
-        let mut args = graph.to_valkey_args().into_iter();
-        let (Some(graph), None) = (args.next(), args.next()) else {
-            return Err(GlideError::Request(
-                "a graph name must be exactly one argument".into(),
-            ));
-        };
+        let graph = single_arg(graph)?;
         let mut query =
             GraphQuery::new(kind, graph, query).map_err(GlideError::from_redis_error)?;
         if !params.is_empty() {
@@ -217,9 +244,49 @@ impl GraphRequest {
         Ok(GraphRequest { query })
     }
 
+    /// The query that creates `index` on `graph`. Core checks the index and
+    /// the graph name, refusing an unsupported index.
+    fn create_index<K: ToSingleValkeyArg>(graph: K, index: Index) -> ValkeyResult<Self> {
+        let graph = single_arg(graph)?;
+        let query = index.into_core()?.create_query(graph);
+        Ok(GraphRequest {
+            query: query.map_err(GlideError::from_redis_error)?,
+        })
+    }
+
+    /// The query that drops `index` from `graph`, checked as
+    /// [`Self::create_index`] checks it.
+    fn drop_index<K: ToSingleValkeyArg>(graph: K, index: Index) -> ValkeyResult<Self> {
+        let graph = single_arg(graph)?;
+        let query = index.into_core()?.drop_query(graph);
+        Ok(GraphRequest {
+            query: query.map_err(GlideError::from_redis_error)?,
+        })
+    }
+
+    /// The query that lists `graph`'s indexes.
+    fn list_indices<K: ToSingleValkeyArg>(graph: K) -> ValkeyResult<Self> {
+        let query = glide_core::graph::list_indices_query(single_arg(graph)?)
+            .map_err(GlideError::from_redis_error)?;
+        Ok(GraphRequest { query })
+    }
+
     pub(crate) fn into_query(self) -> GraphQuery {
         self.query
     }
+}
+
+/// The one argument a graph name writes. A `ToSingleValkeyArg` writes exactly
+/// one; refuse rather than send an empty name if an implementation breaks
+/// that.
+fn single_arg<K: ToSingleValkeyArg>(graph: K) -> ValkeyResult<Vec<u8>> {
+    let mut args = graph.to_valkey_args().into_iter();
+    let (Some(graph), None) = (args.next(), args.next()) else {
+        return Err(GlideError::Request(
+            "a graph name must be exactly one argument".into(),
+        ));
+    };
+    Ok(graph)
 }
 
 /// Options for [`GraphCommands::graph_query`] and
@@ -299,6 +366,60 @@ pub trait GraphCommands: GraphDispatch + Sync {
         let request = GraphRequest::new(GraphQueryKind::RoQuery, graph, query, options)?;
         self.graph_client().query(request).await
     }
+
+    /// Creates an index on `graph` (`CREATE INDEX` through `GRAPH.QUERY`),
+    /// creating the graph if it doesn't exist. FalkorDB creates the index of
+    /// every property, or none: one that exists already fails the call with
+    /// FalkorDB's error, which can name the label and the properties. It
+    /// returns before the index is built; [`Self::graph_list_indices`] shows
+    /// its progress.
+    ///
+    /// Refused before sending, with a [`GlideError::Request`] that gives
+    /// positions and never names: a range index with no properties or one
+    /// given twice, a listed name that can't be written, an
+    /// [`Index::Unsupported`], or a graph name with a NUL byte.
+    async fn graph_create_index<K: ToSingleValkeyArg + Send>(
+        &self,
+        graph: K,
+        index: impl Into<Index> + Send,
+    ) -> ValkeyResult<()> {
+        let request = GraphRequest::create_index(graph, index.into())?;
+        self.graph_client().reply(request).await.map(drop)
+    }
+
+    /// Drops an index from `graph` (`DROP INDEX` through `GRAPH.QUERY`).
+    /// FalkorDB drops the index of every property, or none: one without an
+    /// index fails the call with FalkorDB's error. A listed index drops as
+    /// is, `client.graph_drop_index(graph, &listed)`, and holds every range
+    /// index on its label or type. On a graph that doesn't exist the call
+    /// fails, and FalkorDB 6.4 still creates the graph, empty.
+    ///
+    /// Refused before sending as [`Self::graph_create_index`] refuses.
+    async fn graph_drop_index<K: ToSingleValkeyArg + Send>(
+        &self,
+        graph: K,
+        index: impl Into<Index> + Send,
+    ) -> ValkeyResult<()> {
+        let request = GraphRequest::drop_index(graph, index.into())?;
+        self.graph_client().reply(request).await.map(drop)
+    }
+
+    /// Lists `graph`'s indexes (`CALL db.indexes()` through
+    /// `GRAPH.RO_QUERY`): one [`GraphIndex`] per label or type and kind. An
+    /// index this client can't create or drop yet (full-text, vector) is
+    /// listed as [`Index::Unsupported`]. A graph that doesn't exist fails
+    /// with FalkorDB's error, and isn't created. It follows the client's
+    /// read-from setting, so a replica may not list an index just created.
+    ///
+    /// A reply this client can't read fails with a [`GlideError::Request`]
+    /// that never shows a name (core's errors give the row's position).
+    async fn graph_list_indices<K: ToSingleValkeyArg + Send>(
+        &self,
+        graph: K,
+    ) -> ValkeyResult<Vec<GraphIndex>> {
+        let request = GraphRequest::list_indices(graph)?;
+        index::indexes_from_reply(self.graph_client().reply(request).await?)
+    }
 }
 
 impl<T: GraphDispatch + Sync + ?Sized> GraphCommands for T {}
@@ -338,6 +459,32 @@ pub trait GraphCommandsSync: GraphDispatchSync {
     ) -> ValkeyResult<GraphResult> {
         let request = GraphRequest::new(GraphQueryKind::RoQuery, graph, query, options)?;
         crate::sync::block_on(self.graph_client().query(request))
+    }
+
+    /// Blocking [`GraphCommands::graph_create_index`].
+    fn graph_create_index<K: ToSingleValkeyArg>(
+        &self,
+        graph: K,
+        index: impl Into<Index>,
+    ) -> ValkeyResult<()> {
+        let request = GraphRequest::create_index(graph, index.into())?;
+        crate::sync::block_on(self.graph_client().reply(request)).map(drop)
+    }
+
+    /// Blocking [`GraphCommands::graph_drop_index`].
+    fn graph_drop_index<K: ToSingleValkeyArg>(
+        &self,
+        graph: K,
+        index: impl Into<Index>,
+    ) -> ValkeyResult<()> {
+        let request = GraphRequest::drop_index(graph, index.into())?;
+        crate::sync::block_on(self.graph_client().reply(request)).map(drop)
+    }
+
+    /// Blocking [`GraphCommands::graph_list_indices`].
+    fn graph_list_indices<K: ToSingleValkeyArg>(&self, graph: K) -> ValkeyResult<Vec<GraphIndex>> {
+        let request = GraphRequest::list_indices(graph)?;
+        index::indexes_from_reply(crate::sync::block_on(self.graph_client().reply(request))?)
     }
 }
 
@@ -480,21 +627,24 @@ fn convert_rows_with<T>(
         .map(|(row, r)| {
             row.into_iter()
                 .zip(1..)
-                .map(|(value, c)| convert(value).map_err(|d| undecodable(r, c, d)))
+                .map(|(value, c)| {
+                    convert(value).map_err(|d| undecodable(format!("row {r}, column {c}: {d}")))
+                })
                 .collect()
         })
         .collect()
 }
 
-/// The error for a cell that doesn't convert, worded as core's error for a
-/// reply it can't decode: the query ran on the server, so a write was
-/// applied. It names the row and the column by position, from 1, never the
-/// value or the column name, which can hold user data.
-fn undecodable(row: usize, column: usize, detail: &str) -> GlideError {
+/// The error for a reply this client can't convert, worded as core's error
+/// for a reply it can't decode: the command ran on the server, so a write
+/// was applied. The caller's `detail` says where, by position (a cell's row
+/// and column, from 1), never the value or a column name, which can hold
+/// user data.
+fn undecodable(detail: String) -> GlideError {
     GlideError::from_redis_error(redis::RedisError::from((
         redis::ErrorKind::TypeError,
-        "The graph query ran on the server, but its reply could not be decoded",
-        format!("row {row}, column {column}: {detail}"),
+        "The graph command ran on the server, but its reply could not be decoded",
+        detail,
     )))
 }
 
@@ -1167,7 +1317,7 @@ mod tests {
         assert_eq!(
             text,
             &format!(
-                "The graph query ran on the server, but its reply could not be decoded - \
+                "The graph command ran on the server, but its reply could not be decoded - \
                  TypeError: row 2, column 2: {NO_CLIENT_TYPE}"
             )
         );
@@ -1200,13 +1350,77 @@ mod tests {
         let GlideError::Request(core) = GlideError::from_redis_error(core) else {
             panic!("core's decode error is a request error");
         };
-        let GlideError::Request(ours) = undecodable(1, 1, NO_CLIENT_TYPE) else {
+        let GlideError::Request(ours) = undecodable(format!("row 1, column 1: {NO_CLIENT_TYPE}"))
+        else {
             panic!("a request error");
         };
-        let prefix = "The graph query ran on the server, but its reply could not be decoded - \
+        let prefix = "The graph command ran on the server, but its reply could not be decoded - \
                       TypeError: row 1, column 1: ";
         assert!(core.starts_with(prefix), "{core}");
         assert_eq!(ours, format!("{prefix}{NO_CLIENT_TYPE}"));
+    }
+
+    /// The shared fixture files (glide-core/tests/graph_fixtures) whose name
+    /// starts with `prefix`, sorted; `None` outside the repository.
+    ///
+    /// Read at run time: the fixtures live in glide-core, outside this crate,
+    /// so `include_str!` would break building the published crate's tests.
+    /// They are always there in the repository, which `tests/` (not packaged)
+    /// marks; only an unpacked crate skips.
+    pub(super) fn fixture_files(prefix: &str) -> Option<Vec<std::path::PathBuf>> {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = manifest.join("../glide-core/tests/graph_fixtures");
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) if !manifest.join("tests").is_dir() => {
+                eprintln!("skipped: no graph fixtures outside the repository");
+                return None;
+            }
+            Err(e) => panic!("can't read {}: {e}", dir.display()),
+        };
+        let mut paths: Vec<_> = entries
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.extension().is_some_and(|ext| ext == "json")
+                    && path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with(prefix))
+            })
+            .collect();
+        paths.sort();
+        assert!(
+            !paths.is_empty(),
+            "no {prefix}* fixture files in {}",
+            dir.display()
+        );
+        Some(paths)
+    }
+
+    /// A fixture's typed JSON (see the fixtures' README) as a RESP value.
+    pub(super) fn resp(json: &serde_json::Value) -> redis::Value {
+        use redis::Value;
+        let (kind, v) = json.as_object().unwrap().iter().next().unwrap();
+        match kind.as_str() {
+            "nil" => Value::Nil,
+            "int" => Value::Int(v.as_i64().unwrap()),
+            "bulk" => Value::BulkString(v.as_str().unwrap().as_bytes().to_vec().into()),
+            "simple" => Value::SimpleString(v.as_str().unwrap().to_string()),
+            "double" => Value::Double(match v.as_str() {
+                Some(text) => text.parse().unwrap(),
+                None => v.as_f64().unwrap(),
+            }),
+            "bool" => Value::Boolean(v.as_bool().unwrap()),
+            "array" => Value::Array(v.as_array().unwrap().iter().map(resp).collect()),
+            "map" => Value::Map(
+                v.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|pair| (resp(&pair[0]), resp(&pair[1])))
+                    .collect(),
+            ),
+            other => panic!("unknown typed JSON kind {other}"),
+        }
     }
 
     /// Every case of the shared fixtures (glide-core/tests/graph_fixtures),
@@ -1214,56 +1428,13 @@ mod tests {
     /// order of maps, and the statistics each case lists.
     #[test]
     fn fixtures_convert_to_their_expected_values() {
-        use redis::Value;
         use serde_json::Value as Json;
 
-        // Read at run time: the fixtures live in glide-core, outside this
-        // crate, so `include_str!` would break building the published crate's
-        // tests. They are always there in the repository, which `tests/` (not
-        // packaged) marks; only an unpacked crate skips.
-        // Every `*.json` file in the folder, so a fixture file added later
+        // Every `query_*.json` file, so a query fixture file added later
         // reaches this conversion too.
-        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let dir = manifest.join("../glide-core/tests/graph_fixtures");
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(_) if !manifest.join("tests").is_dir() => {
-                eprintln!("skipped: no graph fixtures outside the repository");
-                return;
-            }
-            Err(e) => panic!("can't read {}: {e}", dir.display()),
+        let Some(paths) = fixture_files("query_") else {
+            return;
         };
-        let mut paths: Vec<_> = entries
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-            .collect();
-        paths.sort();
-        assert!(!paths.is_empty(), "no fixture files in {}", dir.display());
-
-        // `server_reply`'s typed JSON (see the fixtures' README).
-        fn resp(json: &Json) -> Value {
-            let (kind, v) = json.as_object().unwrap().iter().next().unwrap();
-            match kind.as_str() {
-                "nil" => Value::Nil,
-                "int" => Value::Int(v.as_i64().unwrap()),
-                "bulk" => Value::BulkString(v.as_str().unwrap().as_bytes().to_vec().into()),
-                "simple" => Value::SimpleString(v.as_str().unwrap().to_string()),
-                "double" => Value::Double(match v.as_str() {
-                    Some(text) => text.parse().unwrap(),
-                    None => v.as_f64().unwrap(),
-                }),
-                "bool" => Value::Boolean(v.as_bool().unwrap()),
-                "array" => Value::Array(v.as_array().unwrap().iter().map(resp).collect()),
-                "map" => Value::Map(
-                    v.as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|pair| (resp(&pair[0]), resp(&pair[1])))
-                        .collect(),
-                ),
-                other => panic!("unknown typed JSON kind {other}"),
-            }
-        }
 
         // An `expected` row value. Maps compare as sets here; the key order
         // check below compares this client's order with core's, and core's

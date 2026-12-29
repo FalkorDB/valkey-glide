@@ -503,6 +503,10 @@ enum RequestType {
     // accepts every request type whose name starts with "Graph" as one.
     GraphQuery                     = 2201;
     GraphRoQuery                   = 2202;
+    // 2203-2209 are reserved for the server-wide graph commands.
+    GraphCreateIndex               = 2210;
+    GraphDropIndex                 = 2211;
+    GraphListIndices               = 2212;
 }
 
 message Command {
