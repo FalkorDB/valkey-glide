@@ -110,10 +110,12 @@ from .commands.server_modules.ft_options.ft_search_options import (
 )
 from .commands.server_modules.graph import (
     Edge,
+    GraphDuration,
     GraphResult,
     GraphStatistics,
     Node,
     Path,
+    Point,
 )
 from .commands.server_modules.json_options import (
     JsonArrIndexOptions,
@@ -368,6 +370,8 @@ __all__ = [
     "Edge",
     "Node",
     "Path",
+    "Point",
+    "GraphDuration",
     "GraphStatistics",
     # Json
     "json_batch",

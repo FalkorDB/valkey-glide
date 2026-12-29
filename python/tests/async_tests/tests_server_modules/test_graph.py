@@ -10,9 +10,10 @@ the ones `utils/start-falkordb-docker.sh` starts do:
 """
 
 import os
+from datetime import date, datetime, time, timezone
 
 import pytest
-from glide import Edge, Node, Path, glide_graph
+from glide import Edge, GraphDuration, Node, Path, Point, glide_graph
 from glide.glide_client import TGlideClient
 from glide_shared.config import ProtocolVersion
 from glide_shared.exceptions import RequestError, TimeoutError
@@ -47,6 +48,46 @@ EVERY_TYPE = {
     "t": (1, "a"),
     "m": {"z": 1, "a b": [2.5], "y": {"x": [None]}},
 }
+# Points, vectors and temporal values have no parameter form: the query builds
+# them from plain parameters. The server keeps 32-bit floats and whole seconds.
+POINT_VECTOR_TEMPORAL = [
+    pytest.param(
+        "CREATE (n:N {v: point($p)}) RETURN n.v",
+        {"p": {"latitude": 32.0705, "longitude": -180.0}},
+        Point(32.070499420166016, -180.0),
+        id="point",
+    ),
+    pytest.param(
+        "CREATE (n:N {v: vecf32($v)}) RETURN n.v",
+        {"v": [0.1, -0.0, 3.0e38]},
+        [0.10000000149011612, -0.0, 3.0000000054977558e38],
+        id="vector",
+    ),
+    pytest.param(
+        "CREATE (n:N {v: localdatetime($s)}) RETURN n.v",
+        {"s": "1969-12-31T23:59:59.5"},
+        datetime(1969, 12, 31, 23, 59, 59, tzinfo=timezone.utc),
+        id="datetime",
+    ),
+    pytest.param(
+        "CREATE (n:N {v: date($s)}) RETURN n.v",
+        {"s": "1900-01-01"},
+        date(1900, 1, 1),
+        id="date",
+    ),
+    pytest.param(
+        "CREATE (n:N {v: localtime($s)}) RETURN n.v",
+        {"s": "23:59:59.999"},
+        time(23, 59, 59),
+        id="time",
+    ),
+    pytest.param(
+        "CREATE (n:N {v: duration($m)}) RETURN n.v",
+        {"m": {"days": -1}},
+        GraphDuration(-86400),
+        id="duration",
+    ),
+]
 # Refused by glide-core before sending, by position, without the value.
 REFUSED = [
     ({"params": {"x": float("nan")}}, "parameter 1: a double must be finite"),
@@ -142,6 +183,21 @@ class TestGraph:
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    @pytest.mark.parametrize("query, params, expected", POINT_VECTOR_TEMPORAL)
+    async def test_graph_point_vector_temporal_values_come_back_typed(
+        self, glide_client: TGlideClient, query: str, params: dict, expected
+    ):
+        await require_graph_module(glide_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        ((value,),) = (
+            await glide_graph.query(glide_client, graph, query, params=params)
+        ).rows
+        assert value == expected
+        assert type(value) is type(expected)
+        assert repr(value) == repr(expected)  # -0.0 and the time zone
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     @pytest.mark.parametrize(
         "read_only, name_suffix, query, error",
         [
@@ -155,14 +211,15 @@ class TestGraph:
                 "graph name can't contain a NUL byte",
                 id="refused",
             ),
-            # A value this binding can't decode yet (core decodes points): the
-            # error says the write ran and names the cell and the tag.
+            # A value this binding can't hold (Python's dates end at year
+            # 9999): the error says the write ran and names the cell.
             pytest.param(
                 False,
                 "",
-                "CREATE (n:N {p: point({latitude: 1, longitude: 2})}) RETURN n.p",
-                "^The graph query ran on the server, but its reply could not be "
-                "decoded - graph row 1, column 1: unknown graph value tag 11$",
+                "CREATE (n:N {d: date('99999-01-01')}) RETURN n.d",
+                "^The graph command ran on the server, but its reply could not be "
+                "decoded - graph row 1, column 1: a date outside Python's years "
+                "1 to 9999$",
                 id="undecodable",
             ),
         ],
@@ -181,6 +238,12 @@ class TestGraph:
         call = glide_graph.ro_query if read_only else glide_graph.query
         with pytest.raises(RequestError, match=error):
             await call(glide_client, graph + name_suffix, query)
+        if "ran on the server" in error:
+            # The write applied, though its result couldn't be decoded.
+            counted = await glide_graph.ro_query(
+                glide_client, graph, "MATCH (n:N) RETURN count(n)"
+            )
+            assert counted.rows == [[1]]
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])

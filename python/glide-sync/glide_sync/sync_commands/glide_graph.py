@@ -17,13 +17,20 @@ Examples:
 Raw `GRAPH.*` commands sent with `custom_command` keep FalkorDB's raw replies.
 
 This version decodes null, string, integer, boolean, double, list and map
-values, and nodes, edges and paths as `Node`, `Edge` and `Path`. A node's or
-an edge's `properties` keep the graph's property-key order: the order in which
-each key first appeared in the graph. The server reuses the IDs of deleted
-entities. A query that returns a point, a vector or a temporal value fails with
-a `RequestError` that gives the cell's row and column by position, counting
-from 1. The query still runs on the server, so a write is applied even when its
-result can't be decoded: return the value's parts (`p.latitude`) instead.
+values, nodes, edges and paths as `Node`, `Edge` and `Path`, points as
+`Point`, 32-bit float vectors as a `list` of `float`, and temporal values as
+`datetime.datetime` (in UTC), `datetime.date`, `datetime.time` and
+`GraphDuration`, in whole seconds. A node's or an edge's `properties` keep the
+graph's property-key order: the order in which each key first appeared in the
+graph. The server reuses the IDs of deleted entities.
+
+FalkorDB takes no parameter of these types: build them in the query from plain
+parameters, `point($p)` with `{"latitude": ..., "longitude": ...}`,
+`vecf32($v)`, `date($s)`, `localdatetime($s)`, `localtime($s)` and
+`duration($m)`. The server keeps dates and datetimes outside years 1 to
+9999, which Python can't hold: a query that returns one fails with a
+`RequestError` that gives the cell's row and column by position, counting from
+1. The query still runs on the server, so a write is applied even then.
 
 Example:
     >>> result = glide_graph.ro_query(client, "social", "MATCH (p:Person) RETURN p")
