@@ -267,18 +267,6 @@ macro_rules! impl_sync_graph_dispatch {
             fn graph_client(&self) -> crate::commands::graph::GraphClient {
                 crate::commands::graph::GraphDispatch::graph_client(&self.inner)
             }
-
-            fn glide_graph_lifecycle(
-                &self,
-                request: crate::commands::graph::GraphLifecycleRequest,
-            ) -> ValkeyResult<()> {
-                runtime().block_on(
-                    crate::commands::graph::GraphDispatch::glide_graph_lifecycle(
-                        &self.inner,
-                        request,
-                    ),
-                )
-            }
         }
     };
 }

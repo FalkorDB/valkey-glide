@@ -127,7 +127,6 @@
 //! and copy whole graphs. On a cluster client a copy's two names must share
 //! a slot, through a hash tag such as `{social}` and `{social}backup`.
 
-use crate::ValkeyFuture;
 use crate::ValkeyResult;
 use crate::error::GlideError;
 use crate::write::ToSingleValkeyArg;
@@ -137,6 +136,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 mod entities;
+mod lifecycle;
 mod params;
 pub use entities::{Edge, EdgeId, Node, NodeId, Path, Properties};
 #[doc(hidden)]
@@ -150,10 +150,6 @@ pub use params::{GraphParam, GraphParams};
 #[sealed::sealed(pub(crate))]
 pub trait GraphDispatch {
     fn graph_client(&self) -> GraphClient;
-
-    /// Sends a delete or a copy to glide-core's `Client::send_graph_delete`
-    /// or `send_graph_copy`.
-    fn glide_graph_lifecycle<'a>(&'a self, request: GraphLifecycleRequest) -> ValkeyFuture<'a, ()>;
 }
 
 /// The one entry point of typed graph calls: a clone of the client's
@@ -372,7 +368,8 @@ pub trait GraphCommands: GraphDispatch + Sync {
     /// ("Invalid graph operation on empty key") or a key of another type
     /// ("Existing: key has wrong Redis type").
     async fn graph_delete<K: ToSingleValkeyArg + Send>(&self, graph: K) -> ValkeyResult<()> {
-        self.glide_graph_lifecycle(GraphLifecycleRequest::delete(graph)?)
+        self.graph_client()
+            .lifecycle(GraphLifecycleRequest::delete(graph)?)
             .await
     }
 
@@ -407,7 +404,8 @@ pub trait GraphCommands: GraphDispatch + Sync {
         source: S,
         destination: D,
     ) -> ValkeyResult<()> {
-        self.glide_graph_lifecycle(GraphLifecycleRequest::copy(source, destination)?)
+        self.graph_client()
+            .lifecycle(GraphLifecycleRequest::copy(source, destination)?)
             .await
     }
 }
@@ -422,8 +420,6 @@ impl<T: GraphDispatch + Sync + ?Sized> GraphCommands for T {}
 #[sealed::sealed(pub(crate))]
 pub trait GraphDispatchSync {
     fn graph_client(&self) -> GraphClient;
-
-    fn glide_graph_lifecycle(&self, request: GraphLifecycleRequest) -> ValkeyResult<()>;
 }
 
 /// FalkorDB graph commands on the blocking clients: [`GraphCommands`]
@@ -455,7 +451,10 @@ pub trait GraphCommandsSync: GraphDispatchSync {
 
     /// Blocking [`GraphCommands::graph_delete`].
     fn graph_delete<K: ToSingleValkeyArg>(&self, graph: K) -> ValkeyResult<()> {
-        self.glide_graph_lifecycle(GraphLifecycleRequest::delete(graph)?)
+        crate::sync::block_on(
+            self.graph_client()
+                .lifecycle(GraphLifecycleRequest::delete(graph)?),
+        )
     }
 
     /// Blocking [`GraphCommands::graph_copy`].
@@ -464,7 +463,10 @@ pub trait GraphCommandsSync: GraphDispatchSync {
         source: S,
         destination: D,
     ) -> ValkeyResult<()> {
-        self.glide_graph_lifecycle(GraphLifecycleRequest::copy(source, destination)?)
+        crate::sync::block_on(
+            self.graph_client()
+                .lifecycle(GraphLifecycleRequest::copy(source, destination)?),
+        )
     }
 }
 

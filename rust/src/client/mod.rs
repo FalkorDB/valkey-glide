@@ -576,26 +576,6 @@ macro_rules! impl_graph_dispatch {
             fn graph_client(&self) -> crate::commands::graph::GraphClient {
                 crate::commands::graph::GraphClient::new(self.inner.clone())
             }
-
-            fn glide_graph_lifecycle<'a>(
-                &'a self,
-                request: crate::commands::graph::GraphLifecycleRequest,
-            ) -> ValkeyFuture<'a, ()> {
-                use crate::commands::graph::LifecycleCall;
-                let mut client = self.inner.clone();
-                Box::pin(async move {
-                    match request.into_call() {
-                        LifecycleCall::Delete { graph } => {
-                            client.send_graph_delete(&graph, None).await
-                        }
-                        LifecycleCall::Copy {
-                            source,
-                            destination,
-                        } => client.send_graph_copy(&source, &destination, None).await,
-                    }
-                    .map_err(GlideError::from_redis_error)
-                })
-            }
         }
     };
 }
