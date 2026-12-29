@@ -1,5 +1,5 @@
 {
-  "about": "Shared graph reply fixtures (R2a: nodes, edges and paths). See README.md in this directory for the format. Run 'setup' on an empty graph, then each case. Regenerate 'tagged' with GRAPH_FIXTURES_BLESS=1 cargo test --features proto --test test_graph_query fixtures.",
+  "about": "Shared graph reply fixtures (R2a: nodes, edges and paths; R3: points, vectors and temporal values as their properties and in a path). See README.md in this directory for the format. Run 'setup' on an empty graph, then each case. Regenerate 'tagged' with GRAPH_FIXTURES_BLESS=1 cargo test --features proto --test test_graph_query fixtures.",
   "cases": [
     {
       "command": "GRAPH.RO_QUERY",
