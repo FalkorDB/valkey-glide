@@ -1,7 +1,8 @@
 # Graph reply fixtures
 
 `query_plain_values.json` and `query_entities.json` pin how FalkorDB's compact
-query replies decode, in glide-core and in every binding. glide-core's
+query replies decode, in glide-core and in every binding;
+`listing_indexes.json` pins the index listing (its own section below). glide-core's
 `tests/test_graph_query.rs` reads all of both; a binding's fixture test reads
 their `cases` and `tagged_errors`. The tagged form itself is specified in
 `glide-core/src/graph/value.rs`.
@@ -85,3 +86,31 @@ server test compares replies without them.
   `server_reply` as typed JSON, then bless. A server on x86-64 prints the NaN
   of `0.0/0.0` as `-nan`; the fixtures hold `"nan"`, and the server test
   compares the two as equal.
+
+## `listing_indexes.json`
+
+Pins how an index listing reads, from FalkorDB's `db.indexes()` reply to the
+indexes every binding lists. glide-core's `tests/test_graph_query.rs` reads all
+of it; a binding's fixture test reads each case's `listing` and `expected`.
+The listing form itself is specified in `glide-core/src/graph/ddl.rs`.
+
+- `format_version` and `setup` as above: `setup` builds the graph whose
+  indexes the cases list, on an empty graph.
+- `cases`, each with:
+  - `name`, `command` (`GRAPH.RO_QUERY`) and `query`: the listing query core
+    sends for `GraphListIndices`.
+  - `server_reply`: its compact reply with `SCHEMA_HASH 0`, captured from
+    FalkorDB 6.4.1 under RESP2, so it ends with the schema element (RESP2's
+    flat array).
+  - `listing`: what glide-core returns the bindings,
+    `[format_version, [index…]]`, each index
+    `[kind, entity, name, [property…], status, indexed, total, info]`.
+  - `expected`: the indexes every binding must list from `listing`, in order,
+    each as plain JSON with those field names; `info` is plain JSON as in a
+    query case's `rows`.
+
+The server test checks `server_reply` (statistics aside) and `listing`
+against the running server, on both protocols. To recapture both after a
+server change, run it with `GRAPH_FIXTURES_BLESS=1`
+(`cargo test --features proto --test test_graph_query listing_index_fixtures -- --ignored`,
+FalkorDB running) and review the diff; `expected` is written by hand.
